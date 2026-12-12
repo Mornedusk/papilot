@@ -434,8 +434,15 @@ export async function gitRemote(root: string, action: 'fetch' | 'pull' | 'merge'
   } else if (status.upstream) await gitAction(root, ['push'], 120_000);
   else {
     if (!status.branch) throw new Error('Check out a branch before pushing.');
-    const remotes = (await git(root, ['remote'])).split('\n').filter(Boolean);
-    await gitAction(root, ['push', '-u', remotes.includes('origin') ? 'origin' : remotes[0], status.branch], 120_000);
+    const remotes = (await git(root, ['remote'])).split(/\r?\n/).map(name => name.trim()).filter(Boolean);
+    const safeRemotes = remotes.filter(name => !name.startsWith('-'));
+    const remote = safeRemotes.includes('origin') ? 'origin' : safeRemotes[0];
+    if (!remote) {
+      if (remotes.length) throw new Error(`Invalid Git remote name "${remotes[0]}": remote names starting with "-" are not allowed.`);
+      throw new Error('This repository has no remote.');
+    }
+    const ref = `refs/heads/${status.branch}`;
+    await gitAction(root, ['push', '-u', '--', remote, `${ref}:${ref}`], 120_000);
   }
 }
 
