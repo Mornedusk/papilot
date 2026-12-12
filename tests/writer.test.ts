@@ -1,9 +1,18 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import http from 'node:http';
+import https from 'node:https';
+import dns from 'node:dns';
+import { EventEmitter } from 'node:events';
+import { syncBuiltinESMExports } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
+import { Readable } from 'node:stream';
+import { deflateSync, gzipSync } from 'node:zlib';
 import { decide, resolveInside } from '../src/server/writer/policy.ts';
+import { publicLookup } from '../src/server/paper-download.ts';
+import { fetchWebpage, WEBPAGE_LIMIT } from '../src/server/writer/webpage.ts';
 import { blankComments, contentsEntry, onlyInput, project, simpleMacros, wordCount } from '../src/server/writer/plain-text.ts';
 import { execFileSync } from 'node:child_process';
 import { mapUpdate, paperMap } from '../src/server/writer/paper-map.ts';
@@ -952,4 +961,369 @@ test('Writer refuses dangling symlinks, symlink loops and .git variants on write
     fs.rmSync(dir, { recursive: true, force: true });
     fs.rmSync(outside, { recursive: true, force: true });
   }
+});
+
+test('read_webpage rejects loopback, private, link-local, metadata, credential-bearing and non-HTTP URLs', async () => {
+  const dir = paper();
+  try {
+    let fetchCalls = 0;
+    const h = host(dir, {
+      mode: () => 'read-only',
+      fetch: async () => { fetchCalls++; return new Response('secret', { headers: { 'content-type': 'text/plain' } }); },
+    });
+    const tools = writerTools(h);
+    const blocked = [
+      'http://127.0.0.1:7274/api/state',
+      'http://localhost:7274/api/state',
+      'http://sub.localhost:7274/api/state',
+      'http://localhost./api/state',
+      'http://[::1]/',
+      'http://169.254.169.254/latest/meta-data/',
+      'http://metadata.google.internal/computeMetadata/v1/',
+      'http://10.0.0.1/',
+      'http://172.16.0.1/',
+      'http://192.168.1.1/',
+      'http://100.64.0.1/',
+      'http://0.0.0.0/',
+      'http://127.1/',
+      'http://2130706433/',
+      'http://127.0.0.1./',
+      'http://user:pass@example.com/',
+      'https://user@example.com/',
+      'http://[::ffff:127.0.0.1]/',
+      'http://[::ffff:169.254.169.254]/',
+      'http://[fe80::1]/',
+      'http://[fc00::1]/',
+      'http://example.com:0/',
+      'file:///etc/passwd',
+    ];
+    for (const url of blocked) {
+      await assert.rejects(call(tools, 'read_webpage', { url }), /public HTTP or HTTPS/, url);
+    }
+    assert.equal(fetchCalls, 0, 'blocked URLs must never reach fetch');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('read_webpage validates redirect hops manually, caps response bytes without OOM, and strips HTML on public pages', async () => {
+  const dir = paper();
+  try {
+    // 302 redirects to loopback / IMDS / credentials must fail before fetching the redirect target.
+    for (const target of [
+      'http://127.0.0.1:7274/api/state',
+      'http://169.254.169.254/latest/meta-data/',
+      'http://localhost:7274/api/state',
+      '//127.0.0.1:7274/api/state',
+      'http://user:pass@example.com/secret',
+    ]) {
+      const seen: { url: string; redirect?: RequestRedirect }[] = [];
+      let cancelled = false;
+      const tools = writerTools(host(dir, {
+        fetch: async (url, init) => {
+          seen.push({ url, redirect: init?.redirect });
+          const body = new ReadableStream({ start(c) { c.enqueue(new TextEncoder().encode('redirecting')); }, cancel() { cancelled = true; } });
+          return new Response(body, { status: 302, headers: { location: target } });
+        },
+      }));
+      await assert.rejects(call(tools, 'read_webpage', { url: 'https://example.com/start' }), /public HTTP or HTTPS/, target);
+      assert.equal(seen.length, 1, `redirect target ${target} must not be fetched`);
+      assert.equal(seen[0].redirect, 'manual');
+      assert.equal(cancelled, true);
+    }
+
+    // Excessive redirect chains are stopped after 5 redirects.
+    let hops = 0;
+    const loopTools = writerTools(host(dir, {
+      fetch: async () => new Response(null, { status: 302, headers: { location: `https://example.com/hop-${++hops}` } }),
+    }));
+    await assert.rejects(call(loopTools, 'read_webpage', { url: 'https://example.com/hop-0' }), /redirected too many times/);
+    assert.equal(hops, 6);
+
+    // Oversized Content-Length is rejected before pulling any body chunks.
+    let headerPulls = 0, headerCancelled = false;
+    const headerLargeTools = writerTools(host(dir, {
+      fetch: async () => new Response(
+        new ReadableStream({
+          pull(controller) { headerPulls++; controller.enqueue(new Uint8Array(64 * 1024)); },
+          cancel() { headerCancelled = true; },
+        }, { highWaterMark: 0 }),
+        { status: 200, headers: { 'content-type': 'text/plain', 'content-length': String(WEBPAGE_LIMIT + 1) } },
+      ),
+    }));
+    await assert.rejects(call(headerLargeTools, 'read_webpage', { url: 'https://example.com/huge-header' }), /too large/);
+    assert.equal(headerPulls, 0);
+    assert.equal(headerCancelled, true);
+
+    // Unbounded streaming body without Content-Length stops once it crosses WEBPAGE_LIMIT and cancels the stream.
+    let streamPulls = 0, streamCancelled = false;
+    const chunkBytes = 64 * 1024;
+    const streamLargeTools = writerTools(host(dir, {
+      fetch: async () => new Response(
+        new ReadableStream({
+          pull(controller) { streamPulls++; controller.enqueue(new Uint8Array(chunkBytes).fill(65)); },
+          cancel() { streamCancelled = true; },
+        }, { highWaterMark: 0 }),
+        { status: 200, headers: { 'content-type': 'text/html' } },
+      ),
+    }));
+    await assert.rejects(call(streamLargeTools, 'read_webpage', { url: 'https://example.com/huge-stream' }), /too large/);
+    assert.equal(streamCancelled, true);
+    assert.ok(streamPulls <= Math.ceil(WEBPAGE_LIMIT / chunkBytes) + 1, `pulled too many chunks: ${streamPulls}`);
+
+    // Legitimate public HTTP and HTTPS pages (including a safe redirect) work and strip HTML as before.
+    const requested: string[] = [];
+    const okTools = writerTools(host(dir, {
+      fetch: async (url, init) => {
+        requested.push(url);
+        assert.equal(init?.redirect, 'manual');
+        if (url === 'http://example.com/old') {
+          return new Response(null, { status: 301, headers: { location: 'https://docs.example.org/guide' } });
+        }
+        if (url === 'https://docs.example.org/guide') {
+          return new Response(
+            '<html><head><style>.x{color:red}</style><script>alert(1)</script></head><body><h1>Paper &amp; Notes</h1><p>Hello&nbsp;<b>world</b> &lt;1&gt;.</p></body></html>',
+            { status: 200, headers: { 'content-type': 'text/html; charset=utf-8' } },
+          );
+        }
+        return new Response('Plain text content', { status: 200, headers: { 'content-type': 'text/plain' } });
+      },
+    }));
+    const htmlResult = await call(okTools, 'read_webpage', { url: 'http://example.com/old' });
+    assert.deepEqual(requested, ['http://example.com/old', 'https://docs.example.org/guide']);
+    assert.match(htmlResult, /^https:\/\/docs\.example\.org\/guide\n\n/);
+    assert.match(htmlResult, /Paper & Notes/);
+    assert.match(htmlResult, /Hello world <1>\./);
+    assert.doesNotMatch(htmlResult, /alert\(1\)|color:red|<h1>/);
+
+    const plainResult = await call(okTools, 'read_webpage', { url: 'https://example.com/readme.txt' });
+    assert.equal(plainResult, 'https://example.com/readme.txt\n\nPlain text content');
+
+    // Non-text content types are rejected before reading the body.
+    const binTools = writerTools(host(dir, {
+      fetch: async () => new Response('binary', { status: 200, headers: { 'content-type': 'application/pdf' } }),
+    }));
+    await assert.rejects(call(binTools, 'read_webpage', { url: 'https://example.com/paper.pdf' }), /only text pages can be read/);
+
+    // Already-aborted AbortSignal rejects immediately without fetching.
+    let abortCalls = 0;
+    const abortTools = writerTools(host(dir, {
+      fetch: async () => { abortCalls++; return new Response('ok', { headers: { 'content-type': 'text/plain' } }); },
+    }));
+    await assert.rejects(call(abortTools, 'read_webpage', { url: 'https://example.com/ok' }, AbortSignal.abort()), { name: 'AbortError' });
+    assert.equal(abortCalls, 0);
+
+    // Mid-stream abort cancels the stream and rejects instead of returning a truncated body.
+    const midAbort = new AbortController();
+    let midCancelled = false;
+    const midTools = writerTools(host(dir, {
+      fetch: async () => new Response(
+        new ReadableStream({
+          start(controller) { controller.enqueue(new TextEncoder().encode('partial')); },
+          pull() { midAbort.abort(); return new Promise(() => {}); },
+          cancel() { midCancelled = true; },
+        }, { highWaterMark: 0 }),
+        { status: 200, headers: { 'content-type': 'text/plain' } },
+      ),
+    }));
+    await assert.rejects(call(midTools, 'read_webpage', { url: 'https://example.com/slow' }, midAbort.signal), { name: 'AbortError' });
+    assert.equal(midCancelled, true);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('read_webpage real network path pins DNS via publicLookup, validates redirects, caps streams and decompression, and supports proxies', async t => {
+  const savedEnv = { ...process.env };
+  const proxyKeys = ['http_proxy', 'HTTP_PROXY', 'https_proxy', 'HTTPS_PROXY', 'all_proxy', 'ALL_PROXY', 'no_proxy', 'NO_PROXY'];
+  t.after(() => {
+    for (const key of proxyKeys) {
+      if (savedEnv[key] === undefined) delete process.env[key];
+      else process.env[key] = savedEnv[key];
+    }
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  });
+
+  // 1. Direct HTTP + HTTPS requests pin lookup: publicLookup, validate redirects, cap stream bytes, and bound decompression.
+  process.env.no_proxy = '*';
+  const calls: { proto: 'http' | 'https'; url: URL; options: any }[] = [];
+  const bodies: Readable[] = [];
+  let mode: 'http-to-https' | 'redirect-private' | 'large' | 'gzip-ok' | 'deflate-ok' | 'gzip-empty' | 'deflate-empty' | 'br-empty' | 'bad-enc-empty' | 'gzip-bomb' = 'http-to-https';
+  let pulls = 0;
+
+  const mockTransport = (proto: 'http' | 'https') => (url: any, options: any, callback: any) => {
+    calls.push({ proto, url, options });
+    let body: Readable;
+    let statusCode = 200;
+    let headers: Record<string, string> = { 'content-type': 'text/html' };
+    if (mode === 'http-to-https' && proto === 'http') {
+      statusCode = 302;
+      headers = { location: 'https://docs.example.org/final' };
+      body = Readable.from(['moved']);
+    } else if (mode === 'http-to-https') {
+      body = Readable.from(['<p>Safe <em>page</em></p>']);
+    } else if (mode === 'redirect-private') {
+      statusCode = 302;
+      headers = { location: 'http://169.254.169.254/latest/meta-data/' };
+      body = Readable.from(['redir']);
+    } else if (mode === 'large') {
+      body = new Readable({ highWaterMark: 0, read() { pulls++; this.push(Buffer.alloc(1024)); } });
+      headers = { 'content-type': 'text/plain' };
+    } else if (mode === 'gzip-ok') {
+      body = Readable.from([gzipSync(Buffer.from('Compressed text'))]);
+      headers = { 'content-type': 'text/plain', 'content-encoding': 'gzip' };
+    } else if (mode === 'deflate-ok') {
+      body = Readable.from([deflateSync(Buffer.from('Deflated text'))]);
+      headers = { 'content-type': 'text/plain', 'content-encoding': 'deflate' };
+    } else if (mode === 'gzip-empty') {
+      body = Readable.from([]);
+      headers = { 'content-type': 'text/plain', 'content-encoding': 'gzip' };
+    } else if (mode === 'deflate-empty') {
+      body = Readable.from([]);
+      headers = { 'content-type': 'text/plain', 'content-encoding': 'deflate' };
+    } else if (mode === 'br-empty') {
+      body = Readable.from([]);
+      headers = { 'content-type': 'text/plain', 'content-encoding': 'br' };
+    } else if (mode === 'bad-enc-empty') {
+      body = Readable.from([]);
+      headers = { 'content-type': 'text/plain', 'content-encoding': 'gzip, gzip' };
+    } else {
+      body = Readable.from([gzipSync(Buffer.alloc(8192, 65))]);
+      headers = { 'content-type': 'text/plain', 'content-encoding': 'gzip' };
+    }
+    Object.assign(body, { statusCode, headers });
+    bodies.push(body);
+    const request = new EventEmitter() as any;
+    request.destroy = () => {};
+    request.end = () => queueMicrotask(() => callback(body));
+    return request;
+  };
+  t.mock.method(http, 'request', mockTransport('http') as any);
+  t.mock.method(https, 'request', mockTransport('https') as any);
+
+  const dir = paper();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const tools = writerTools(host(dir));
+
+  const ok = await call(tools, 'read_webpage', { url: 'http://example.com/start' });
+  assert.equal(ok, 'https://docs.example.org/final\n\nSafe page');
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].proto, 'http');
+  assert.equal(calls[0].options.lookup, publicLookup);
+  assert.equal(calls[0].options.agent, false);
+  assert.equal(calls[1].proto, 'https');
+  assert.equal(calls[1].options.lookup, publicLookup);
+  assert.equal(calls[1].options.agent, false);
+
+  calls.length = 0;
+  mode = 'redirect-private';
+  await assert.rejects(call(tools, 'read_webpage', { url: 'https://example.com/evil' }), /public HTTP or HTTPS/);
+  assert.equal(calls.length, 1);
+  assert.equal(bodies.at(-1)!.destroyed, true);
+
+  mode = 'large';
+  pulls = 0;
+  await assert.rejects(fetchWebpage('https://example.com/large', { limit: 1024 }), /too large/);
+  assert.ok(pulls <= 3);
+  assert.equal(bodies.at(-1)!.destroyed, true);
+
+  mode = 'gzip-ok';
+  assert.equal((await fetchWebpage('https://example.com/gz', { limit: 1024 })).body, 'Compressed text');
+
+  mode = 'deflate-ok';
+  assert.equal((await fetchWebpage('https://example.com/df', { limit: 1024 })).body, 'Deflated text');
+
+  // Empty 200 bodies with supported compression encodings succeed cleanly without Z_BUF_ERROR.
+  for (const emptyMode of ['gzip-empty', 'deflate-empty', 'br-empty'] as const) {
+    mode = emptyMode;
+    assert.equal((await fetchWebpage('https://example.com/empty', { limit: 1024 })).body, '');
+  }
+  mode = 'bad-enc-empty';
+  await assert.rejects(fetchWebpage('https://example.com/bad-enc', { limit: 1024 }), /unsupported encoding/);
+
+  mode = 'gzip-bomb';
+  await assert.rejects(fetchWebpage('https://example.com/bomb', { limit: 1024 }), /too large/);
+
+  // 2. Proxied HTTPS and HTTP requests validate DNS via publicLookup and pin the target IP before contacting the proxy.
+  t.mock.restoreAll();
+  syncBuiltinESMExports();
+  process.env.no_proxy = '';
+  process.env.NO_PROXY = '';
+  process.env.https_proxy = 'http://127.0.0.1:3128';
+  process.env.http_proxy = 'http://user:pass@127.0.0.1:3128';
+
+  let dnsAnswers = [{ address: '93.184.216.34', family: 4 }];
+  t.mock.method(dns, 'lookup', (_host: string, _opts: unknown, cb: Function) => cb(null, dnsAnswers));
+  syncBuiltinESMExports();
+
+  let httpsUsed: any;
+  let httpUsed: any;
+  t.mock.method(https, 'request', (first: any, second: any, third?: any) => {
+    const [options, cb] = typeof second === 'function' ? [first, second] : [second, third];
+    httpsUsed = options;
+    const body = Object.assign(Readable.from([Buffer.from('Proxied HTTPS')]), { statusCode: 200, headers: { 'content-type': 'text/plain' } });
+    const req = new EventEmitter() as any;
+    req.destroy = () => {};
+    req.end = () => queueMicrotask(() => cb(body));
+    return req;
+  });
+  t.mock.method(http, 'request', (options: any, cb: any) => {
+    httpUsed = options;
+    const body = Object.assign(Readable.from([Buffer.from('Proxied HTTP')]), { statusCode: 200, headers: { 'content-type': 'text/plain' } });
+    const req = new EventEmitter() as any;
+    req.destroy = () => {};
+    req.end = () => queueMicrotask(() => cb(body));
+    return req;
+  });
+
+  assert.equal((await fetchWebpage('https://example.com/page')).body, 'Proxied HTTPS');
+  assert.equal(httpsUsed.hostname, '93.184.216.34');
+  assert.equal(httpsUsed.servername, 'example.com');
+  assert.equal(httpsUsed.headers.Host, 'example.com');
+  assert.equal(httpsUsed.checkServerIdentity('proxy.example', { subjectaltname: 'DNS:example.com' }), undefined);
+
+  assert.equal((await fetchWebpage('http://example.com:8080/page?q=1')).body, 'Proxied HTTP');
+  assert.equal(httpUsed.hostname, '127.0.0.1');
+  assert.equal(httpUsed.port, 3128);
+  assert.equal(httpUsed.path, 'http://93.184.216.34:8080/page?q=1');
+  assert.equal(httpUsed.headers.Host, 'example.com:8080');
+  assert.equal(httpUsed.headers['Proxy-Authorization'], `Basic ${Buffer.from('user:pass').toString('base64')}`);
+
+  // HTTP requests through an HTTPS proxy keep Host for the target origin while setting TLS SNI and cert identity to the proxy host.
+  httpsUsed = undefined;
+  process.env.http_proxy = 'https://proxy.corp.example:8443';
+  assert.equal((await fetchWebpage('http://example.com/via-https-proxy')).body, 'Proxied HTTPS');
+  assert.equal(httpsUsed.hostname, 'proxy.corp.example');
+  assert.equal(httpsUsed.port, 8443);
+  assert.equal(httpsUsed.path, 'http://93.184.216.34/via-https-proxy');
+  assert.equal(httpsUsed.headers.Host, 'example.com');
+  assert.equal(httpsUsed.servername, 'proxy.corp.example');
+  assert.equal(httpsUsed.checkServerIdentity('example.com', { subjectaltname: 'DNS:proxy.corp.example' }), undefined);
+  assert.equal(httpsUsed.checkServerIdentity('example.com', { subjectaltname: 'DNS:example.com' }).code, 'ERR_TLS_CERT_ALTNAME_INVALID');
+
+  // IP-literal HTTPS proxies clear SNI and verify the proxy's IP SAN.
+  httpsUsed = undefined;
+  process.env.http_proxy = 'https://127.0.0.1:8443';
+  assert.equal((await fetchWebpage('http://example.com/via-ip-https-proxy')).body, 'Proxied HTTPS');
+  assert.equal(httpsUsed.hostname, '127.0.0.1');
+  assert.equal(httpsUsed.servername, '');
+  assert.equal(httpsUsed.checkServerIdentity('example.com', { subjectaltname: 'IP Address:127.0.0.1' }), undefined);
+  assert.equal(httpsUsed.checkServerIdentity('example.com', { subjectaltname: 'IP Address:10.0.0.1' }).code, 'ERR_TLS_CERT_ALTNAME_INVALID');
+
+  // IPv6 public DNS answers are bracketed properly in the pinned HTTP proxy target.
+  process.env.http_proxy = 'http://user:pass@127.0.0.1:3128';
+  dnsAnswers = [{ address: '2606:4700:4700::1111', family: 6 }];
+  assert.equal((await fetchWebpage('http://v6.example/doc')).body, 'Proxied HTTP');
+  assert.equal(httpUsed.path, 'http://[2606:4700:4700::1111]/doc');
+  assert.equal(httpUsed.headers.Host, 'v6.example');
+
+  // If DNS resolves to a private IP (or a mix containing a private IP), reject before connecting to the proxy.
+  httpsUsed = undefined;
+  httpUsed = undefined;
+  dnsAnswers = [{ address: '93.184.216.34', family: 4 }, { address: '127.0.0.1', family: 4 }];
+  await assert.rejects(fetchWebpage('https://rebind.example/secret'), /public HTTP or HTTPS/);
+  await assert.rejects(fetchWebpage('http://rebind.example/secret'), /public HTTP or HTTPS/);
+  assert.equal(httpsUsed, undefined);
+  assert.equal(httpUsed, undefined);
 });
