@@ -823,3 +823,133 @@ test('Writer reads, lists and searches external folders, follows symlinks safely
     fs.rmSync(external, { recursive: true, force: true });
   }
 });
+
+test('Writer refuses dangling symlinks, symlink loops and .git variants on write tools while preserving legitimate reads and copies', async t => {
+  const dir = paper();
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'papilot-writer-escape-'));
+  const bibStubFetch: ToolHost['fetch'] = async () => new Response('@article{doe2026,\n  title = {Test},\n  author = {Doe, Jane},\n  year = {2026}\n}\n');
+  try {
+    // `.git` trailing-dot/space/case variants are refused even before symlinks are tested.
+    for (const variant of ['.git/hooks/post-checkout', '.GIT/config', '.git./hooks/post-checkout', '.git /config', 'sub/.git./config']) {
+      assert.throws(() => resolveInside(dir, variant), /Git's own folder/, variant);
+    }
+    assert.equal(resolveInside(dir, '.gitignore').rel, '.gitignore');
+    assert.equal(resolveInside(dir, '..notes.tex').rel, '..notes.tex');
+
+    // Create symlinks; skip only on Windows environments lacking symlink privileges.
+    const escapedTex = path.join(outside, 'escaped.tex');
+    const escapedBib = path.join(outside, 'escaped.bib');
+    const escapedDir = path.join(outside, 'newdir');
+    const escapedChained = path.join(outside, 'chained.tex');
+    const escapedSneaky = path.join(outside, 'sneaky.tex');
+    const hookFile = path.join(dir, '.git', 'hooks', 'post-checkout');
+    const preCommitFile = path.join(dir, '.git', 'hooks', 'pre-commit');
+    fs.mkdirSync(path.join(dir, '.git', 'hooks'), { recursive: true });
+    try {
+      // 1. Leaf dangling symlinks pointing outside the worktree.
+      fs.symlinkSync(escapedTex, path.join(dir, 'notes.tex'));
+      fs.symlinkSync(escapedBib, path.join(dir, 'escape.bib'));
+      // 2. Dangling symlinks pointing into `.git/hooks/`.
+      fs.symlinkSync('.git/hooks/post-checkout', path.join(dir, 'hook.tex'));
+      fs.symlinkSync('.git/hooks/post-checkout', path.join(dir, 'hook.bib'));
+      // 3. Intermediate dangling directory symlink.
+      fs.symlinkSync(escapedDir, path.join(dir, 'ext'));
+      // 4. Chained dangling symlinks (outside + `.git` + `..` after symlink).
+      fs.symlinkSync('chain2.tex', path.join(dir, 'chain1.tex'));
+      fs.symlinkSync('sections/chain3.tex', path.join(dir, 'chain2.tex'));
+      fs.symlinkSync(path.relative(path.join(dir, 'sections'), escapedChained), path.join(dir, 'sections', 'chain3.tex'));
+      fs.symlinkSync('git-chain2.tex', path.join(dir, 'git-chain1.tex'));
+      fs.symlinkSync('.git/hooks/pre-commit', path.join(dir, 'git-chain2.tex'));
+      fs.symlinkSync(path.join(outside, 'missing-sub'), path.join(dir, 'ext-sub'));
+      fs.symlinkSync('ext-sub/../sneaky.tex', path.join(dir, 'sneaky.tex'));
+      // 5. Symlink loops.
+      fs.symlinkSync('loop-b.tex', path.join(dir, 'loop-a.tex'));
+      fs.symlinkSync('loop-a.tex', path.join(dir, 'loop-b.tex'));
+      fs.symlinkSync('self-dir/sub', path.join(dir, 'self-dir'));
+      // 6. Dangling symlink inside worktree targeting a non-prose file.
+      fs.symlinkSync('secret.sh', path.join(dir, 'disguised.tex'));
+      // 7. Legitimate external file symlink for reading/copying.
+      fs.writeFileSync(path.join(outside, 'source.txt'), 'External source data\n');
+      fs.symlinkSync(path.join(outside, 'source.txt'), path.join(dir, 'linked-source.txt'));
+    } catch (error) {
+      if (process.platform === 'win32' && ['EPERM', 'EACCES'].includes((error as NodeJS.ErrnoException).code || '')) {
+        t.skip('symlinks require elevated privileges on Windows');
+        return;
+      }
+      throw error;
+    }
+
+    const hPaper = host(dir, { mode: () => 'paper', fetch: bibStubFetch });
+    const toolsPaper = writerTools(hPaper);
+
+    // 1. Dangling symlink outside worktree: resolveInside, write_file, copy_file, move_file, add_reference all reject.
+    assert.throws(() => resolveInside(dir, 'notes.tex'), /outside the task worktree/);
+    await assert.rejects(() => call(toolsPaper, 'write_file', { path: 'notes.tex', content: 'escaped' }), /outside the task worktree/);
+    await assert.rejects(() => call(toolsPaper, 'copy_file', { from: 'main.tex', to: 'notes.tex' }), /outside the task worktree/);
+    await assert.rejects(() => call(toolsPaper, 'move_file', { from: 'main.tex', to: 'notes.tex' }), /outside the task worktree/);
+    await assert.rejects(() => call(toolsPaper, 'add_reference', { bib_file: 'escape.bib', doi: '10.1000/test' }), /outside the task worktree/);
+    assert.equal(fs.existsSync(escapedTex), false);
+    assert.equal(fs.existsSync(escapedBib), false);
+
+    // 2. Dangling symlink into `.git/hooks/post-checkout`: rejected and hook never created.
+    assert.throws(() => resolveInside(dir, 'hook.tex'), /Git's own folder/);
+    await assert.rejects(() => call(toolsPaper, 'write_file', { path: 'hook.tex', content: '#!/bin/sh\necho pwned\n' }), /Git's own folder/);
+    await assert.rejects(() => call(toolsPaper, 'copy_file', { from: 'main.tex', to: 'hook.tex' }), /Git's own folder/);
+    await assert.rejects(() => call(toolsPaper, 'add_reference', { bib_file: 'hook.bib', doi: '10.1000/test' }), /Git's own folder/);
+    assert.equal(fs.existsSync(hookFile), false);
+
+    // 3. Dangling directory symlink (`ext -> <outside>/newdir`, target `ext/a.tex`): rejected.
+    assert.throws(() => resolveInside(dir, 'ext/a.tex'), /outside the task worktree/);
+    await assert.rejects(() => call(toolsPaper, 'write_file', { path: 'ext/a.tex', content: 'escaped' }), /outside the task worktree/);
+    await assert.rejects(() => call(toolsPaper, 'copy_file', { from: 'main.tex', to: 'ext/a.tex' }), /outside the task worktree/);
+    await assert.rejects(() => call(toolsPaper, 'add_reference', { bib_file: 'ext/refs.bib', doi: '10.1000/test' }), /outside the task worktree/);
+    assert.equal(fs.existsSync(escapedDir), false);
+
+    // 4. Chained dangling symlinks and `..` after symlink: rejected cleanly.
+    assert.throws(() => resolveInside(dir, 'chain1.tex'), /outside the task worktree/);
+    await assert.rejects(() => call(toolsPaper, 'write_file', { path: 'chain1.tex', content: 'escaped' }), /outside the task worktree/);
+    assert.equal(fs.existsSync(escapedChained), false);
+    assert.throws(() => resolveInside(dir, 'git-chain1.tex'), /Git's own folder/);
+    await assert.rejects(() => call(toolsPaper, 'write_file', { path: 'git-chain1.tex', content: 'hook' }), /Git's own folder/);
+    assert.equal(fs.existsSync(preCommitFile), false);
+    assert.throws(() => resolveInside(dir, 'sneaky.tex'), /outside the task worktree/);
+    await assert.rejects(() => call(toolsPaper, 'write_file', { path: 'sneaky.tex', content: 'escaped' }), /outside the task worktree/);
+    assert.equal(fs.existsSync(escapedSneaky), false);
+
+    // 5. Symlink loops: rejected cleanly without hanging.
+    assert.throws(() => resolveInside(dir, 'loop-a.tex'), /too many symbolic links/);
+    await assert.rejects(() => call(toolsPaper, 'write_file', { path: 'loop-a.tex', content: 'x' }), /too many symbolic links/);
+    assert.throws(() => resolveInside(dir, 'self-dir/a.tex'), /too many symbolic links/);
+    await assert.rejects(() => call(toolsPaper, 'read_file', { path: 'loop-a.tex' }), /too many symbolic links/);
+    assert.deepEqual(hPaper.approvals, []);
+
+    // 6. Dangling in-worktree symlink to a non-prose file resolves to `.sh`, so paper mode still asks.
+    assert.equal(resolveInside(dir, 'disguised.tex').rel, 'secret.sh');
+    const declined = writerTools(host(dir, { mode: () => 'paper', approve: async () => false }));
+    await assert.rejects(() => call(declined, 'write_file', { path: 'disguised.tex', content: 'echo hi' }), /declined/);
+    assert.equal(fs.existsSync(path.join(dir, 'secret.sh')), false);
+
+    // 7. Re-validation after approval stops symlink swaps during approval wait.
+    const swappedOut = path.join(outside, 'swapped.csv');
+    const swapTools = writerTools(host(dir, {
+      mode: () => 'paper',
+      approve: async () => {
+        fs.unlinkSync(path.join(dir, 'data.csv'));
+        fs.symlinkSync(swappedOut, path.join(dir, 'data.csv'));
+        return true;
+      },
+    }));
+    await assert.rejects(() => call(swapTools, 'write_file', { path: 'data.csv', content: 'x,y\n9,9\n' }), /outside the task worktree/);
+    assert.equal(fs.existsSync(swappedOut), false);
+
+    // 8. Legitimate reads and copies from external symlinks still work.
+    assert.match(await call(toolsPaper, 'read_file', { path: 'linked-source.txt' }), /External source data/);
+    await call(toolsPaper, 'copy_file', { from: 'linked-source.txt', to: 'assets/from-link.txt' });
+    assert.equal(fs.readFileSync(path.join(dir, 'assets/from-link.txt'), 'utf8'), 'External source data\n');
+    await call(toolsPaper, 'add_reference', { bib_file: 'refs.bib', doi: '10.1000/test' });
+    assert.match(fs.readFileSync(path.join(dir, 'refs.bib'), 'utf8'), /doe2026/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(outside, { recursive: true, force: true });
+  }
+});
