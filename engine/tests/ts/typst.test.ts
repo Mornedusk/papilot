@@ -700,4 +700,11 @@ it("handles Astra final verification findings: prose bibliography calls, inline 
   const oldMisc = Buffer.from("k:\n  type: misc\n  title: Old\n  date: 2020\n");
   const newMisc = Buffer.from("k:\n  type: misc\n  title: New\n  date: 2024\n");
   expect(unitsOf(["refs.yml"], { "refs.yml": oldMisc }, { "refs.yml": newMisc }, () => false)).toHaveLength(1);
+
+  // 5. UTF-8 BOM on line 1 does not break Hayagriva entry parsing or atomic grouping.
+  const oldBomYml = Buffer.from("\uFEFFk:\n  type: misc\n  title: Old\n  date: 2020\n");
+  const newBomYml = Buffer.from("\uFEFFk:\n  type: misc\n  title: New\n  date: 2024\n");
+  expect(isHayagrivaText(oldBomYml.toString("utf8"))).toBe(true);
+  expect(parseHayagriva(oldBomYml.toString("utf8"))).toHaveLength(1);
+  expect(unitsOf(["refs.yml"], { "refs.yml": oldBomYml }, { "refs.yml": newBomYml }, () => false)).toHaveLength(1);
 });

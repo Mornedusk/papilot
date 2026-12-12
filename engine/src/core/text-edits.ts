@@ -347,7 +347,7 @@ export function mergeText(
   base: Buffer,
   theirs: Buffer,
 ): Buffer | null {
-  const decoder = new TextDecoder("utf-8", { fatal: true });
+  const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
   let a: string, b: string, c: string;
   try {
     [a, b, c] = [ours, base, theirs].map((data) => decoder.decode(data));

@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, it } from "vitest";
 import { Fixture, METHOD, fakeRound } from "./helpers.ts";
-import { applyUnits, diffUnits, revertUnits } from "../../src/core/changes.ts";
+import { applyUnits, diffUnits, revertUnits, unitsOf } from "../../src/core/changes.ts";
 import { merge3Async } from "../../src/core/git.ts";
 import { consolidateRewrites, mergeText, textEdits, textTokens } from "../../src/core/text-edits.ts";
 import { wordDiff } from "../../src/web/model.ts";
@@ -463,4 +463,90 @@ it("consolidates heavily rewritten paragraphs instead of splitting on coincident
   expect(mergeText(Buffer.from(ours), Buffer.from(base), Buffer.from(theirs))?.toString()).toBe(
     "One A TWO B three C four.\n",
   );
+});
+
+it("preserves UTF-8 BOM and unshifted offsets across unitsOf, applyUnits, revertUnits, mergeText, and partial decisions", async () => {
+  const oldSimple = "\uFEFFHello world.\n",
+    nextSimple = "\uFEFFHello there.\n";
+  const simpleUnits = unitsOf(
+    [METHOD],
+    { [METHOD]: Buffer.from(oldSimple) },
+    { [METHOD]: Buffer.from(nextSimple) },
+    () => false,
+  );
+  expect(simpleUnits).toHaveLength(1);
+  expect(simpleUnits[0].old_text).toBe("world");
+  expect(simpleUnits[0].new_text).toBe("there");
+  expect(simpleUnits[0].text_ops).toEqual([["replace", 7, 12, 7, 12]]);
+  expect(applyUnits(Buffer.from(oldSimple), Buffer.from(nextSimple), simpleUnits)).toEqual(
+    Buffer.from(nextSimple),
+  );
+  expect(revertUnits(Buffer.from(oldSimple), Buffer.from(nextSimple), simpleUnits)).toEqual(
+    Buffer.from(oldSimple),
+  );
+
+  // First word immediately after BOM plus multiple same-line edits: every subset stays exact.
+  const old = "\uFEFFHello world is fast and the result is useful.\n",
+    next = "\uFEFFGreetings world is efficient and the result is practical.\n";
+  const units = unitsOf(
+    [METHOD],
+    { [METHOD]: Buffer.from(old) },
+    { [METHOD]: Buffer.from(next) },
+    () => false,
+  );
+  expect(units.map((u) => [u.old_text, u.new_text])).toEqual([
+    ["Hello", "Greetings"],
+    ["fast", "efficient"],
+    ["useful", "practical"],
+  ]);
+  for (const unit of units) {
+    const [, i, j, x, y] = unit.text_ops![0];
+    expect(old.slice(i, j)).toBe(unit.old_text);
+    expect(next.slice(x, y)).toBe(unit.new_text);
+  }
+  for (let mask = 0; mask < 8; mask++) {
+    const selected = units.filter((_, i) => mask & (1 << i));
+    let expected = old;
+    for (const unit of selected) expected = expected.replace(unit.old_text, unit.new_text);
+    expect(applyUnits(Buffer.from(old), Buffer.from(next), selected)).toEqual(Buffer.from(expected));
+    expect(
+      revertUnits(
+        Buffer.from(old),
+        Buffer.from(next),
+        units.filter((u) => !selected.includes(u)),
+      ),
+    ).toEqual(Buffer.from(expected));
+  }
+
+  // Three-way word merges keep the UTF-8 BOM intact on both LF and CRLF inputs.
+  expect(
+    mergeText(
+      Buffer.from("\uFEFFfast and useful.\n"),
+      Buffer.from("\uFEFFslow and useful.\n"),
+      Buffer.from("\uFEFFslow and practical.\n"),
+    ),
+  ).toEqual(Buffer.from("\uFEFFfast and practical.\n"));
+  expect(
+    await merge3Async(
+      Buffer.from("\uFEFFfast and useful.\r\n"),
+      Buffer.from("\uFEFFslow and useful.\n"),
+      Buffer.from("\uFEFFslow and practical.\n"),
+    ),
+  ).toEqual([Buffer.from("\uFEFFfast and practical.\r\n"), false]);
+
+  // Partial accept, reject, and undo through Review preserve BOM and exact unshifted bytes.
+  f.write(METHOD, old);
+  const app = f.app(),
+    task = app.tasks.create("bom", "BOM review", [], ["paper"]);
+  f.write(METHOD, next, task.worktree);
+  const round = fakeRound(app, task.name);
+  expect(round.units).toHaveLength(3);
+  await app.review.decide(task.name, { action: "accept", changes: ["c001"], id: "acc-bom", round: round.number });
+  expect(f.read(METHOD)).toBe("\uFEFFGreetings world is fast and the result is useful.\n");
+  await app.review.decide(task.name, { action: "reject", changes: ["c002"], id: "rej-bom", round: round.number });
+  expect(f.read(METHOD, task.worktree)).toBe("\uFEFFGreetings world is fast and the result is practical.\n");
+  await app.review.undo(task.name, "rej-bom");
+  expect(f.read(METHOD, task.worktree)).toBe(next);
+  await app.review.undo(task.name, "acc-bom");
+  expect(f.read(METHOD)).toBe(old);
 });

@@ -11,12 +11,15 @@ const hash = (value: string | Buffer) => createHash("sha256").update(value).dige
 const revision = (value: Buffer | null) => hash(value === null ? Buffer.from([0]) : Buffer.concat([Buffer.from([1]), value]));
 type SavedEdit = { request: string; file: string; expected: string | null; target: string; applied: boolean };
 const BOM = Buffer.from([0xef, 0xbb, 0xbf]);
+const hasBom = (data: Buffer | null) => Boolean(data && data.subarray(0, 3).equals(BOM));
+const stripBom = (text: string) => (text.startsWith("\uFEFF") ? text.slice(1) : text);
 
 /** A whole file edited as text, with \n line breaks, as bytes in the file's
  *  own line endings and with its byte order mark. */
 export function fileBytes(current: Buffer, text: string) {
-  const plain = text.replace(/\r\n/g, "\n"), crlf = current.includes(Buffer.from("\r\n"));
-  return Buffer.concat([current.subarray(0, 3).equals(BOM) ? BOM : Buffer.alloc(0), Buffer.from(crlf ? plain.replace(/\n/g, "\r\n") : plain, "utf8")]);
+  const bom = hasBom(current);
+  const plain = (bom ? stripBom(text) : text).replace(/\r\n/g, "\n"), crlf = current.includes(Buffer.from("\r\n"));
+  return Buffer.concat([bom ? BOM : Buffer.alloc(0), Buffer.from(crlf ? plain.replace(/\n/g, "\r\n") : plain, "utf8")]);
 }
 
 // Follow this hunk through other decisions and earlier manual edits. Refuse
@@ -66,7 +69,7 @@ export class SourceEdits {
     const current = readBytes(safePath(task.worktree, unit.file));
     const original = textOf(this.app.repo.blob(round.after, unit.file)), text = textOf(current);
     if (original === null || text === null) throw new Error("This change has no editable text source.");
-    const lines = splitLines(text), prior = splitLines(original);
+    const lines = splitLines(stripBom(text)), prior = splitLines(stripBom(original));
     const [start, end] = unit.whole_file ? [0, lines.length] : sourceRange(prior, lines, unit.ops[0][3], unit.ops.at(-1)![4]);
     return { round: number, change, file: unit.file, revision: revision(current), start, end, text: lines.slice(start, end).join("") };
   }
@@ -84,14 +87,16 @@ export class SourceEdits {
         if (source.revision !== input.revision) throw new Error("The source changed while you were editing. Copy your draft before resetting to the saved source.");
         const task = this.app.tasks.get(name), file = safePath(task.worktree, source.file), current = readBytes(file);
         if (revision(current) !== source.revision) throw new Error("The source changed before this edit could be saved. Your draft is kept.");
-        const lines = splitLines(current?.toString("utf8") ?? "");
+        const bom = hasBom(current);
+        const lines = splitLines(stripBom(current?.toString("utf8") ?? ""));
         // Keep the following line separate when a user replaces the selection
         // without typing its final newline. Preserve CRLF files as well.
         const eol = current?.includes(Buffer.from("\r\n")) ? "\r\n" : "\n";
-        let replacement = input.text.replace(/\r\n/g, "\n").replace(/\n/g, eol);
+        let replacement = (bom && source.start === 0 ? stripBom(input.text) : input.text).replace(/\r\n/g, "\n").replace(/\n/g, eol);
         if (replacement && !replacement.endsWith("\n") && (source.text.endsWith("\n") || source.end < lines.length)) replacement += eol;
         lines.splice(source.start, source.end - source.start, replacement);
-        const data: SavedEdit = { request, file: source.file, expected: current?.toString("base64") ?? null, target: Buffer.from(lines.join("")).toString("base64"), applied: false };
+        const target = Buffer.concat([bom ? BOM : Buffer.alloc(0), Buffer.from(lines.join(""), "utf8")]);
+        const data: SavedEdit = { request, file: source.file, expected: current?.toString("base64") ?? null, target: target.toString("base64"), applied: false };
         this.app.store.execute("INSERT INTO source_edits(id,task,data) VALUES(?,?,?)", identity, name, JSON.stringify(data));
         saved = { task: name, data };
       }
@@ -105,9 +110,18 @@ export class SourceEdits {
     if (!round) throw new Error("This task has no review yet.");
     const current = readBytes(safePath(task.worktree, file));
     if (current === null) throw new Error("This source file no longer exists.");
-    const text = textOf(current);
-    if (text === null) throw new Error("This file is not text that can be edited here.");
+    const rawText = textOf(current);
+    if (rawText === null) throw new Error("This file is not text that can be edited here.");
+    const text = stripBom(rawText);
     const base = this.app.repo.blob(task.base, file), before = this.app.repo.blob(round.before, file), after = this.app.repo.blob(round.after, file);
+    const rawBase = base ? textOf(base) : null, rawBefore = before ? textOf(before) : null;
+    const editorBase = rawBase === null ? null : stripBom(rawBase), editorBefore = rawBefore === null ? null : stripBom(rawBefore);
+    // The editor omits a leading UTF-8 BOM (restored on save by fileBytes),
+    // which shifts character offsets by 1 relative to unit.text_ops. Omit
+    // inline review overlays on BOM files, matching CRLF handling.
+    if (hasBom(current) || hasBom(before) || hasBom(after)) {
+      return { round: round.number, file, revision: revision(current), text, base: editorBase, before: editorBefore, reviewed: false, reverted: [] };
+    }
     // A reject puts its text back in the worktree without a new round.
     const decisions = this.app.review.decisions(name, round), rejected = round.units.filter(unit => unit.file === file && unit.kind === "text" && decisions[unit.id] === "rejected");
     let reviewed = Boolean(after) && same(current, after), reverted: string[] = [];
@@ -123,10 +137,10 @@ export class SourceEdits {
           { ids: new Set(rejected.map(unit => unit.id)), source: () => before }).files[file];
       } catch { expected = undefined; }
       if (expected && same(current, expected))
-        return { round: round.number, file, revision: revision(current), text, base: base ? textOf(base) : null, before: before ? textOf(before) : null, reviewed: true,
+        return { round: round.number, file, revision: revision(current), text, base: editorBase, before: editorBefore, reviewed: true,
           reverted: rejected.map(unit => unit.id), worded: Object.fromEntries(worded.map(unit => [unit.id, variantEdits[unit.id].text])) };
     }
-    return { round: round.number, file, revision: revision(current), text, base: base ? textOf(base) : null, before: before ? textOf(before) : null, reviewed, reverted };
+    return { round: round.number, file, revision: revision(current), text, base: editorBase, before: editorBefore, reviewed, reverted };
   }
 
   /** Replaces a whole file of the task, keeping its line endings and byte

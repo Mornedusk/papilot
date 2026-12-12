@@ -99,8 +99,9 @@ async function readSource(root: string, file: string): Promise<Source> {
       : new Error('Could not read “{file}” as UTF-8. Check its encoding in a text editor, then save a UTF-8 copy.');
     throw Object.assign(error, { errorValues: { file } });
   }
-  // The decoder drops a byte order mark; a save puts it back.
-  return { target, data, bom: data.subarray(0, 3).equals(BOM), lines: splitLines(text) };
+  // Strip a leading byte order mark for editing; saveSource puts it back.
+  const bom = data.subarray(0, 3).equals(BOM);
+  return { target, data, bom, lines: splitLines(bom ? text.slice(1) : text) };
 }
 
 // The file as of the last commit, for showing what changed since. `./`
@@ -109,7 +110,7 @@ async function committed(root: string, file: string) {
   try {
     const { stdout } = await exec('git', ['show', `HEAD:./${file}`], { cwd: root, encoding: 'buffer', maxBuffer: 256 * 1024 * 1024, timeout: 15000 });
     const { textOf } = await engine(), text = textOf(stdout);
-    return text === null ? null : text;
+    return text === null ? null : text.replace(/^\uFEFF/, '');
   } catch { return null; }
 }
 
@@ -175,7 +176,8 @@ export async function saveSource(projectId: string, root: string, input: unknown
   if (now !== expected) throw conflict('The source changed while you were editing. Your draft is kept.');
   const eol = source.data.includes('\r\n') ? '\r\n' : '\n';
   const { splitLines, atomicWrite, opcodesWithin } = await engine();
-  const lines = splitLines(text.replace(/\r\n/g, '\n').replace(/\n/g, eol));
+  const plain = source.bom && text.startsWith('\uFEFF') ? text.slice(1) : text;
+  const lines = splitLines(plain.replace(/\r\n/g, '\n').replace(/\n/g, eol));
   const data = Buffer.concat([source.bom ? BOM : Buffer.alloc(0), Buffer.from(lines.join(''), 'utf8')]);
   atomicWrite(source.target, data);
   const ops = opcodesWithin(source.lines, lines, 1000)?.filter(([kind]) => kind !== 'equal');
