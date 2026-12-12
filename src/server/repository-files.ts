@@ -8,6 +8,7 @@ import { pathToFileURL } from 'node:url';
 import { ENGINE } from './paths.ts';
 import { existingDocument, isRootDocument } from './imports.ts';
 import { imageType } from './attachments.ts';
+import { realPath } from './real-path.ts';
 import type { RepositoryFile } from '../shared.ts';
 
 // The paper's file browser: every file and folder of its repository, of which
@@ -44,13 +45,17 @@ export async function noteDocumentFilter(root: string, document: string | null |
 }
 
 const SKIP_FOLDERS = new Set(['.git', 'node_modules', '.papilot', '__pycache__', '.venv', 'venv', '_minted']);
+// Only skip exact `.git` metadata from folder drops; trailing-dot/space aliases
+// like `.git.` or `.git ` must reach safeProjectPath and be rejected.
 const SKIP_UPLOAD = (part: string) => ['.git', '__macosx', '.ds_store'].includes(part.toLowerCase()) || part.startsWith('._');
+const isGitSegment = (part: string) => part.replace(/[. ]+$/, '').toLowerCase() === '.git';
 
-// Resolves the nearest existing ancestor's real path so symlinks cannot escape root.
+// Resolves the nearest existing ancestor's real path so symlinks, junctions
+// and Windows 8.3 short names cannot escape root or alias `.git`.
 function realAncestor(target: string) {
   let current = target;
   for (;;) {
-    try { return path.join(fs.realpathSync(current), path.relative(current, target)); }
+    try { return path.join(realPath(current), path.relative(current, target)); }
     catch { const parent = path.dirname(current); if (parent === current) return target; current = parent; }
   }
 }
@@ -60,7 +65,12 @@ function realAncestor(target: string) {
 export function safeProjectPath(
   root: string,
   value: unknown,
-  { allowSymlink = false, leafEntry = false, normalizeBackslash = process.platform === 'win32' }: { allowSymlink?: boolean; leafEntry?: boolean; normalizeBackslash?: boolean } = {},
+  {
+    allowSymlink = false,
+    leafEntry = false,
+    windows = process.platform === 'win32',
+    normalizeBackslash = windows,
+  }: { allowSymlink?: boolean; leafEntry?: boolean; windows?: boolean; normalizeBackslash?: boolean } = {},
 ): { abs: string; rel: string } {
   if (typeof value !== 'string') throw new Error('Enter a valid file path.');
   const raw = normalizeBackslash ? value.replace(/\\/g, '/') : value;
@@ -68,22 +78,28 @@ export function safeProjectPath(
   if (!normalized || !normalized.trim() || normalized.length > 4000 || /[\x00-\x1f]/.test(normalized)) throw new Error('Enter a valid file path.');
   const parts = normalized.split('/');
   if (parts.some(part => !part || part === '.' || part === '..' || part.includes(':'))) throw new Error('Enter a valid file path.');
-  if (parts.some(part => part.toLowerCase() === '.git')) throw new Error('Files inside .git cannot be changed here.');
-  const realRoot = fs.realpathSync(root);
+  if (parts.some(isGitSegment)) throw new Error('Files inside .git cannot be changed here.');
+  if (windows && parts.some(part => /[. ]$/.test(part))) throw new Error('Enter a valid file path.');
+  const realRoot = realPath(root);
   const lexical = path.resolve(realRoot, ...parts);
   const lexicalRel = path.relative(realRoot, lexical);
   if (!lexicalRel || lexicalRel.startsWith('..') || path.isAbsolute(lexicalRel)) throw new Error('Path must stay inside the paper folder.');
-  if (!allowSymlink) {
-    // When renaming/deleting a symlink entry itself, its parent directory must stay
-    // inside the repo while the symlink leaf may point elsewhere.
-    const checked = leafEntry ? realAncestor(path.dirname(lexical)) : realAncestor(lexical);
-    const rel = path.relative(realRoot, checked);
-    if (leafEntry ? (rel.startsWith('..') || path.isAbsolute(rel)) : (!rel || rel.startsWith('..') || path.isAbsolute(rel))) {
-      throw new Error('Path must stay inside the paper folder.');
-    }
-    if (rel && rel.split(path.sep).some(part => part.toLowerCase() === '.git')) {
-      throw new Error('Files inside .git cannot be changed here.');
-    }
+  // When renaming/deleting a symlink entry itself, its parent directory must stay
+  // inside the repo while the symlink leaf may point elsewhere. Non-symlink leaves
+  // (e.g. Windows 8.3 short names like GIT~1) must still resolve to their real path.
+  let leafStat: fs.Stats | undefined;
+  if (leafEntry) {
+    try { leafStat = fs.lstatSync(lexical, { throwIfNoEntry: false }); } catch { leafStat = undefined; }
+  }
+  const checkParentOnly = leafEntry && Boolean(leafStat?.isSymbolicLink());
+  const checked = checkParentOnly ? realAncestor(path.dirname(lexical)) : realAncestor(lexical);
+  const rel = path.relative(realRoot, checked);
+  const outside = checkParentOnly ? (rel.startsWith('..') || path.isAbsolute(rel)) : (!rel || rel.startsWith('..') || path.isAbsolute(rel));
+  if (!allowSymlink && outside) {
+    throw new Error('Path must stay inside the paper folder.');
+  }
+  if (!outside && rel && rel.split(path.sep).some(isGitSegment)) {
+    throw new Error('Files inside .git cannot be changed here.');
   }
   return { abs: lexical, rel: parts.join('/') };
 }
@@ -91,7 +107,7 @@ export function safeProjectPath(
 /** Lists non-ignored folders inside the repository (including empty ones) so
  *  newly created folders appear in the file tree before they hold files. */
 export async function repositoryFolders(root: string): Promise<string[]> {
-  const realRoot = fs.realpathSync(root);
+  const realRoot = realPath(root);
   const candidates: string[] = [];
   const walk = async (dir: string, rel: string, depth: number) => {
     if (depth > 20) return;
@@ -99,7 +115,7 @@ export async function repositoryFolders(root: string): Promise<string[]> {
     try { entries = await fs.promises.readdir(dir, { withFileTypes: true }); } catch { return; }
     for (const entry of entries) {
       if (!entry.isDirectory()) continue;
-      if (SKIP_FOLDERS.has(entry.name.toLowerCase())) continue;
+      if (SKIP_FOLDERS.has(entry.name.toLowerCase()) || isGitSegment(entry.name)) continue;
       const nextRel = rel ? `${rel}/${entry.name}` : entry.name;
       candidates.push(nextRel);
       await walk(path.join(dir, entry.name), nextRel, depth + 1);
@@ -155,10 +171,10 @@ export async function uploadRepositoryFiles(
   dir?: unknown,
   signal?: AbortSignal,
 ): Promise<string[]> {
-  const baseDir = typeof dir === 'string' && dir.trim() ? safeProjectPath(root, dir).rel : '';
-  if (baseDir) {
-    const baseAbs = path.join(fs.realpathSync(root), ...baseDir.split('/'));
-    const stat = await fs.promises.stat(baseAbs).catch(() => undefined);
+  const targetDir = typeof dir === 'string' && dir.trim() ? safeProjectPath(root, dir) : null;
+  const baseDir = targetDir?.rel || '';
+  if (targetDir) {
+    const stat = await fs.promises.stat(targetDir.abs).catch(() => undefined);
     if (stat && !stat.isDirectory()) throw new Error('The target folder is a file.');
   }
   const uploaded: string[] = [];
@@ -267,7 +283,7 @@ export function readRepositoryRawFile(root: string, file: unknown): { abs: strin
 
 /** Opens the repository folder (or selects a file inside it) in the local file manager. */
 export async function revealRepositoryPath(root: string, relative?: unknown): Promise<void> {
-  const realRoot = fs.realpathSync(root);
+  const realRoot = realPath(root);
   const target = typeof relative === 'string' && relative.trim() ? safeProjectPath(realRoot, relative).abs : realRoot;
   const stat = await fs.promises.stat(target).catch(() => undefined);
   if (!stat) throw Object.assign(new Error('This file or folder no longer exists.'), { statusCode: 404 });
