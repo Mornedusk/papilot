@@ -702,22 +702,43 @@ export class Library {
     if (!stored || stored.source === 'zotero') this.save(hash, { source: 'author', pages: stored?.pages ?? null, text: stored?.text ?? 'pending', added: this.now });
   }
 
-  /** Add a PDF the author gives. Given an entry, the PDF becomes that
-   * entry's, replacing any other; otherwise it goes to the entry its first
-   * pages name, unless the author took this file away from it, and is
-   * dropped when none does. */
-  async add(bytes: Uint8Array, inputs: LibraryInput[], target?: string) {
-    if (!isPdf(bytes)) throw Object.assign(new Error('This file is not a PDF.'), { statusCode: 400 });
-    const hash = createHash('sha256').update(bytes).digest('hex');
-    let input = target ? inputs.find(item => item.id === target) : undefined;
+  /** Keep a staged file on disk as a library file, restoring it if a
+   * concurrent removal took the file away. Synchronous, so nothing runs
+   * between it and the link that follows. */
+  private keepFile(hash: string, sourceFile: string, preserveSource: boolean) {
+    const file = this.own(hash);
+    if (!fs.existsSync(file)) {
+      if (preserveSource) {
+        try { fs.linkSync(sourceFile, file); }
+        catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== 'EEXIST') {
+            const temporary = path.join(this.dir, 'files', `.${randomUUID()}.tmp`);
+            try { fs.copyFileSync(sourceFile, temporary); fs.renameSync(temporary, file); }
+            finally { fs.rmSync(temporary, { force: true }); }
+          }
+        }
+      } else {
+        fs.renameSync(sourceFile, file);
+      }
+    }
+    const stored = this.stored(hash);
+    if (!stored || stored.source === 'zotero') this.save(hash, { source: 'author', pages: stored?.pages ?? null, text: stored?.text ?? 'pending', added: this.now });
+  }
+
+  private resolveTarget(inputs: LibraryInput[], target?: string) {
+    const input = target ? inputs.find(item => item.id === target) : undefined;
     if (target && !input) throw Object.assign(new Error('This entry is no longer in the bibliography. Refresh the library.'), { statusCode: 404 });
     if (input && !identify(input).ids.length) throw Object.assign(new Error('Add a DOI, arXiv identifier, author or year to this entry to keep a PDF for it.'), { statusCode: 400 });
-    this.keep(hash, bytes);
+    return input;
+  }
+
+  private async attachAuthorPdf(hash: string, ensure: (final: boolean) => void, inputs: LibraryInput[], input?: LibraryInput) {
+    ensure(Boolean(input));
     if (!input) {
       const snapshot = await this.text(hash);
       input = (snapshot && matchPdf(snapshot, inputs.filter(item => !this.rejected(identify(item).ids, hash)))) || undefined;
       if (!input) { this.dropIfUnlinked(hash); return { entry: null }; }
-      this.keep(hash, bytes);
+      ensure(true);
     }
     const known = identify(input), replaced = this.linkedHashes(known.ids).filter(other => other !== hash);
     for (const id of known.ids) this.db.prepare('DELETE FROM rejected WHERE identity = ? AND hash = ?').run(id, hash);
@@ -725,6 +746,71 @@ export class Library {
     for (const other of new Set(replaced)) this.dropIfUnlinked(other);
     this.enqueue('local', `text:${hash}`, async () => { await this.text(hash); }, () => {});
     return { entry: input.id, hash };
+  }
+
+  /** Add a PDF the author gives. Given an entry, the PDF becomes that
+   * entry's, replacing any other; otherwise it goes to the entry its first
+   * pages name, unless the author took this file away from it, and is
+   * dropped when none does. */
+  async add(bytes: Uint8Array, inputs: LibraryInput[], target?: string) {
+    if (!isPdf(bytes)) throw Object.assign(new Error('This file is not a PDF.'), { statusCode: 400 });
+    const hash = createHash('sha256').update(bytes).digest('hex');
+    const input = this.resolveTarget(inputs, target);
+    return this.attachAuthorPdf(hash, () => this.keep(hash, bytes), inputs, input);
+  }
+
+  /** Stream a PDF the author gives straight to disk without buffering the full
+   * file in memory. Rejects non-PDF payloads after checking the first 5 bytes. */
+  async addStream(stream: NodeJS.ReadableStream, inputs: LibraryInput[], target?: string, signal?: AbortSignal) {
+    const input = this.resolveTarget(inputs, target);
+    const temporary = path.join(this.dir, 'files', `.${randomUUID()}.tmp`);
+    const readable = stream as Readable;
+    const onAbort = () => {
+      if (!readable.destroyed) readable.destroy();
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+    try {
+      signal?.throwIfAborted();
+      if (readable.destroyed && !readable.readableEnded) {
+        throw readable.errored ?? Object.assign(new DOMException('Premature close', 'AbortError'), { code: 'ERR_STREAM_PREMATURE_CLOSE' });
+      }
+      const hash = createHash('sha256');
+      let head = Buffer.alloc(0), pdf: boolean | null = null;
+      try {
+        await pipeline(Readable.from((async function* () {
+          signal?.throwIfAborted();
+          if (readable.destroyed && !readable.readableEnded) {
+            throw readable.errored ?? Object.assign(new DOMException('Premature close', 'AbortError'), { code: 'ERR_STREAM_PREMATURE_CLOSE' });
+          }
+          for await (const chunk of stream) {
+            const buffer = Buffer.isBuffer(chunk) ? chunk : typeof chunk === 'string' ? Buffer.from(chunk) : Buffer.from(chunk);
+            if (pdf === null) {
+              head = Buffer.concat([head, buffer]);
+              if (head.length < 5) continue;
+              if (!(pdf = isPdf(head))) return;
+              hash.update(head);
+              const first = head;
+              head = Buffer.alloc(0);
+              yield first;
+              continue;
+            }
+            hash.update(buffer);
+            yield buffer;
+          }
+        })()), fs.createWriteStream(temporary, { flags: 'wx' }), { signal });
+      } catch (error) {
+        // Early return on a non-PDF destroys IncomingMessage, which can emit 'aborted'
+        // and abort `signal` during teardown; preserve the 400 validation error.
+        if (pdf === false) throw Object.assign(new Error('This file is not a PDF.'), { statusCode: 400 });
+        throw error;
+      }
+      if (!pdf) throw Object.assign(new Error('This file is not a PDF.'), { statusCode: 400 });
+      const digest = hash.digest('hex');
+      return await this.attachAuthorPdf(digest, final => this.keepFile(digest, temporary, !final), inputs, input);
+    } finally {
+      signal?.removeEventListener('abort', onAbort);
+      await fs.promises.rm(temporary, { force: true }).catch(() => undefined);
+    }
   }
 
   /** Add a PDF an agent found at a public address for an entry without one.

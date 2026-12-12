@@ -130,6 +130,19 @@ test('project files support streaming multipart uploads (single, folder, large, 
     assert.equal(badDirRes.status, 400);
     assert.equal(fs.existsSync(path.join(f.repo, '.git/a.txt')), false);
 
+    // Multipart text fields are rejected (fields: 0), while streaming file uploads above the JSON limit succeed.
+    const fieldOnly = new FormData();
+    fieldOnly.append('dir', 'figures');
+    const fieldOnlyRes = await fetch(`${f.url}/api/projects/paper/files/upload`, { method: 'POST', headers: f.headers, body: fieldOnly });
+    assert.equal(fieldOnlyRes.status, 413);
+
+    const mixedForm = new FormData();
+    mixedForm.append('note', 'unexpected text field');
+    mixedForm.append('file', new Blob(['x']), 'mixed.txt');
+    const mixedRes = await fetch(`${f.url}/api/projects/paper/files/upload`, { method: 'POST', headers: f.headers, body: mixedForm });
+    assert.equal(mixedRes.status, 413);
+    fs.rmSync(path.join(f.repo, 'mixed.txt'), { force: true });
+
     // Missing CSRF token is still rejected on mutating upload requests.
     const noCsrf = new FormData();
     noCsrf.append('file', new Blob(['x']), 'x.txt');
@@ -228,6 +241,16 @@ test('project files support folder creation, rename, delete, raw preview/downloa
       assert.equal(fs.existsSync(path.join(f.repo, 'notes.tex')), true);
       fs.unlinkSync(path.join(f.repo, 'notes.tex'));
     }
+
+    // Oversized JSON payloads (> 4 MiB global bodyLimit) are rejected on standard routes with 413.
+    const oversized = JSON.stringify({ path: 'a'.repeat(5 * 1024 * 1024) });
+    const tooLargeFolder = await f.app.inject({
+      method: 'POST',
+      url: '/api/projects/paper/files/folder',
+      headers: { host: new URL(f.url).host, ...json },
+      payload: oversized,
+    });
+    assert.equal(tooLargeFolder.statusCode, 413);
 
     // Non-local reveal (e.g. forwarded by Tailscale) returns unavailable instead of executing an OS opener.
     const remoteReveal = await f.app.inject({

@@ -232,7 +232,9 @@ export async function buildApp(options: AppOptions) {
     if (['annotation_create', 'annotation_update', 'annotation_delete', 'annotation_restore'].includes(args[1])) manuscripts.emit('change');
     return result;
   };
-  const app = Fastify({ logger: false, bodyLimit: Number.MAX_SAFE_INTEGER });
+  // Default 4 MiB cap protects buffered JSON routes from unbounded RAM growth;
+  // larger JSON endpoints set explicit per-route limits and file uploads stream.
+  const app = Fastify({ logger: false, bodyLimit: 4 * 1024 * 1024 });
   if (!options.library) app.addHook('onClose', async () => { await stopLibrary(); });
   if (ownsOverleaf) app.addHook('onClose', async () => { await overleaf.stop(); });
   const buildSettingsChanged = (projectId: string) => changes.buildSettingsChanged(projectId);
@@ -287,9 +289,7 @@ export async function buildApp(options: AppOptions) {
   registerAiReviewRoutes(app, store, manuscripts);
   const project = (param = 'id') => ({ config: { resource: { project: param } } }), task = { config: { resource: { task: 'id' } } };
   registerOverleafRoutes(app, overleaf, () => project(), request => isLocalRequest(request.headers, listener.port));
-  app.addContentTypeParser('application/octet-stream', { parseAs: 'buffer' }, (_request, body, done) => done(null, body));
   app.register(async uploads => {
-    uploads.removeContentTypeParser('application/octet-stream');
     uploads.addContentTypeParser('application/octet-stream', (_request, payload, done) => done(null, payload));
     uploads.post<{ Params: { id: string } }>('/api/projects/:id/attachments', project(), async (request, reply) => {
       if (!request.body || typeof (request.body as NodeJS.ReadableStream).pipe !== 'function') throw new Error('Upload a file as binary data.');
@@ -302,6 +302,7 @@ export async function buildApp(options: AppOptions) {
       const closed = () => { if (!reply.raw.writableFinished) aborted(); };
       request.raw.on('aborted', aborted);
       reply.raw.on('close', closed);
+      if (request.raw.aborted || request.raw.destroyed || (reply.raw.destroyed && !reply.raw.writableFinished)) aborted();
       try { return await workspace.attachments.uploadStream(request.params.id, name, request.body as NodeJS.ReadableStream, controller.signal); }
       finally { request.raw.off('aborted', aborted); reply.raw.off('close', closed); }
     });
@@ -687,7 +688,7 @@ export async function buildApp(options: AppOptions) {
   // A waiting picker request would otherwise hold shutdown open.
   app.addHook('preClose', async () => closeFolderPicker());
   // Legacy base64 clients still buffer JSON; browser file uploads use the streaming route above.
-  app.post('/api/imports', request => { requireMultiPaper(); return imports!.create((request.body || {}) as any); });
+  app.post('/api/imports', { bodyLimit: 90 * 1024 * 1024 }, request => { requireMultiPaper(); return imports!.create((request.body || {}) as any); });
   app.get<{ Params: { id: string } }>('/api/imports/:id', request => { requireMultiPaper(); return imports!.get(request.params.id); });
   app.post<{ Params: { id: string } }>('/api/imports/:id/build', request => { requireMultiPaper(); return imports!.build(request.params.id, (request.body || {}) as any); });
   app.post<{ Params: { id: string } }>('/api/imports/:id/repair', request => { requireMultiPaper(); return imports!.build(request.params.id, (request.body || {}) as any, (root, error) => workspace.repairImport(root, error, { agent: agent((request.body as any)?.agent) })); });
@@ -717,7 +718,7 @@ export async function buildApp(options: AppOptions) {
     // AI review writes its notes on the PDF, which a Markdown document does not have.
     return { skills: loadSkills(root).filter(skill => (!skill.formats || skill.formats.includes(format)) && !(format === 'markdown' && skill.output === 'annotations')).map(listedSkill) };
   });
-  app.post('/api/tasks', { config: { resource: { project: 'projectId', from: 'body' } } }, async request => {
+  app.post('/api/tasks', { config: { resource: { project: 'projectId', from: 'body' } }, bodyLimit: 64 * 1024 * 1024 }, async request => {
     const b = request.body as any, skill = skillName(b.skill), attachments = attachmentIds(b.attachments);
     if (b.annotations !== undefined && (!Array.isArray(b.annotations) || b.annotations.some((id: unknown) => typeof id !== 'string' || !id || id.length > 64))) throw new Error('Select valid PDF notes for this task.');
     const annotations: string[] | undefined = b.annotations, groupInstructions = parseGroupInstructions(b.groupInstructions);
@@ -849,7 +850,7 @@ export async function buildApp(options: AppOptions) {
     return retryReviewRead(connectReview, store.project(current.projectId).path, async client =>
       taskSource(await client.get<SourceFileRead>(`${taskRoute(current.name)}/source/file?file=${encodeURIComponent(file)}`)));
   });
-  app.post<{ Params: { id: string } }>('/api/tasks/:id/source', task, async request => {
+  app.post<{ Params: { id: string } }>('/api/tasks/:id/source', { ...task, bodyLimit: 64 * 1024 * 1024 }, async request => {
     const current = store.task(request.params.id), project = store.project(current.projectId), b = (request.body || {}) as any;
     const client = await connectReview(project.path), route = `${taskRoute(current.name)}/source/file`;
     const input = { id: string(b.id, 'Source edit ID', 80), round: b.round, file: string(b.file, 'Source file', 1024), revision: b.revision, text: b.text };
@@ -977,7 +978,7 @@ export async function buildApp(options: AppOptions) {
     const filename = `papilot-${task.name}-r${round}-${side}.pdf`;
     return reply.type('application/pdf').header('Content-Disposition', `${request.query.download === '1' ? 'attachment' : 'inline'}; filename="${filename}"`).sendFile(path.basename(pdf), path.dirname(pdf), { cacheControl: false });
   });
-  app.post<{ Params: { id: string } }>('/api/tasks/:id/messages', task, async request => {
+  app.post<{ Params: { id: string } }>('/api/tasks/:id/messages', { ...task, bodyLimit: 64 * 1024 * 1024 }, async request => {
     const b = request.body as any, task = store.task(request.params.id), feedback = b.feedback === true, name = skillName(b.skill);
     const attachments = attachmentIds(b.attachments);
     if (feedback && attachments.length) throw new Error('Send attachments with a message, separately from review feedback.');
@@ -1259,10 +1260,25 @@ export async function buildApp(options: AppOptions) {
   });
   // A PDF the author adds, to the entry it is dropped on or to the one its
   // first pages name.
-  app.post<{ Params: { id: string }; Querystring: { entry?: string } }>('/api/projects/:id/library/pdf', project(), async request => {
-    if (!Buffer.isBuffer(request.body)) throw new Error('Upload the PDF as binary data.');
-    const { entries } = await libraryInputs(store.project(request.params.id).path, false);
-    return papers().add(request.body, entries, request.query.entry || undefined);
+  app.register(async uploads => {
+    uploads.addContentTypeParser('application/octet-stream', (_request, payload, done) => done(null, payload));
+    uploads.post<{ Params: { id: string }; Querystring: { entry?: string } }>('/api/projects/:id/library/pdf', project(), async (request, reply) => {
+      if (!request.body || typeof (request.body as NodeJS.ReadableStream).pipe !== 'function') throw new Error('Upload the PDF as binary data.');
+      const controller = new AbortController();
+      const aborted = () => controller.abort();
+      const closed = () => { if (!reply.raw.writableFinished) aborted(); };
+      request.raw.on('aborted', aborted);
+      reply.raw.on('close', closed);
+      if (request.raw.aborted || request.raw.destroyed || (reply.raw.destroyed && !reply.raw.writableFinished)) aborted();
+      try {
+        const { entries } = await libraryInputs(store.project(request.params.id).path, false);
+        controller.signal.throwIfAborted();
+        return await papers().addStream(request.body as NodeJS.ReadableStream, entries, request.query.entry || undefined, controller.signal);
+      } finally {
+        request.raw.off('aborted', aborted);
+        reply.raw.off('close', closed);
+      }
+    });
   });
   app.post<{ Params: { id: string } }>('/api/projects/:id/library/remove', project(), async request => {
     const b = request.body as any;
@@ -1418,7 +1434,7 @@ export async function buildApp(options: AppOptions) {
   };
   app.get<{ Params: { id: string } }>('/api/projects/:id/files', project(), async request => listProjectFiles(request.params.id));
   app.register(async uploads => {
-    await uploads.register(multipart, { preservePath: true, limits: { fileSize: Infinity, files: Infinity, parts: Infinity, fields: Infinity } });
+    await uploads.register(multipart, { preservePath: true, limits: { fileSize: Infinity, files: Infinity, parts: Infinity, fields: 0 } });
     uploads.post<{ Params: { id: string }; Querystring: { dir?: string } }>('/api/projects/:id/files/upload', project(), async (request, reply) => {
       const current = store.project(request.params.id);
       const controller = new AbortController();
@@ -1426,6 +1442,7 @@ export async function buildApp(options: AppOptions) {
       const closed = () => { if (!reply.raw.writableFinished) aborted(); };
       request.raw.on('aborted', aborted);
       reply.raw.on('close', closed);
+      if (request.raw.aborted || request.raw.destroyed || (reply.raw.destroyed && !reply.raw.writableFinished)) aborted();
       try {
         const uploaded = await serialGit(current.id, () => workspace.exclusiveCommit(current.id, () =>
           uploadRepositoryFiles(current.path, request.files(), request.query.dir, controller.signal)));
@@ -1535,7 +1552,7 @@ export async function buildApp(options: AppOptions) {
   });
   app.get<{ Params: { id: string }; Querystring: { file?: string } }>('/api/projects/:id/manuscript/source', project(), async request =>
     authored(request.params.id, await readFile(store.project(request.params.id).path, request.query.file)));
-  app.post<{ Params: { id: string } }>('/api/projects/:id/manuscript/source', project(), request => {
+  app.post<{ Params: { id: string } }>('/api/projects/:id/manuscript/source', { ...project(), bodyLimit: 64 * 1024 * 1024 }, request => {
     const project = store.project(request.params.id);
     // Like reverting a change: one Git write at a time, never during a commit.
     return serialGit(project.id, () => workspace.exclusiveCommit(project.id, async () => {
@@ -1744,7 +1761,7 @@ export async function buildApp(options: AppOptions) {
   });
   // Live Typst preview from an unsaved editor buffer: compiles directly to PDF
   // bytes without writing to the repository or waiting for a full build + map.
-  app.post<{ Params: { id: string }; Body: { file?: unknown; text?: unknown; document?: unknown } }>('/api/projects/:id/manuscript/typst-preview', { ...project(), bodyLimit: 4 * 1024 * 1024 }, async (request, reply) => {
+  app.post<{ Params: { id: string }; Body: { file?: unknown; text?: unknown; document?: unknown } }>('/api/projects/:id/manuscript/typst-preview', { ...project(), bodyLimit: 8 * 1024 * 1024 }, async (request, reply) => {
     const paper = store.project(request.params.id), body = (request.body || {}) as { file?: unknown; text?: unknown; document?: unknown };
     const file = typeof body.file === 'string' ? body.file : '';
     const text = typeof body.text === 'string' ? body.text : null;
