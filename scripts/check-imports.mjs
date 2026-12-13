@@ -26,7 +26,7 @@ await server.listen({ host: '127.0.0.1', port: 0 });
 try {
   const context = await browser.newContext({ locale: 'en-US', viewport: { width: 1280, height: 850 } });
   // A browser on this computer gets the system picker; other devices browse in the page.
-  let picker = { unavailable: true }, releasePicker = () => undefined, holdListing = false, releaseListing = () => undefined;
+  let picker = { unavailable: true }, releasePicker = () => undefined, holdNextListing = null;
   const mockApi = async route => {
     const url = new URL(route.request().url()), method = route.request().method();
     if (url.pathname.startsWith('/api/imports')) {
@@ -53,10 +53,11 @@ try {
       // Folders on the computer running Papilot; unknown paths open the nearest listed folder.
       const tree = { '/': ['papers', 'Users'], '/Users': ['you'], '/Users/you': ['Downloads', 'papers'], '/Users/you/papers': ['large-local-paper', 'thesis'], '/Users/you/papers/large-local-paper': [], '/Users/you/papers/thesis': [], '/Users/you/Downloads': [], '/papers': ['large-local-paper'], '/papers/large-local-paper': [] };
       const body = route.request().postDataJSON(); requests.push({ route: url.pathname, body });
-      if (holdListing) await new Promise(resolve => { releaseListing = resolve; });
+      if (holdNextListing) { const hold = holdNextListing; holdNextListing = null; await hold; }
+      if (body.path?.trim().startsWith('/shared/private')) return route.fulfill({ status: 403, json: { error: 'Permission denied' } }).catch(() => undefined);
       let current = body.path?.trim().replace(/(.)\/$/, '$1') || '/Users/you';
       while (!tree[current]) current = current.slice(0, current.lastIndexOf('/')) || '/';
-      return route.fulfill({ json: { path: current, parent: current === '/' ? null : current.slice(0, current.lastIndexOf('/')) || '/', folders: tree[current].map(name => ({ name, path: (current === '/' ? '' : current) + '/' + name })) } });
+      return route.fulfill({ json: { path: current, parent: current === '/' ? null : current.slice(0, current.lastIndexOf('/')) || '/', folders: tree[current].map(name => ({ name, path: (current === '/' ? '' : current) + '/' + name })) } }).catch(() => undefined);
     }
     if (url.pathname === '/api/runtime/requirements') return route.fulfill({ json: readyRequirements });
     if (url.pathname === '/api/state') return route.fulfill({ json: state });
@@ -81,6 +82,23 @@ try {
   // A browser can type the folder path or browse for it.
   assert.equal(await dialog.getByRole('textbox', { name: 'Folder path', exact: true }).isVisible(), true);
   assert.equal(await dialog.getByRole('button', { name: 'Browse…', exact: true }).isVisible(), true);
+  const dragField = dialog.getByRole('textbox', { name: 'Folder path', exact: true });
+  await dragField.fill('/Users/you/papers/large-local-paper');
+  await dialog.locator('.modal').evaluate(element => Promise.all(element.getAnimations().map(animation => animation.finished)));
+  const fieldBounds = await dragField.boundingBox(), modalBounds = await dialog.locator('.modal').boundingBox();
+  const y = fieldBounds.y + fieldBounds.height / 2, outside = modalBounds.x - 15;
+  await page.mouse.move(fieldBounds.x + 130, y);
+  await page.mouse.down();
+  await page.mouse.move(fieldBounds.x + 20, y, { steps: 5 });
+  assert.ok(await dragField.evaluate(field => field.selectionEnd > field.selectionStart), 'The drag selects text before crossing the edge');
+  await page.mouse.move(outside, y, { steps: 10 });
+  await page.mouse.up();
+  assert.equal(await dialog.isVisible(), true, 'A selection starting in the dialog does not dismiss it upon release outside');
+  assert.equal(await dragField.inputValue(), '/Users/you/papers/large-local-paper');
+  await page.mouse.click(outside, y);
+  await dialog.waitFor({ state: 'hidden' });
+  await page.getByRole('button', { name: 'Import or open', exact: true }).first().click();
+  await dialog.waitFor();
   const [folderButton, zipButton] = await dialog.locator('.import-options button').evaluateAll(buttons => buttons.map(button => { const rect = button.getBoundingClientRect(); return { y: rect.y, height: rect.height }; }));
   assert.ok(Math.abs(folderButton.y - zipButton.y) < 1); assert.ok(folderButton.height <= 32 && zipButton.height <= 32);
   await dialog.screenshot({ animations: 'disabled', path: 'test-results/import-start.png' });
@@ -209,13 +227,52 @@ try {
   assert.equal(await page.getByRole('dialog', { name: 'New document' }).isVisible(), true);
   await page.waitForFunction(() => document.activeElement?.getAttribute('name') === 'path');
   // A path typed while the list loads is kept, and the field keeps focus.
-  holdListing = true; await field.fill(''); await browse.click();
-  await page.getByText('Loading folders…', { exact: true }).waitFor();
-  await field.fill('/papers/typed-during-listing');
-  holdListing = false; releaseListing();
-  await page.getByRole('list', { name: '/Users/you' }).waitFor();
+  let releaseListing = () => undefined;
+  holdNextListing = new Promise(resolve => { releaseListing = resolve; });
+  await field.fill('');
+  const pendingListing = page.waitForRequest(request => new URL(request.url()).pathname === '/api/folders');
+  try {
+    await browse.click();
+    await pendingListing;
+    await page.getByText('Loading folders…', { exact: true }).waitFor();
+    await field.fill('/papers/typed-during-listing');
+    await page.getByRole('list', { name: '/papers', exact: true }).waitFor();
+  } finally { holdNextListing = null; releaseListing(); }
+  await page.getByRole('list', { name: '/papers', exact: true }).waitFor();
   assert.equal(await field.inputValue(), '/papers/typed-during-listing');
   assert.equal(await field.evaluate(element => element === document.activeElement), true);
+  await field.fill('/Users/you/papers');
+  await page.getByRole('list', { name: '/Users/you/papers', exact: true }).getByRole('button', { name: 'thesis', exact: true }).waitFor();
+  assert.equal(await field.evaluate(element => element === document.activeElement), true);
+  // A failed lookup hides stale navigation until a readable path recovers the listing.
+  await field.fill('/shared/private');
+  await dialog.getByRole('alert').filter({ hasText: 'Permission denied' }).waitFor();
+  assert.equal(await dialog.getByRole('button', { name: 'Parent folder', exact: true }).count(), 0);
+  assert.equal(await dialog.getByText('Loading folders…', { exact: true }).count(), 0);
+  assert.equal(await dialog.getByRole('button', { name: 'Open this folder', exact: true }).isDisabled(), true);
+  assert.equal(await field.inputValue(), '/shared/private');
+  await field.fill('/Users/you/papers');
+  await page.getByRole('list', { name: '/Users/you/papers', exact: true }).getByRole('button', { name: 'thesis', exact: true }).waitFor();
+  assert.equal(await dialog.getByRole('alert').count(), 0);
+  assert.equal(await dialog.getByRole('button', { name: 'Parent folder', exact: true }).isEnabled(), true);
+  assert.equal(await dialog.getByRole('button', { name: 'Open this folder', exact: true }).isEnabled(), true);
+  assert.equal(await field.evaluate(element => element === document.activeElement), true);
+  await field.fill('/papers/typed-during-listing');
+  await page.getByRole('list', { name: '/papers', exact: true }).waitFor();
+  // Pressing Escape from the typed path collapses the folder list without closing the dialog; a second Escape closes it.
+  await page.keyboard.press('Escape');
+  await page.getByText('Folders on the computer running Papilot', { exact: true }).waitFor({ state: 'detached' });
+  assert.equal(await dialog.isVisible(), true);
+  assert.equal(await field.inputValue(), '/papers/typed-during-listing');
+  assert.equal(await field.evaluate(element => element === document.activeElement), true);
+  await page.keyboard.press('Escape');
+  await dialog.waitFor({ state: 'hidden' });
+  await page.getByRole('button', { name: 'Document: My paper', exact: true }).click();
+  await page.getByRole('menuitem', { name: 'Import or open', exact: true }).click();
+  await dialog.waitFor();
+  await field.fill('/papers/typed-during-listing');
+  await browse.click();
+  await page.getByRole('list', { name: '/papers', exact: true }).waitFor();
   await page.getByRole('button', { name: 'Cancel', exact: true }).click();
   await page.getByText('Folders on the computer running Papilot', { exact: true }).waitFor({ state: 'detached' });
   await browse.click();
@@ -281,9 +338,22 @@ try {
   try {
     const phone = await touchContext.newPage(); await phone.goto(`http://127.0.0.1:${server.server.address().port}`);
     await phone.getByRole('button', { name: '显示任务列表', exact: true }).click();
-    await phone.getByRole('button', { name: '文档：My paper', exact: true }).click();
+    const switcher = phone.getByRole('button', { name: '文档：My paper', exact: true });
+    await switcher.click();
+    const switcherBox = await switcher.boundingBox();
     await phone.getByRole('menuitem', { name: '导入或打开', exact: true }).click();
     const phoneDialog = phone.getByRole('dialog', { name: '新建文档', exact: true }), input = phoneDialog.getByRole('textbox', { name: '文档或仓库链接', exact: true });
+    await input.waitFor();
+    await phoneDialog.locator('.modal').evaluate(element => Promise.all(element.getAnimations().map(animation => animation.finished)));
+    const sheetBox = await phoneDialog.locator('.modal').boundingBox();
+    const tapX = switcherBox.x + switcherBox.width / 2, tapY = switcherBox.y + switcherBox.height / 2;
+    assert.ok(tapX > 0 && tapX < 390 && tapY < sheetBox.y, 'Document switcher sits behind the upper backdrop on a phone');
+    await phone.touchscreen.tap(tapX, tapY);
+    await phoneDialog.waitFor({ state: 'hidden' });
+    await phone.waitForTimeout(100);
+    assert.equal(await phone.getByRole('menuitem', { name: '导入或打开', exact: true }).count(), 0, 'Backdrop tap must not activate the underlying document switcher');
+    await switcher.click();
+    await phone.getByRole('menuitem', { name: '导入或打开', exact: true }).click();
     await input.waitFor();
     await phoneDialog.screenshot({ animations: 'disabled', path: 'test-results/import-link-touch-zh.png' });
     const dimensions = await input.evaluate(el => ({ size: parseFloat(getComputedStyle(el).fontSize), height: el.getBoundingClientRect().height, coarse: matchMedia('(pointer: coarse)').matches }));

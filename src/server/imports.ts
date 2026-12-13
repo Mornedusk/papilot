@@ -21,7 +21,7 @@ const execute = promisify(execFile);
 const skip = (name: string) => ['.git', '__macosx', '.ds_store', 'node_modules', '.papilot'].includes(name.toLowerCase()) || name.startsWith('._');
 // Disable line-ending conversion so imported repositories commit working-tree
 // bytes as-is on Windows (`core.autocrlf=true`), matching `engine/src/core/git.ts`.
-const git = async (root: string, ...args: string[]) => (await execute('git', ['-C', root, '-c', 'core.autocrlf=false', ...args], { timeout: 30000, maxBuffer: 8 * 1024 * 1024 })).stdout.trim();
+const git = async (root: string, args: string[], timeout = 30000) => (await execute('git', ['-C', root, '-c', 'core.autocrlf=false', ...args], { timeout, maxBuffer: 8 * 1024 * 1024 })).stdout.trim();
 function safeName(name: unknown): string {
   if (typeof name !== 'string' || !name || name.length > 4000 || /[\\\x00-\x1f:]/.test(name) || name.startsWith('/') || name.split('/').some(part => !part || part === '.' || part === '..')) throw new Error('Invalid file path in upload.');
   return name;
@@ -38,7 +38,7 @@ const configModule = (): Promise<Config> => import(pathToFileURL(path.join(ENGIN
 // the folder itself.
 async function config(root: string): Promise<Record<string, unknown>> {
   let top: string | undefined;
-  try { top = await git(root, 'rev-parse', '--show-toplevel'); } catch { /* Not a repository yet. */ }
+  try { top = await git(root, ['rev-parse', '--show-toplevel']); } catch { /* Not a repository yet. */ }
   if (top && realPath(top) === realPath(root)) return (await configModule()).readSettings(root);
   const { legacySettings } = await import(pathToFileURL(path.join(ENGINE, 'src/core/legacy-state.ts')).href) as LegacyState;
   return legacySettings(root) ?? {};
@@ -137,18 +137,20 @@ export async function rememberMain(root: string, main: string, engine: string) {
 }
 async function repositoryRoot(root: string) {
   let top: string | undefined;
-  try { top = await git(root, 'rev-parse', '--show-toplevel'); } catch { /* A plain folder needs Git. */ }
+  try { top = await git(root, ['rev-parse', '--show-toplevel']); } catch { /* A plain folder needs Git. */ }
   if (top && realPath(top) !== realPath(root)) throw new Error('This folder belongs to a parent Git repository. Select its root folder, or upload a copy.');
   return top;
 }
 export async function prepareRepository(root: string, message = 'Import paper into Papilot') {
   const top = await repositoryRoot(root);
-  if (!top) await git(root, 'init', '-q');
-  try { await git(root, 'rev-parse', '--verify', 'HEAD'); return; } catch { /* Empty repositories need their first snapshot. */ }
+  if (!top) await git(root, ['init', '-q']);
+  try { await git(root, ['rev-parse', '--verify', 'HEAD']); return; } catch { /* Empty repositories need their first snapshot. */ }
   // Do not change the author's global identity or overwrite their ignore rules.
   if (!fs.existsSync(path.join(root, '.gitignore'))) fs.writeFileSync(path.join(root, '.gitignore'), '*.aux\n*.log\n*.fls\n*.fdb_latexmk\n*.synctex.gz\n*.toc\n*.out\n.DS_Store\n');
-  await git(root, 'add', '--all');
-  await git(root, '-c', 'user.name=Papilot', '-c', 'user.email=papilot@localhost', '-c', 'commit.gpgsign=false', '-c', 'core.hooksPath=/dev/null', 'commit', '-qm', message);
+  // A local project can contain far more files and bytes than an upload.
+  const snapshotTimeout = 5 * 60 * 1000;
+  await git(root, ['add', '--all'], snapshotTimeout);
+  await git(root, ['-c', 'user.name=Papilot', '-c', 'user.email=papilot@localhost', '-c', 'commit.gpgsign=false', '-c', 'core.hooksPath=/dev/null', 'commit', '-qm', message], snapshotTimeout);
 }
 // The desktop app opens a folder the way an editor does. A paper already in
 // Papilot opens again; any other folder with a clear main file is added as it
