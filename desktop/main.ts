@@ -276,6 +276,10 @@ else {
     const root = nix && process.env.PAPILOT_DESKTOP_ROOT ? process.env.PAPILOT_DESKTOP_ROOT : app.isPackaged ? path.join(process.resourcesPath, 'server') : path.resolve(fileURLToPath(new URL('../..', import.meta.url)));
     const node = nix ? process.env.PAPILOT_DESKTOP_NODE : app.isPackaged ? path.join(process.resourcesPath, 'runtime/bin', process.platform === 'win32' ? 'node.exe' : 'node') : process.env.PAPILOT_DESKTOP_NODE;
     if (!node) throw new Error('Use npm run desktop to start the development app.');
+    const bundledCloudflaredCandidate = !nix && app.isPackaged
+      ? path.join(process.resourcesPath, 'runtime/bin', process.platform === 'win32' ? 'cloudflared.exe' : 'cloudflared')
+      : '';
+    const bundledCloudflared = bundledCloudflaredCandidate && fs.existsSync(bundledCloudflaredCandidate) ? bundledCloudflaredCandidate : '';
     const read = (file: string) => { try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return null; } };
     // Only packaged apps know their shell and install update layers or host installers.
     const bundle: Bundle = { root, version: read(path.join(root, 'package.json'))?.version || '',
@@ -343,6 +347,7 @@ else {
       // Node's fetch and SDK HTTP clients can use the system proxy as well.
       env.NODE_USE_ENV_PROXY = '1';
       if (bundle.fingerprint) { env.PAPILOT_DESKTOP_BUNDLE = root; env.PAPILOT_DESKTOP_FINGERPRINT = bundle.fingerprint; }
+      if (bundledCloudflared) env.PAPILOT_BUNDLED_CLOUDFLARED_PATH = bundledCloudflared;
       if (installerMode && installerAssetKey) {
         env.PAPILOT_DESKTOP_INSTALLER_MODE = installerMode;
         env.PAPILOT_DESKTOP_ASSET_KEY = installerAssetKey;

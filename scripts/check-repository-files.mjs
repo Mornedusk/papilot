@@ -383,6 +383,17 @@ try {
   await expect(word('reviewers')).toBeVisible({ timeout: 60000 });
   assert.equal(store.annotations('paper').find(item => item.comment === 'New floating note retained on failure')?.document, 'thesis/main.tex');
 
+  // Opening a repository file from a task view keeps the newly opened source
+  // tab selected rather than letting New task overwrite it.
+  await page.locator('#task-sidebar .task-link', { hasText: 'Older' }).click();
+  await expect(tabs.getByRole('tab', { name: 'Older' })).toHaveAttribute('aria-selected', 'true');
+  await menu.click();
+  await files.getByRole('button', { name: 'notes.tex', exact: true }).click();
+  await expect(tabs.getByRole('tab', { name: /notes\.tex/ })).toHaveAttribute('aria-selected', 'true');
+  await expect(page.locator('.source-panel .cm-content')).toContainText('Notes.');
+  await shot('open-from-task');
+  await tabs.locator('[data-tab="source"] .panel-tab-close').click();
+
   // Inspect dark-mode desktop and mobile layouts of the repository files menu.
   await page.emulateMedia({ colorScheme: 'dark' });
   await menu.click();

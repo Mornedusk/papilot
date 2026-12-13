@@ -1,3 +1,35 @@
+## Headless Linux servers with Papilot Connect
+
+To run Papilot on a headless workstation, GPU node, or remote Linux server without a local browser or desktop environment:
+
+1. Install Papilot on the server (`npm install -g papilot` with Node.js 22.22+, Git, and TeX Live).
+2. Sign in and link the server from SSH using the browser device flow:
+
+```sh
+papilot connect login --label lab-gpu-1
+```
+
+Open the printed URL on your laptop or phone to approve the sign-in. Papilot saves the opt-in Connect configuration in `~/.papilot/connect/config.json`, downloads the pinned `cloudflared` binary automatically, and links this server to your Papilot Connect account.
+
+3. Start Papilot in headless mode, or install it as a background `systemd --user` service:
+
+```sh
+# Foreground
+papilot --headless
+
+# Background service (Linux systemd --user / macOS launchd)
+papilot service install
+sudo loginctl enable-linger "$USER"   # Linux: keep running after SSH logout and start on boot
+```
+
+Useful management commands:
+
+- `papilot connect status` (`--json` for scripts), `papilot connect link`, `papilot connect unlink`, `papilot connect logout`
+- `papilot service status`, `papilot service restart`, `papilot service logs`, `papilot service stop`
+- `papilot doctor` checks the installed `systemd --user` / `launchd` service paths and data folder.
+
+Once running, switch to the server from the sidebar computer switcher in Papilot on your laptop, desktop, or phone—or open its remote URL directly. In headless mode (`--headless` / `PAPILOT_HEADLESS=1`, enabled automatically on Linux hosts without `DISPLAY` or `WAYLAND_DISPLAY`), Papilot uses the built-in browser folder picker instead of invoking a desktop dialog.
+
 ## How phone and tablet access works
 
 Papilot's server binds **strictly to `127.0.0.1`** on your host computer (Mac, Windows or Linux). Your host keeps your `.tex` files, Git worktrees, TeX distribution and agent sign-ins; your phone or tablet opens the same workspace in Mobile Safari or Chrome over a private **Tailscale** connection (or an SSH tunnel).
@@ -13,7 +45,7 @@ Tasks, drafts, PDF notes and in-progress reviews live on the host, so you can st
 ```sh
 export PAPILOT_PUBLIC_ORIGIN=https://your-host.your-tailnet.ts.net:8443
 export PAPILOT_TAILSCALE_LOGIN=you@example.com
-papilot service install   # macOS launchd service (or start papilot with these variables set)
+papilot service install   # macOS launchd / Linux systemd --user service (or start papilot with these variables set)
 tailscale serve --bg --https=8443 http://127.0.0.1:7274
 ```
 

@@ -827,12 +827,17 @@ function TaskNotes({ notes, currentKey, actions, onShow, controller, cards }: { 
   </section>;
 }
 
+// A new publication may still have the previous round's job until its
+// first poll. Never display that job's progress, elapsed time, or queued state.
+function activeReviewJob(task: Task) {
+  const job = task.review?.job;
+  return job && ['queued', 'running'].includes(job.status)
+    && (!task.pendingBuild || task.pendingBuild.job === job.id) ? job : null;
+}
+
 function PendingComparison({ task, busy, onBuild, markdown = false }: { task: Task; busy: boolean; onBuild: () => void; markdown?: boolean }) {
   const answered = noManuscriptChanges(task);
-  // A new publication may still have the previous round's job until its
-  // first poll. Never display that job's progress or elapsed time.
-  const job = task.review?.job && ['queued', 'running'].includes(task.review.job.status)
-    && (!task.pendingBuild || task.pendingBuild.job === task.review.job.id) ? task.review.job : null;
+  const job = activeReviewJob(task);
   let title = answered ? t('No document changes') : markdown ? t('Changes') : t('PDF comparison');
   let detail = answered ? t('This task did not change the document. Read the answer in the chat.') : markdown ? '' : t('Only document changes need a PDF comparison. Answers to questions are in the chat.');
   if (task.status === 'building') {
@@ -922,7 +927,8 @@ function ManuscriptView({ evidenceActions, evidenceFocus, onEvidenceShown, shows
   useEffect(() => { if (notesRequest) { showMode('pdf'); setReadingNotes(true); } }, [notesRequest]);
   useEffect(() => { if (returnedPlace) showMode('pdf'); }, [returnedPlace]);
   const notesPanel = useRef<NotesHandle>(null);
-  const markdownDoc = Boolean(project.origin || (build?.document && isMarkdown(build.document)));
+  const doc = manuscriptDocument(data);
+  const markdownDoc = Boolean(project.origin || (doc && isMarkdown(doc)));
   const typstLiveUrl = useTypstLivePreview({ projectId: project.id, document: build?.document, buildKey: build?.key, draft: source.draft, token });
   useImperativeHandle(navigationGuard, () => ({ save: async () => {
     if (pdf.current && !await pdf.current.save()) return false;
@@ -959,7 +965,7 @@ function ManuscriptView({ evidenceActions, evidenceFocus, onEvidenceShown, shows
   // The last build's problems sit beside Recompile and open only when asked;
   // in Changes, moving to a changed line in the editor shows its change.
   modeRef.current = mode;
-  const problemsButton = !markdownDoc && <ProblemsButton ref={problems} counts={build?.problems} status={build?.status} failureId={build?.failureId} pdfKey={build?.key} logUrl={`/api/projects/${project.id}/manuscript/log`} diagnose={!build?.document || /\.tex$/i.test(build.document) ? diagnoseBuild : undefined}
+  const problemsButton = !markdownDoc && <ProblemsButton ref={problems} counts={build?.problems} status={build?.status} failureId={build?.failureId} pdfKey={build?.key} logUrl={`/api/projects/${project.id}/manuscript/log`} diagnose={!doc || /\.tex$/i.test(doc) ? diagnoseBuild : undefined}
     load={() => api<ManuscriptProblems>(`/projects/${project.id}/manuscript/problems`)}
     onJump={problem => { if (problem.page === undefined || !problem.rect) return; if (phone()) setView('pdf'); const { page, rect } = problem; requestAnimationFrame(() => pdf.current?.showPlace(page, rect)); }}
     onFix={onFixProblems && ((list, diagnosis) => {
@@ -993,6 +999,8 @@ function ManuscriptView({ evidenceActions, evidenceFocus, onEvidenceShown, shows
     if (!await closeReadingNotes()) return;
     showPanel('task', true);
   }
+  const [buildSummary = '', ...buildLog] = (build?.error || '').split('\n');
+  const buildDetails = [!['LaTeX failed to compile.', 'Typst failed to compile.', 'The manuscript could not be compiled.'].includes(buildSummary) && errorText(buildSummary), ...buildLog].filter(Boolean).join('\n');
   return <>
     {mode === 'changes' ? <section className="manuscript-pages" aria-label={t('Uncommitted changes in the PDF')}>
       <ReviewFrame key={'changes:' + project.id} changesOf={project.id} lead={switcher} tools={<>{commitButton(false)}{pageTools}</>} completion={commitButton(true)} onDecided={reloadGit}
@@ -1006,7 +1014,7 @@ function ManuscriptView({ evidenceActions, evidenceFocus, onEvidenceShown, shows
         : build.key
           // The previous PDF stays readable; the details wait in the problem list.
           ? <div className="manuscript-note error brief" role="alert"><span>{t('The latest changes did not compile. This is the last PDF that did.')}</span><button type="button" className="note-link" onClick={() => problems.current?.open()}>{t('Show problems')}</button></div>
-          : <div className="manuscript-note error" role="alert"><strong>{t('The document did not compile.')}</strong><pre>{build.error}</pre></div>)}
+          : <div className="manuscript-note error" role="alert"><strong>{t('The document did not compile.')}</strong>{buildDetails && <pre>{buildDetails}</pre>}</div>)}
       {build?.key && build.document && isMarkdown(build.document) ? <DocumentView key={place} ref={docView} projectId={project.id} buildKey={build.key} liveText={source.draft?.file === build.document ? source.draft.text : null} sourceOpen={source.editing} lead={navigation} tools={<>{tools}{notesButton}{share}{panelControls}</>}
           load={key => api<{ text: string }>(`/projects/${project.id}/manuscript/markdown?key=${encodeURIComponent(key)}`)}
           notes={numbered} inFlightMarks={data?.inFlightMarks} active={active} group={actions.group} onGroupChange={actions.setGroup} revealNote={returnedPlace} onNoteShown={onPlaceShown}
@@ -1022,7 +1030,8 @@ function ManuscriptView({ evidenceActions, evidenceFocus, onEvidenceShown, shows
           history={actions.history} noteActions={pdfNoteActions(actions)} onDeselect={() => setActive('')}
           onCreate={actions.add} onSelect={async note => { if (await closeReadingNotes()) setActive(note.id); }} outline={outline} section={section} onOutline={setOutline} onSection={setSection} lead={switcher} tools={pdfTools}
           onSource={async (target, key) => { if (!await closeReadingNotes()) return; setActive(''); showPanel('source'); void source.open(target, key); }} passage={source.passage}/></Suspense>
-        : !error && build?.status !== 'failed' && <div className="review-placeholder"><div className="placeholder-icon"><span className="spinner large"/></div><h2>{markdownDoc ? t('Loading…') : t('Compiling the PDF…')}</h2></div>}
+        : !error && build?.status !== 'failed' && <div className="review-placeholder" role="status"><div className="placeholder-icon">{build?.status === 'stopped' ? <Icon name="stop" size={24}/> : <span className="spinner large"/>}</div><h2>{build?.status === 'stopped' ? t('Stopped') : markdownDoc ? t('Loading…') : t('Compiling the PDF…')}</h2></div>}
+      <span className="sr-only" role="status">{build?.key && build.status === 'stopped' ? t('Stopped') : ''}</span>
       {returnedPlace && active === returnedPlace && notes.some(note => note.id === returnedPlace && note.key !== build?.key) && <div className="manuscript-note" role="status"><NotePlacementWarning/></div>}
       {readingNotes && <><div aria-hidden="true" className="pdf-reading-notes-scrim" onClick={() => void closeReadingNotes()}/><aside className="pdf-reading-notes" style={libraryPlace()} aria-label={t('PDF note library')}><NotesPanel key={project.id + ':' + (manuscriptDocument(data) || '')} controller={notesPanel} notes={notes} sections={data?.noteSections} pageLayouts={data?.notePageLayouts} currentKey={build?.key} active={active} actions={actions} onShow={show} onAdded={() => void reviewAddedNotes()} onClose={() => void closeReadingNotes()}/></aside></>}
     </section>}
@@ -1191,15 +1200,22 @@ function App() {
   // else the default model; its page offers another model to check again.
   const startCheck = async () => {
     if (!project) return;
-    const id = crypto.randomUUID?.() || Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('');
-    const quick = await api<{ choice: ModelChoice | null }>('/quick-model').then(result => result.choice, () => null);
-    const fallback = readOnlyChoice(defaultSelection.agent);
-    const choice = quick ?? (fallback && { agent: fallback.agent, model: fallback.model || null, effort: null });
-    const runtime = choice && runtimes[choice.agent];
-    if (runtime?.supportsReadOnlyTasks === false) throw new Error(errorText('The selected agent does not support read-only tasks. Select another agent.'));
-    if (!choice || runtime?.hidden || runtime?.installed === false || (runtime?.connected && !runtime.authenticated)) throw new Error(errorText(noReadOnlyAgent));
-    await api('/citation-checks', { id, projectId: project.id, agent: choice.agent, model: choice.model, effort: choice.effort, title: t('Check citations') });
-    await refresh(true); setSelected(id); setSidebar(false);
+    const target = project.id, context = switchContext.current;
+    try {
+      const id = crypto.randomUUID?.() || Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('');
+      const quick = await api<{ choice: ModelChoice | null }>('/quick-model').then(result => result.choice, () => null);
+      if (switchContext.current !== context) return;
+      const fallback = readOnlyChoice(defaultSelection.agent);
+      const choice = quick ?? (fallback && { agent: fallback.agent, model: fallback.model || null, effort: null });
+      const runtime = choice && runtimes[choice.agent];
+      if (runtime?.supportsReadOnlyTasks === false) throw new Error(errorText('The selected agent does not support read-only tasks. Select another agent.'));
+      if (!choice || runtime?.hidden || runtime?.installed === false || (runtime?.connected && !runtime.authenticated)) throw new Error(errorText(noReadOnlyAgent));
+      await api('/citation-checks', { id, projectId: target, agent: choice.agent, model: choice.model, effort: choice.effort, title: t('Check citations') });
+      await refresh(true);
+      if (switchContext.current === context) { setSelected(id); setSidebar(false); }
+    } catch (error) {
+      if (switchContext.current === context) reportError(error);
+    }
   };
   // Without a task, the main area shows the manuscript or a tool from the
   // sidebar's Tools menu, such as the reference check.
@@ -1502,6 +1518,7 @@ function App() {
   if (task && !composers.current.has(task.id)) composers.current.set(task.id, new ComposerDraft('papilot:draft:' + task.id, browserStorage, uuid));
   const fullPdfUrl = task?.status !== 'deleting' && task?.review?.round ? pdfAsset(`/api/tasks/${task.id}/pdf?round=${task.review.round}`) : '';
   const project = state?.projects.find(p => p.id === (task?.projectId || projectId)) || state?.projects[0];
+  const currentProjectRef = useRef(project?.id); currentProjectRef.current = project?.id;
   // Keep the last visited conversation for this paper when navigation clears
   // selected. Resolve its live agent from the snapshot, never another paper's.
   const commitContextKey = project ? `papilot:commit-context:${project.id}:${project.path}` : '';
@@ -1518,7 +1535,7 @@ function App() {
     setProjectId(id);
     browserStorage.setItem('papilot:project', id);
   }, [project?.id, Boolean(state)]);
-  useEffect(() => { setTaskSearch(''); setShowArchived(false); }, [project?.id]);
+  useEffect(() => { setTaskSearch(''); setShowArchived(false); setCreateError(''); }, [project?.id]);
   useEffect(() => { if (task && !bulkTarget) setShowArchived(Boolean(task.archivedAt)); }, [task?.id, Boolean(task?.archivedAt)]);
   const requirements = useSystemRequirements(!isPlayground && Boolean(state) && !state?.host && online, loadRequirements);
   const setupPrompted = useRef(false);
@@ -1688,7 +1705,7 @@ function App() {
   }
   async function createTask() {
     if (missingAgent) return;
-    const text = newDraft.trim(), target = project?.id || projectId, skill = newSkill;
+    const submittedDraft = newDraft, text = submittedDraft.trim(), target = project?.id || projectId, skill = newSkill;
     const reviewing = skill?.output === 'annotations';
     const attached = reviewing ? [] : noteSelection.selected, files = reviewing ? [] : newFiles.draft.getSnapshot().files;
     const groupInstructions = groupDrafts.forNotes(attached);
@@ -1712,7 +1729,10 @@ function App() {
       // TaskFlight portals into this window, so skip it when the composer is in a pop-out.
       const source = input && input.ownerDocument === document ? input.getBoundingClientRect() : undefined;
       browserStorage.removeItem('papilot:new-task-request');
-      newFiles.draft.clear(files); setNewDraft(''); setNewSkill(null); setTaskSearch(''); setShowArchived(false);
+      newFiles.draft.clear(files);
+      const sameProject = currentProjectRef.current === target;
+      setNewDraft(current => sameProject || current === submittedDraft ? '' : current);
+      if (sameProject) { setNewSkill(null); setTaskSearch(''); setShowArchived(false); }
       // Add the confirmed task without moving the author away from their draft.
       // Cancel older snapshots before inserting it, so they cannot erase the row.
       snapshotRequest.cancel();
@@ -1720,17 +1740,21 @@ function App() {
         const next = { ...snapshotRef.current, tasks: [...snapshotRef.current.tasks.filter(task => task.id !== created.id), created] };
         snapshotRef.current = next; snapshotText.current = ''; setState(next);
       }
-      setAddedTask(null);
-      // Its chat opens beside New task, to follow the answer.
-      if (!mobile) panels.reveal(chatTab(created.id));
-      if (source?.width) setFlyingTask({ id: created.id, title: created.title, source });
-      else setAddedTask({ id: created.id, title: created.title });
-      ++manuscriptRequest.current;
+      if (sameProject) {
+        setAddedTask(null);
+        // Its chat opens beside New task in the preview slot, to follow the answer.
+        if (!mobile) panels.reveal(chatTab(created.id), { preview: true, visible: tabOpen });
+        if (source?.width) setFlyingTask({ id: created.id, title: created.title, source });
+        else setAddedTask({ id: created.id, title: created.title });
+        ++manuscriptRequest.current;
+      }
       setManuscript(current => current.projectId === target && current.data ? { ...current, data: { ...current.data, annotations: (current.data.annotations || []).filter(note => !submittedNotes.has(note.id)), inFlightMarks: [...(current.data.inFlightMarks || []).filter(mark => !submittedNotes.has(mark.note.id)), ...attached.map(note => ({ note: { ...note, taskId: created.id }, taskId: created.id, title: created.title, status: created.status }))] } } : current);
-      if (!reviewing) { noteSelection.reset(target); taskCards.forget(); }
+      if (!reviewing) { noteSelection.reset(target); if (sameProject) taskCards.forget(); }
       groupDrafts.sent(target, attached, notes);
-      setActiveNote(id => submittedNotes.has(id) ? '' : id);
-      setNoteGroup(null);
+      if (sameProject) {
+        setActiveNote(id => submittedNotes.has(id) ? '' : id);
+        setNoteGroup(null);
+      }
       // A later Undo may restore a deleted annotation, but its inclusion belonged
       // to the submitted draft. It must not attach itself to the next task.
       for (const direction of ['undo', 'redo'] as const) history[direction] = history[direction]
@@ -1740,7 +1764,7 @@ function App() {
       historyChanged();
       // Focus stays with the composer, or, where the task's chat came forward
       // over it, goes to the chat's tab.
-      if (restoreFocus && input?.isConnected && (input.ownerDocument.activeElement === input.ownerDocument.body || input.closest('form')?.contains(input.ownerDocument.activeElement))) {
+      if (sameProject && restoreFocus && input?.isConnected && (input.ownerDocument.activeElement === input.ownerDocument.body || input.closest('form')?.contains(input.ownerDocument.activeElement))) {
         if (mobile) input.focus({ preventScroll: true });
         // Focus goes to the reply box of the task's chat, which came forward
         // over the composer, once it shows.
@@ -1761,9 +1785,9 @@ function App() {
       }
       // Reload pending notes from the server: a retry may have returned an
       // earlier successful task, while newer notes still belong to the draft.
-      if (notes.length) void loadManuscript(target);
+      if (sameProject && notes.length) void loadManuscript(target);
       await refresh(true);
-    } catch (e) { setCreateError(e instanceof Error ? e.message : String(e)); } finally { setCreating(false); }
+    } catch (e) { if (currentProjectRef.current === target) setCreateError(e instanceof Error ? e.message : String(e)); } finally { setCreating(false); }
   }
   async function action(route: string, body: Record<string, unknown> = {}, refreshAfter = true) {
     const key = route.startsWith('/tasks/') ? route.split('/').slice(0, 3).join('/') : route;
@@ -1819,10 +1843,10 @@ function App() {
     if (addedTask && sidebarShown) sidebarRef.current?.querySelector('.task-list')?.scrollTo({ top: 0 });
   }, [addedTask, sidebarShown]);
   function taskDeleted(id: string) {
-    const removed = snapshotRef.current?.tasks.find(t => t.id === id); if (removed) setProjectId(removed.projectId);
+    const removed = snapshotRef.current?.tasks.find(t => t.id === id);
     browserStorage.removeItem('papilot:draft:' + id); composers.current.delete(id); timelineCache.current.delete(id);
     setDeleteTarget(null);
-    if (selectedRef.current === id) setSelected('');
+    if (selectedRef.current === id) { if (removed) setProjectId(removed.projectId); setSelected(''); }
     snapshotText.current = '';
     setState(previous => previous ? { ...previous, tasks: previous.tasks.filter(t => t.id !== id), pinnedTaskIds: previous.pinnedTaskIds?.filter(taskId => taskId !== id), requests: previous.requests.filter(r => r.taskId !== id) } : previous);
     void refresh(true);
@@ -1895,30 +1919,47 @@ function App() {
   }
   async function openGit() {
     if (!gitAvailable) return;
+    const request = ++switchRequest.current, context = switchContext.current;
     if (!await saveManuscriptNotes()) return;
+    if (request !== switchRequest.current || context !== switchContext.current) return;
     if (snapshotRef.current?.gitAvailable === false) return;
     if (mobile && project) savePlace('git-view:' + project.id, 'changes');
     setSelected(''); setPage('git'); setRegion(false); setSidebar(false);
   }
-  const loadManuscript = useCallback(async (projectId: string, rebuild = false) => {
+  const [sourceBuilding, setSourceBuilding] = useState(false);
+  const loadManuscript = useCallback(async (projectId: string, operation: boolean | { buildId: string } = false) => {
+    // Ignore stale loads for a paper that is no longer active so they cannot
+    // supersede the active paper's in-flight manuscript request.
+    if (currentProjectRef.current !== projectId) return;
     // A background read must not replace the result of an in-flight compile.
     if (manuscriptBuildRequests.current.has(projectId)) return;
     const request = ++manuscriptRequest.current;
-    if (rebuild) { manuscriptBuildRequests.current.add(projectId); setPendingManuscriptBuilds(new Set(manuscriptBuildRequests.current)); }
+    if (operation) { manuscriptBuildRequests.current.add(projectId); setPendingManuscriptBuilds(new Set(manuscriptBuildRequests.current)); }
+    const stop = typeof operation === 'object';
     try {
-      const data = await api<Manuscript>(`/projects/${projectId}/manuscript`, rebuild ? {} : undefined);
-      if (request !== manuscriptRequest.current) return;
-      setManuscript({ projectId, data, error: '', read: request }); setGit({ projectId, status: data.git });
-    } catch (e) { if (request === manuscriptRequest.current) setManuscript(current => ({ projectId, data: current.projectId === projectId ? current.data : null, read: current.projectId === projectId ? current.read : undefined, error: e instanceof Error ? e.message : String(e) })); }
-    finally { if (rebuild) { manuscriptBuildRequests.current.delete(projectId); setPendingManuscriptBuilds(new Set(manuscriptBuildRequests.current)); } }
-  }, []);
+      const route = `/projects/${projectId}/manuscript`;
+      const data = stop
+        ? await api<Manuscript | null>(route + '/stop', operation) ?? await api<Manuscript>(route)
+        : await api<Manuscript>(route, operation ? {} : undefined);
+      if (request !== manuscriptRequest.current || currentProjectRef.current !== projectId) return;
+      setManuscript({ projectId, data, error: '', read: request });
+      setGit(current => ({
+        projectId,
+        status: current.projectId === projectId && current.status && data.git && data.git.branch === undefined ? { ...current.status, ...data.git } : data.git,
+      }));
+    } catch (e) {
+      if (request !== manuscriptRequest.current || currentProjectRef.current !== projectId) return;
+      if (stop) reportError(e);
+      else setManuscript(current => ({ projectId, data: current.projectId === projectId ? current.data : null, read: current.projectId === projectId ? current.read : undefined, error: e instanceof Error ? e.message : String(e) }));
+    } finally { if (operation) { manuscriptBuildRequests.current.delete(projectId); setPendingManuscriptBuilds(new Set(manuscriptBuildRequests.current)); } }
+  }, [reportError]);
   const observeComparison = useCallback((id: string) => {
     const lastRequest = manuscriptRequest.current;
     void loadManuscript(id);
     return lastRequest;
   }, [loadManuscript]);
-  const needsManuscript = manuscriptOpen || Boolean(comparing) || Boolean(task && (task.mode !== 'review' || task.preparation));
-  const manuscriptBuilding = manuscript.projectId === project?.id && manuscript.data?.build.status === 'building';
+  const needsManuscript = manuscriptOpen || Boolean(comparing) || sourceBuilding || Boolean(task && (task.mode !== 'review' || task.preparation));
+  const manuscriptBuilding = sourceBuilding || (manuscript.projectId === project?.id && manuscript.data?.build.status === 'building');
   useEffect(() => {
     if (!needsManuscript || !project) return;
     void loadManuscript(project.id);
@@ -1928,7 +1969,8 @@ function App() {
     return () => { ++manuscriptRequest.current; window.removeEventListener('focus', focus); window.removeEventListener('papilot:manuscript', focus); };
   }, [needsManuscript, project?.id, project?.path, loadManuscript]);
   // Starting a compile switches to fast polling immediately, including a
-  // manual retry made between the regular working-tree refreshes.
+  // manual retry made between the regular working-tree refreshes or a source
+  // save made from a task or pop-out window.
   useEffect(() => {
     if ((!manuscriptOpen && !comparing && !manuscriptBuilding) || !needsManuscript || !project) return;
     // Papilot compiles after its own writes and tells the view; this notices
@@ -1988,7 +2030,10 @@ function App() {
     setNewDraft(draft => draft.trim() ? `${draft.trimEnd()}\n\n${request}` : request);
     setTimeout(() => newTaskInput.current?.focus(), 0);
   }
-  const updateGit = (projectId: string, status: GitStatus) => { setGit({ projectId, status }); setManuscript(current => current.projectId === projectId && current.data ? { ...current, data: { ...current.data, git: status } } : current); };
+  const updateGit = (projectId: string, status: GitStatus) => {
+    if (currentProjectRef.current === projectId) setGit({ projectId, status });
+    setManuscript(current => current.projectId === projectId && current.data ? { ...current, data: { ...current.data, git: status } } : current);
+  };
   const manuscriptData = manuscript.projectId === project?.id ? manuscript : { data: null, error: '' };
   const [openFile, setOpenFile] = useState<{ file: string; line?: number } | null>(null), [editingFile, setEditingFile] = useState<string | null>(null);
   function openRepositoryFile(file: string, line?: number) {
@@ -2317,6 +2362,7 @@ function App() {
   // The viewer sees a new round first, and a reject that returned text.
   const taskVersion = `${task?.review?.round}:${taskChanges?.round}:${taskChanges?.changes.filter(change => change.confirmed === 'rejected').map(change => change.id).join(',')}`;
   const taskSource = useSourceEdit({ api, projectId: task?.projectId ?? '', taskId: task?.id, version: taskVersion,
+    onDockBack: () => { if (!mobile) panels.reveal(TASK_SOURCE); },
     onTaskSaved: (next, file, line) => taskReview.current?.saved(next, file, line),
     onLine: (file, line) => taskReview.current?.select(file, line),
     review: { changes: taskChanges, decide: (changes, action) => { if (taskChanges) taskReview.current?.decide(taskChanges.round, changes, action); } } });
@@ -2334,6 +2380,12 @@ function App() {
   const liveMarkdownFile = shownManuscript?.build.document && isMarkdown(shownManuscript.build.document) ? shownManuscript.build.document : undefined;
   const liveTypstDoc = Boolean(shownManuscript?.build.document && isTypst(shownManuscript.build.document));
   const manuscriptSource = useSourceEdit({ api, projectId: project?.id ?? '', build: shownManuscript?.build, head: shownManuscript?.git?.head?.hash ?? null, pdf: manuscriptPdf, liveFile: liveMarkdownFile, liveAll: liveTypstDoc,
+    onDockBack: () => {
+      if (task?.mode === 'citations' || (!task && !manuscriptOpen)) {
+        setSelected(''); setPage('manuscript');
+      }
+      showManuscriptPanel('source');
+    },
     onProblems: () => {
       if (manuscriptProblems.current) { manuscriptProblems.current.open(); return; }
       // The tab stays while a task is open; the problems sit beside the
@@ -2348,6 +2400,7 @@ function App() {
       if (manuscriptMode.current === 'changes') manuscriptReview.current?.select(file, line);
       else if (file === liveMarkdownFile) manuscriptDoc.current?.revealLine(line);
     } });
+  useEffect(() => { setSourceBuilding(manuscriptSource.building); }, [manuscriptSource.building]);
   // The tabs there are now, as the panels list them (panelTabs): New task,
   // each source while its editor is open, and this paper's tasks' chats.
   const tabOpen = (tab: string) => {
@@ -2359,9 +2412,10 @@ function App() {
   };
   // New task comes forward for the next request, as notes join it or the
   // author returns to the manuscript, over a chat but never over a source
-  // being edited.
+  // being edited (including one just opened in this commit).
   const newTaskOverChat = () => {
-    const group = groupOf(panels.layout, NEW_TASK), front = group && frontTab(group, tabOpen);
+    const group = groupOf(panels.currentLayout(), NEW_TASK);
+    const front = group && frontTab(group, tab => tab === SOURCE ? Boolean(openFile) || tabOpen(SOURCE) : tabOpen(tab));
     if (front && chatTask(front) !== null) panels.reveal(NEW_TASK, { show: false });
   };
   // A narrow window's one panel shows the tab last brought forward, whatever
@@ -2391,25 +2445,26 @@ function App() {
     if (!task && manuscriptOpen && manuscriptNavigationGuard.current) { manuscriptNavigationGuard.current.show(note); return; }
     setSelected(''); setPage('manuscript'); setManuscriptView('pdf'); setReturnedPlace(note.id); setActiveNote(note.id);
   }
-  // Opening a task brings its chat forward among the panels, as the chat came
-  // beside the review before, in a tab of its own; panels the author hid
+  // Opening a task brings its chat forward in the preview slot, replacing any
+  // previous preview rather than piling up tabs; interacting with or keeping
+  // the tab promotes it so later tasks open beside it. Panels the author hid
   // stay hidden.
   // Back on the manuscript from a task, its chat stays open, and New task
   // comes forward over it (newTaskOverChat).
   const leftTask = useRef<string | undefined>(undefined);
   useEffect(() => {
     const chat = task && task.mode !== 'citations' ? chatTab(task.id) : null;
-    if (chat) panels.reveal(chat, { show: false });
-    else if (!task && leftTask.current) newTaskOverChat();
+    if (chat) panels.reveal(chat, { show: false, preview: true, visible: tabOpen });
+    else if (!task && leftTask.current && !openFile) newTaskOverChat();
     // A group filling the window keeps doing so only while it holds the open
     // task's chat; the manuscript, or another task's review, comes back.
-    if (panels.filled && (!chat || groupOf(openTab(panels.layout, chat), chat)?.id !== panels.filled)) panels.setFilled(null);
+    if (panels.filled && (!chat || groupOf(openTab(panels.currentLayout(), chat, { preview: true, visible: tabOpen }), chat)?.id !== panels.filled)) panels.setFilled(null);
     leftTask.current = task?.id;
   }, [task?.id]);
   // A phone's Chat view shows the open task's chat, even one closed in a
   // wider window, which has no tab strip to bring it back from.
   const chatClosed = mobile && Boolean(task && task.mode !== 'citations' && !chatGroup);
-  useEffect(() => { if (chatClosed && task) panels.reveal(chatTab(task.id), { show: false }); }, [chatClosed]);
+  useEffect(() => { if (chatClosed && task) panels.reveal(chatTab(task.id), { show: false, preview: true, visible: tabOpen }); }, [chatClosed]);
   // The chats of tasks that are gone close.
   useEffect(() => { if (state) panels.retain(tab => { const id = chatTask(tab); return id === null || state.tasks.some(item => item.id === id); }); }, [state?.tasks]);
   const requestsByTask = useMemo(() => {
@@ -2425,7 +2480,7 @@ function App() {
   function showChat(fill = false) {
     if (!task) return;
     if (mobile) { setMobileTab('conversation'); return; }
-    panels.reveal(chatTab(task.id), { fill });
+    panels.reveal(chatTab(task.id), { fill, preview: true, visible: tabOpen });
   }
   // The review comes back from behind a chat filling the window.
   function showReview() {
@@ -2541,9 +2596,10 @@ function App() {
   // Open or save the compiled PDF, or save it with the notes drawn on it;
   // for Markdown documents, print or save the rendered page as a PDF.
   const pdfKey = manuscriptData.data?.build.key, hasNotes = Boolean(pdfKey && manuscriptData.data?.annotations.some(note => note.key === pdfKey));
-  const markdownBuild = Boolean(shownManuscript?.build.document && isMarkdown(shownManuscript.build.document));
+  const currentDocument = manuscriptDocument(shownManuscript);
+  const markdownBuild = Boolean(currentDocument && isMarkdown(currentDocument));
   const isMarkdownDoc = Boolean(project?.origin || markdownBuild);
-  const isTypstDoc = Boolean(shownManuscript?.build.document && isTypst(shownManuscript.build.document));
+  const isTypstDoc = Boolean(currentDocument && isTypst(currentDocument));
   // Overleaf hosts LaTeX projects; hide its sync entry for Typst and Markdown documents.
   const canSyncOverleaf = !isPlayground && gitAvailable && !isMarkdownDoc && !isTypstDoc;
   useEffect(() => { if (!canSyncOverleaf && !overleafSync) setOverleafOpen(false); }, [canSyncOverleaf, Boolean(overleafSync)]);
@@ -2562,8 +2618,10 @@ function App() {
       { label: t('Export PDF with notes'), icon: 'notes', ...(isPlayground ? { select: requestPlaygroundDownload } : { href: `/api/projects/${project.id}/manuscript/annotated.pdf?key=${pdfKey}`, download: true }), disabled: !hasNotes, title: hasNotes ? undefined : t('No notes on this PDF yet') },
     ]}><Icon name="share" size={16}/></ActionMenu>);
   // A Markdown document renders as it is saved; there is nothing to recompile.
+  const buildId = manuscriptData.data?.build.buildId;
   const manuscriptTools = project && !isMarkdownDoc && <>
-    <CompileButton key={project.id} label={t('Recompile PDF')} status={pendingManuscriptBuilds.has(project.id) ? 'building' : manuscriptData.error ? 'unknown' : manuscriptData.data?.build.status || 'unknown'} disabled={!manuscriptData.data && !manuscriptData.error} onCompile={async () => isPlayground ? requestPlaygroundDownload() : loadManuscript(project.id, true)}/>
+    <CompileButton key={project.id} label={t('Recompile PDF')} status={pendingManuscriptBuilds.has(project.id) ? 'building' : manuscriptData.error ? 'unknown' : manuscriptData.data?.build.status || 'unknown'} disabled={!manuscriptData.data && !manuscriptData.error} onCompile={async () => isPlayground ? requestPlaygroundDownload() : loadManuscript(project.id, true)}
+      onStop={!isPlayground && buildId ? () => loadManuscript(project.id, { buildId }) : undefined}/>
   </>;
   const manuscriptNavigation = manuscriptOpen && project && <>
     <div className="view-selector manuscript-view-selector" role="group" aria-label={t('Manuscript view')}>
@@ -2696,7 +2754,7 @@ function App() {
   // another's reads its own conversation (ChatItems).
   const chatActivity = (item: Task, history: ChatTimeline, primary: boolean) => {
     const alone = primary && chatOnly;
-    return <Activity key={item.id} primary={primary} runtimes={runtimes} manualSettingsVersion={manualSettingsVersion} relatedTasks={state?.tasks.filter(other => other.id === item.restart?.taskId || other.restart?.taskId === item.id) || []} onOpenTask={openTask}
+    return <Activity key={item.id} primary={primary} runtimes={runtimes} manualSettingsVersion={manualSettingsVersion} relatedTasks={state?.tasks.filter(other => other.id === item.restart?.taskId || other.restart?.taskId === item.id) || []} onOpenTask={openTask} onInteract={() => panels.keep(chatTab(item.id))}
       onRevealQuote={primary ? showReview : () => openTask(item.id)} task={item} runtime={runtimes[item.agent || 'codex']} reconnecting={pendingActions.has('/reconnect')} onReconnect={() => void action('/reconnect')}
       connection={<AgentConnectionNotice name={agentName(item)} runtime={runtimes[item.agent || 'codex']} reconnecting={pendingActions.has('/reconnect')} onReconnect={() => void action('/reconnect')}/>}
       composer={composerFor(item.id)} answerDrafts={answerDrafts.current} items={history.items} loading={history.loading} loadError={history.error} retry={history.retry}
@@ -2708,7 +2766,7 @@ function App() {
   const chatContent = (item: Task) => item.id === task?.id
     ? chatActivity(item, { items: timeline.taskId === item.id ? timeline.items : timelineCache.current.get(item.id) || [], loading: timeline.taskId === item.id ? itemsLoading : !timelineCache.current.has(item.id), error: timelineError.taskId === item.id ? timelineError.message : '', retry: () => void refreshTimeline(item.id) }, true)
     : <ChatItems key={item.id} taskId={item.id} version={`${item.updatedAt}:${item.status}`} working={ACTIVE.includes(item.status)} cache={timelineCache.current} revisions={timelineRevisions.current}>
-      {history => <NoteResultsProvider task={item} items={history.items} {...noteResultRequests} openReview={() => openTask(item.id)} openChat={() => panels.reveal(chatTab(item.id))}>{chatActivity(item, history, false)}</NoteResultsProvider>}
+      {history => <NoteResultsProvider task={item} items={history.items} {...noteResultRequests} openReview={() => openTask(item.id)} openChat={() => panels.reveal(chatTab(item.id), { preview: true, visible: tabOpen })}>{chatActivity(item, history, false)}</NoteResultsProvider>}
     </ChatItems>;
   // The paper's tabs: New task, its source editor, the open task's, and the
   // chats opened beside them.
@@ -2727,7 +2785,10 @@ function App() {
     ...sourceTab(manuscriptSource, SOURCE),
     ...task ? sourceTab(taskSource, TASK_SOURCE, taskSource.tab ? `${taskSource.tab.file} · ${task.title}` : undefined) : [],
     ...openChats.map(item => ({ id: chatTab(item.id), label: item.title, title: item.title, icon: 'chat', onClose: () => panels.close(chatTab(item.id)), 
-      badge: requestsByTask.has(item.id) ? <i className="attention-dot" aria-label={t('Needs your reply')}/> : ACTIVE.includes(item.status) ? <span className="panel-tab-working" aria-label={t('Running')}/> : undefined,
+      badge: requestsByTask.has(item.id) || item.status === 'waiting_input' ? <i className="attention-dot" role="img" aria-label={t('Needs your reply')}/>
+        : item.status === 'queued' || (item.status === 'building' && activeReviewJob(item)?.status === 'queued') ? <span className="panel-tab-queued" role="img" aria-label={t('Queued')}/>
+        : item.status === 'running' || item.status === 'preparing' || item.status === 'building' ? <span className="panel-tab-working" role="img" aria-label={t('Running')}/>
+        : undefined,
       content: chatContent(item) })),
   ] : [];
   // Beside the page's own tools: hiding the panels, and bringing their
@@ -2865,7 +2926,7 @@ function App() {
           middle={task ? <section id="review-panel" className="review-panel" aria-label={t('PDF review')}>
           {!mobile && !chatOnly && task.status === 'deleting' && <div className="review-placeholder-toolbar">{reviewToolbarLead}<div className="panel-tools">{taskStateActions}{panelControls}</div></div>}
           {(task.review?.state === 'build_failed' || task.status === 'failed' && task.review?.job?.status === 'failed') && <div className="review-build-error" role="status"><Icon name="alert" size={15}/><span>{t('Could not generate the PDF comparison.')}</span><button className="button secondary compact" disabled={taskActionBusy} onClick={() => void action('/tasks/' + task.id + '/publish')}>{t('Retry build')}</button></div>}
-          {task.status === 'deleting' ? <div className="review-placeholder"><div className="placeholder-icon"><Icon name="trash" size={22}/></div><h2>{t('Deletion is in progress')}</h2><p>{t('This task is reserved until its worktree cleanup is confirmed. Use Retry deletion if the connection was interrupted.')}</p></div> : !task.preparation && task.mode === 'review' ? <AiReviewView key={task.id} task={task} api={api} onCopied={() => void loadManuscript(task.projectId)} lead={reviewToolbarLead} tools={!mobile ? <>{taskStateActions}{panelControls}</> : null}/> : <TaskDocument key={task.id} projectId={task.projectId} manuscript={manuscriptData.data} placeholder={task.preparation ? <PreparingTask task={task}/> : <PendingComparison task={task} busy={taskActionBusy} markdown={isMarkdownDoc} onBuild={() => void action('/tasks/' + task.id + '/publish')}/>} task={task} sources={taskReview} onOpenSource={openTaskSource} onRetryComparison={isPlayground ? undefined : () => void action('/tasks/' + task.id + '/publish')} retryBusy={comparisonRetryBusy} onChanges={next => setTaskChanges(current => JSON.stringify(current) === JSON.stringify(next) ? current : next)} onCurrentChange={change => { if (taskSource.editing && inFront(TASK_SOURCE)) void taskSource.follow(change, () => undefined); }} onDecided={() => void refresh(true)} lead={reviewToolbarLead} tools={<>{reviewTools}{!mobile && taskStateActions}{panelControls}</>} completion={chatOnly ? null : completion} onComment={() => { showChat(); }}/>}
+          {task.status === 'deleting' ? <div className="review-placeholder"><div className="placeholder-icon"><Icon name="trash" size={22}/></div><h2>{t('Deletion is in progress')}</h2><p>{t('This task is reserved until cleanup is confirmed. Use Retry deletion if the connection was interrupted.')}</p></div> : !task.preparation && task.mode === 'review' ? <AiReviewView key={task.id} task={task} api={api} onCopied={() => void loadManuscript(task.projectId)} lead={reviewToolbarLead} tools={!mobile ? <>{taskStateActions}{panelControls}</> : null}/> : <TaskDocument key={task.id} projectId={task.projectId} manuscript={manuscriptData.data} placeholder={task.preparation ? <PreparingTask task={task}/> : <PendingComparison task={task} busy={taskActionBusy} markdown={isMarkdownDoc} onBuild={() => void action('/tasks/' + task.id + '/publish')}/>} task={task} sources={taskReview} onOpenSource={openTaskSource} onRetryComparison={isPlayground ? undefined : () => void action('/tasks/' + task.id + '/publish')} retryBusy={comparisonRetryBusy} onChanges={next => setTaskChanges(current => JSON.stringify(current) === JSON.stringify(next) ? current : next)} onCurrentChange={change => { if (taskSource.editing && inFront(TASK_SOURCE)) void taskSource.follow(change, () => undefined); }} onDecided={() => void refresh(true)} lead={reviewToolbarLead} tools={<>{reviewTools}{!mobile && taskStateActions}{panelControls}</>} completion={chatOnly ? null : completion} onComment={() => { showChat(); }}/>}
         </section> : <ManuscriptView evidenceActions={evidenceActions} evidenceFocus={evidenceFocus} onEvidenceShown={() => setEvidenceFocus(null)} showsChecks={Boolean(state?.tasks.some(item => item.projectId === project.id && item.mode === 'citations' && item.citationCheck?.show))} onOpenTask={id => void switchWorkspace(id, true)} returnedPlace={returnedPlace} onPlaceShown={id => setReturnedPlace(current => id === current ? '' : current)} notesRequest={libraryRequest} key={project.id + project.path} navigationGuard={manuscriptNavigationGuard} navigation={!mobile ? sidebarToggle : null} project={project} data={shownManuscript} error={manuscriptData.error} setView={setManuscriptView} region={region} setRegion={setRegion} active={activeNote} setActive={setActiveNote} actions={noteActions} tools={!mobile ? manuscriptTools : null} share={!mobile ? manuscriptShare : null} panelControls={panelControls} onFixProblems={fixProblems} diagnoseBuild={isPlayground || !diagnosisAgent ? undefined : failureId => api<BuildRepairResult>(`/projects/${project.id}/manuscript/repair`, { failureId, agent: diagnosisAgent.agent, model: diagnosisAgent.model })} onGit={status => updateGit(project.id, status)} writer={commitWriter} reportError={reportError} pdf={manuscriptPdf} docView={manuscriptDoc} source={manuscriptSource} problems={manuscriptProblems} review={manuscriptReview} modeRef={manuscriptMode} showPanel={showManuscriptPanel}/>}
           show={mobile ? task ? taskChat : manuscriptView === 'source' ? SOURCE : NEW_TASK : undefined}
           className={(task ? 'task-view' : 'manuscript') + (mobile ? (task ? taskTab === 'conversation' : manuscriptView !== 'pdf') ? ' show-panel' : ' show-middle' : '')}
@@ -2877,7 +2938,7 @@ function App() {
       })} onChangeResolver={state?.host && state?.allowedAgents?.length === 1 ? undefined : () => setSettings('git-conflicts')} messageWriter={commitWriter} tasks={state?.tasks.filter(task => task.projectId === project.id) || []} onOpenTask={id => { setSelected(id); setSidebar(false); }}/>
       : libraryOpen && project ? <section className="library-page" aria-label={t('Library')}>
           <header className="library-page-head"><h2>{t('Library')}</h2><span>{project.name}</span>{!mobile && environmentBadge}</header>
-          <LibraryPanel key={project.id} projectId={project.id} place={'library:' + project.id} data={library} onInvestigate={draftInvestigation} onCheck={isPlayground ? undefined : () => void startCheck().catch(reportError)} focus={libraryFocus} onFocused={() => setLibraryFocus(null)} onShowInPaper={use => { setEvidenceFocus({ id: use.sentenceId, at: Date.now() }); setSelected(''); setPage('manuscript'); }}/>
+          <LibraryPanel key={project.id} projectId={project.id} place={'library:' + project.id} data={library} onInvestigate={draftInvestigation} onCheck={isPlayground ? undefined : () => void startCheck()} focus={libraryFocus} onFocused={() => setLibraryFocus(null)} onShowInPaper={use => { setEvidenceFocus({ id: use.sentenceId, at: Date.now() }); setSelected(''); setPage('manuscript'); }}/>
         </section>
       : !state ? <div className="home"><div className="home-inner"><div className="home-mark"><span className="spinner"/></div><h1>{t('Opening your workspace')}</h1><p className="home-copy" role="status">{remoteOffline ? (remoteOffline.label ? t('Could not reach {label}.', { label: remoteOffline.label }) : t('Could not reach this computer.')) : (connectionError || t('Connecting to your documents and tasks…'))}</p>{(connectionError || remoteOffline) && <div className="home-paper-actions">{remoteOffline && <button className="button primary" onClick={() => void switchToLocalComputer()}>{t('Back to this computer')}</button>}<button className="button secondary" onClick={() => void refresh(true)}>{t('Retry connection')}</button></div>}</div></div>
       : <div className="home"><div className="home-inner"><PapilotMark size={52} className="home-logo"/><h1>{t('Add your first document')}</h1><div className="home-paper-actions"><button className="button primary" onClick={createProject}><Icon name="plus" size={16}/>{t('New document')}</button><button className="button secondary" onClick={importProject}><Icon name="download" size={16}/>{t('Import or open')}</button></div>{overleafEntry && <div className="home-integrations">{overleafEntry}</div>}</div></div>}
@@ -2917,6 +2978,8 @@ function App() {
       setProjectId(paper.id); setSelected(''); setPage('manuscript'); setManuscriptView('pdf'); setModal(null); setSidebar(false);
     }}/>}
 
+    {manuscriptSource.portal}
+    {taskSource.portal}
   </div></NoteResultsProvider>}</ConnectAuthProvider>;
 }
 

@@ -35,7 +35,7 @@ export function PlaygroundNotice() {
   const star = <a className="button secondary compact demo-star" href="https://github.com/PapilotAI/papilot" target="_blank" rel="noreferrer"><Icon name="star" size={14}/><span>{zh ? '在 GitHub 点 Star' : 'Star on GitHub'}</span></a>;
   return <>
     {!dismissed && <div className="playground-notice" role="region" aria-label="Demo">
-      <div className="demo-heading">{zh ? '这是一个' : 'This is a '}<strong>{zh ? '静态演示' : 'static demo'}</strong>{zh ? '，没有 LaTeX 和 LLM 智能体后端。要体验完整工作流程，请' : ' without LaTeX or LLM agent backends. To experience the full workflow, please '}<a className="demo-download-link" aria-label={zh ? '下载 Papilot' : 'Download Papilot'} href="https://papilot.ai/#download" target="_blank" rel="noreferrer">{zh ? '下载 Papilot' : 'download Papilot'}</a>{zh ? '。' : '.'}</div>
+      <div className="demo-heading">{zh ? '这是一个' : 'This is a '}<strong>{zh ? '静态演示' : 'static demo'}</strong>{zh ? '，不包含实时 LaTeX 编译和 AI 智能体。要在自己的论文上使用，请' : ' without live LaTeX compilation or AI agents. To try it on your own paper, please '}<a className="demo-download-link" aria-label={zh ? '下载 Papilot' : 'Download Papilot'} href="https://papilot.ai/#download" target="_blank" rel="noreferrer">{zh ? '下载 Papilot' : 'download Papilot'}</a>{zh ? '。' : '.'}</div>
       <div className="demo-bar-links"><DemoDownloads zh={zh}/>{star}</div>
       <div className="demo-actions">
         <button type="button" className="button compact demo-reset" aria-label={zh ? '重置演示' : 'Reset demo'} title={zh ? '重置演示' : 'Reset demo'} disabled={resetting} onClick={() => void reset()}><Icon name="refresh" size={15}/><span>{zh ? '重置演示' : 'Reset demo'}</span></button>

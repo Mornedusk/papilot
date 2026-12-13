@@ -18,7 +18,7 @@ const launch = () => electron.launch({ executablePath, env, chromiumSandbox: tru
 try {
   app = await launch();
   const chooser = await app.firstWindow();
-  await expect(chooser.locator('h1')).toHaveText(/Run Papilot|选择运行环境/);
+  await expect(chooser.locator('h1')).toHaveText(/Choose a workspace environment|选择工作环境/);
   await expect(chooser.locator('input[value=wsl]')).toBeChecked();
   await chooser.locator('input[value=wsl]').check();
   await expect(chooser.locator('#wsl')).toBeVisible();
@@ -68,7 +68,7 @@ try {
   await main.locator('.settings-choice').filter({ hasText: 'Windows' }).getByRole('button').click();
   const settings = await popup;
   await expect(settings.locator('input[value=native]')).toBeChecked();
-  await expect(settings.locator('h1')).toHaveText('选择运行环境');
+  await expect(settings.locator('h1')).toHaveText('选择工作环境');
   await expect(settings.locator('html')).toHaveAttribute('data-theme', 'dark');
   await expect(settings.locator('label[data-kind="ssh"] .option-detail')).toHaveText('远程 Unix 主机');
   await settings.locator('input[value=ssh]').check();

@@ -8,6 +8,7 @@ import { execFileSync } from 'node:child_process';
 import { createServer } from 'node:net';
 import http from 'node:http';
 import { buildLayer } from './desktop-layer.mjs';
+import { CLOUDFLARED_VERSION, cloudflaredAssetFor, cloudflaredBinaryName } from '../bin/cloudflared-assets.mjs';
 import { findCommand } from '../engine/src/core/platform.mjs';
 import { _electron as electron, expect } from './playwright.mjs';
 import { selectOption, selectedValue } from './select.mjs';
@@ -20,6 +21,18 @@ const data = fs.mkdtempSync(path.join(os.tmpdir(), 'papilot-desktop-test-'));
 if (process.platform === 'win32') fs.writeFileSync(path.join(data, 'environment.json'), JSON.stringify({ kind: 'native' }));
 const env = { ...process.env, PAPILOT_DESKTOP_DATA: data, PAPILOT_DESKTOP_NODE: process.execPath, PAPILOT_UPDATE_PROBE: '1', LANG: 'en_US.UTF-8' };
 delete env.ELECTRON_RUN_AS_NODE;
+for (const key of [
+  'PAPILOT_CONNECT_DISABLED', 'VITE_PAPILOT_CONNECT_DISABLED',
+  'PAPILOT_CONNECT_ENABLED', 'VITE_PAPILOT_CONNECT_ENABLED',
+  'PAPILOT_CLERK_PUBLISHABLE_KEY', 'VITE_PAPILOT_CLERK_PUBLISHABLE_KEY',
+  'PAPILOT_RELAY_URL', 'VITE_PAPILOT_RELAY_URL',
+  'PAPILOT_CLERK_OAUTH_CLIENT_ID', 'VITE_PAPILOT_CLERK_OAUTH_CLIENT_ID',
+  'PAPILOT_CLERK_JWT_TEMPLATE', 'VITE_PAPILOT_CLERK_JWT_TEMPLATE',
+  'PAPILOT_HOSTED_APP_URL', 'VITE_PAPILOT_HOSTED_APP_URL',
+  'PAPILOT_CLOUDFLARED_PATH',
+]) {
+  delete env[key];
+}
 // Linux window buttons follow the desktop's layout. Give the app a known one
 // (KDE's kwinrc: close, minimize, maximize on the left) so the checks below
 // cover reading it.
@@ -60,6 +73,11 @@ if (packaged) {
   assert.match(execFileSync(node, ['--version'], { encoding: 'utf8' }), /^v\d+\./);
   assert.equal(execFileSync(node, ['-p', 'process.arch'], { encoding: 'utf8' }).trim(), process.arch);
   assert.match(execFileSync(node, [path.join(resources, 'runtime/lib/node_modules/npm/bin/npm-cli.js'), '--version'], { encoding: 'utf8' }), /^\d+\./);
+  if (cloudflaredAssetFor()) {
+    const bundledCloudflared = path.join(resources, 'runtime/bin', cloudflaredBinaryName());
+    assert.ok(fs.existsSync(bundledCloudflared), 'the installer bundles cloudflared');
+    assert.ok(execFileSync(bundledCloudflared, ['--version'], { encoding: 'utf8' }).includes(CLOUDFLARED_VERSION), 'the bundled cloudflared matches the pinned version');
+  }
   // Codex is a host tool; the installer does not carry it.
   assert.ok(!fs.existsSync(path.join(server, 'node_modules/@openai/codex')), 'the installer does not bundle Codex');
   const help = execFileSync(node, ['--import', pathToFileURL(path.join(server, 'node_modules/tsx/dist/loader.mjs')).href, path.join(server, 'engine/src/cli.ts'), '--help'], { encoding: 'utf8', cwd: data, env });
@@ -94,6 +112,13 @@ try {
   const state = await (await fetch(`${origin}/api/state`)).json();
   assert.ok(state.csrf); assert.equal('viewer' in state, false, 'Desktop uses the single-user workspace');
   assert.equal(state.projects.length, 1, 'First launch includes the demo paper');
+  if (packaged && cloudflaredAssetFor()) {
+    const connectStatus = await (await fetch(`${origin}/api/connect/status`)).json();
+    assert.equal(connectStatus.enabled, true, 'Papilot Connect uses production defaults out of the box');
+    assert.equal(connectStatus.tunnel?.cloudflared?.available, true, 'Packaged desktop detects bundled cloudflared');
+    assert.equal(connectStatus.tunnel?.cloudflared?.source, 'bundled', 'Packaged desktop reports bundled cloudflared source');
+    assert.equal(connectStatus.tunnel?.cloudflared?.version, CLOUDFLARED_VERSION);
+  }
   await dismissInitialSetup(page);
   const demo = state.projects[0];
   const manuscript = await (await fetch(`${origin}/api/projects/${demo.id}/manuscript`)).json();
@@ -129,7 +154,7 @@ try {
     await expect(buttons.nth(1)).toHaveAttribute('aria-label', /^(Maximize or restore window|最大化或还原窗口)$/);
     await expect(buttons.nth(2)).toHaveAttribute('aria-label', /^(Close window|关闭窗口)$/);
     const close = await buttons.nth(2).boundingBox();
-    assert.equal(close.x + close.width, await page.evaluate(() => innerWidth), 'Close is at the right window edge');
+    assert.equal(Math.round(close.x + close.width), await page.evaluate(() => innerWidth), 'Close is at the right window edge');
     const overlap = await page.evaluate(() => {
       const controls = document.querySelector('.desktop-window-buttons').getBoundingClientRect();
       return [...document.querySelectorAll('button,a,input,select')].filter(element => !element.closest('.desktop-window-buttons')).some(element => {
@@ -266,8 +291,24 @@ try {
     redirectServer.close();
   }
   if (process.platform === 'win32') {
-    await application.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setSize(900, 700));
-    await expect.poll(() => page.evaluate(() => innerWidth)).toBe(900);
+    // Verify the compact layout is reachable at the production minimum width
+    // (900px) on integral-DPI displays. At fractional DPI, native resizing can
+    // round the CSS viewport past 900px, so lower the minimum temporarily to
+    // exercise the compact layout away from the boundary.
+    const { minimumSize, integralScale } = await application.evaluate(({ BrowserWindow, screen }) => {
+      const window = BrowserWindow.getAllWindows()[0];
+      const minimumSize = window.getMinimumSize();
+      const integralScale = Number.isInteger(screen.getDisplayMatching(window.getBounds()).scaleFactor);
+      if (integralScale) {
+        window.setSize(900, 700);
+      } else {
+        window.setMinimumSize(880, minimumSize[1]);
+        window.setSize(880, 700);
+      }
+      return { minimumSize, integralScale };
+    });
+    if (integralScale) await expect.poll(() => page.evaluate(() => innerWidth)).toBe(900);
+    await page.waitForFunction(() => matchMedia('(max-width: 900px)').matches && !matchMedia('(max-width: 680px)').matches);
     await expect(page.locator('.sidebar')).toBeHidden();
     await expect.poll(async () => (await page.locator('.main').boundingBox()).x).toBe(0);
     await checkWindowsHitRegions(application, page);
@@ -281,7 +322,11 @@ try {
     await page.getByRole('button', { name: /^(Show task list|显示任务列表)$/ }).click();
     await page.locator('.sidebar').getByRole('button', { name: /^(Manuscript|稿件)/ }).click();
     await expect(page.locator('.pdf-toolbar')).toBeVisible();
-    await application.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setSize(1380, 900));
+    await application.evaluate(({ BrowserWindow }, { minimumSize, integralScale }) => {
+      const window = BrowserWindow.getAllWindows()[0];
+      window.setSize(1380, 900);
+      if (!integralScale) window.setMinimumSize(...minimumSize);
+    }, { minimumSize, integralScale });
   }
   assert.ok(fs.existsSync(path.join(data, 'papilot.sqlite')), 'The bundled Node runtime can open SQLite');
   const rejected = await fetch(`${origin}/api/state`, { headers: { Origin: 'https://example.com' } });
@@ -449,7 +494,9 @@ try {
   assert.equal(await throttled(), false, 'the page keeps its pace while a pop-out shows it');
   await page.evaluate(() => window.papilotDesktop.setZoom(1));
   await expect.poll(() => popoutWindow().then(window => window.zoom)).toBe(1);
-  const place = { x: 120, y: 140, width: 700, height: 520 };
+  // Keep exact bounds checks on widths the native window manager round-trips
+  // at fractional DPI. At 125%, Windows reopens 700 DIP at 704 DIP.
+  const place = { x: 120, y: 140, width: 720, height: 520 };
   await application.evaluate(({ BrowserWindow }, place) => {
     const popup = BrowserWindow.getAllWindows().find(window => window.webContents.getURL() === 'about:blank');
     popup.setBounds(place); popup.close();
@@ -542,10 +589,14 @@ try {
     await dismissInitialSetup(moved);
     if (process.platform !== 'darwin') {
       await checkWindowsHitRegions(application, moved);
-      const closed = application.waitForEvent('close');
-      await moved.getByRole('button', { name: /^(Close window|关闭窗口)$/ }).click();
-      await closed;
       const movedOrigin = new URL(moved.url()).origin;
+      const closed = application.waitForEvent('close', { timeout: 30000 });
+      const close = moved.getByRole('button', { name: /^(Close window|关闭窗口)$/ });
+      // The window can disappear before Playwright acknowledges the click.
+      await close.click().catch(error => {
+        if (!moved.isClosed() || !String(error).includes('has been closed')) throw error;
+      });
+      await closed;
       await assert.rejects(fetch(`${movedOrigin}/api/health`, { signal: AbortSignal.timeout(5000) }), 'Closing the window stops the backend');
     } else await application.close();
     application = null;

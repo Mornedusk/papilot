@@ -21,45 +21,54 @@ export class Store extends EventEmitter {
     super();
     fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
     this.db = new DatabaseSync(file);
-    this.db.exec(`PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;
-      CREATE TABLE IF NOT EXISTS projects(id TEXT PRIMARY KEY, path TEXT UNIQUE NOT NULL, data TEXT NOT NULL);
-      CREATE TABLE IF NOT EXISTS tasks(id TEXT PRIMARY KEY, project_id TEXT NOT NULL, data TEXT NOT NULL);
-      CREATE TABLE IF NOT EXISTS task_pins(task_id TEXT PRIMARY KEY);
-      CREATE TABLE IF NOT EXISTS runs(id TEXT PRIMARY KEY, task_id TEXT NOT NULL, request_key TEXT UNIQUE NOT NULL, status TEXT NOT NULL, data TEXT NOT NULL);
-      CREATE TABLE IF NOT EXISTS items(id TEXT PRIMARY KEY, task_id TEXT NOT NULL, created INTEGER NOT NULL, data TEXT NOT NULL);
-      CREATE TABLE IF NOT EXISTS deleted_tasks(id TEXT PRIMARY KEY, deleted INTEGER NOT NULL);
-      CREATE TABLE IF NOT EXISTS ai_review_inputs(task_id TEXT PRIMARY KEY, data TEXT NOT NULL);
-      CREATE TABLE IF NOT EXISTS annotations(id TEXT PRIMARY KEY, project_id TEXT NOT NULL, data TEXT NOT NULL);
-      CREATE INDEX IF NOT EXISTS manuscript_notes_by_project ON annotations(project_id) WHERE ${onManuscript};
-      CREATE TABLE IF NOT EXISTS attachments(id TEXT PRIMARY KEY, project_id TEXT NOT NULL, data TEXT NOT NULL);
-      CREATE TABLE IF NOT EXISTS anchor_sources(project_id TEXT NOT NULL, revision TEXT NOT NULL, text TEXT NOT NULL, PRIMARY KEY(project_id, revision));
-      CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, data TEXT NOT NULL);
-      CREATE TABLE IF NOT EXISTS activity_events(key TEXT PRIMARY KEY, at INTEGER NOT NULL, kind TEXT NOT NULL, project_id TEXT, task_id TEXT, agent TEXT, model TEXT, undone_at INTEGER, data TEXT NOT NULL, source_account_id TEXT);
-      CREATE INDEX IF NOT EXISTS activity_events_at ON activity_events(at);
-      CREATE INDEX IF NOT EXISTS activity_events_project ON activity_events(project_id, at);
-      CREATE TABLE IF NOT EXISTS activity_sync_ledger(account_id TEXT NOT NULL, key TEXT NOT NULL, fingerprint TEXT NOT NULL, PRIMARY KEY(account_id, key));
-      CREATE INDEX IF NOT EXISTS task_items ON items(task_id,created);
-      CREATE INDEX IF NOT EXISTS task_runs ON runs(task_id,status);
-      CREATE INDEX IF NOT EXISTS task_threads ON tasks(json_extract(data,'$.threadId'));`);
-    // Keep the host's settings when upgrading a formerly shared workspace.
-    // Papers, tasks, notes and historical attribution stay intact; credentials
-    // and invitations are removed together so they cannot be reused.
-    this.transaction(() => {
-      const tables = new Set((this.db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all() as { name: string }[]).map(row => row.name));
-      if (tables.has('users') && tables.has('preferences')) this.db.exec(`
-        INSERT OR IGNORE INTO settings SELECT p.key, p.data FROM preferences p
-        JOIN users u ON u.id=p.user_id WHERE json_extract(u.data, '$.role')='owner';`);
-      for (const table of ['credentials', 'invites', 'sessions', 'members', 'preferences', 'users', 'migrations']) this.db.exec(`DROP TABLE IF EXISTS ${table}`);
-      const activityCols = new Set((this.db.prepare('PRAGMA table_info(activity_events)').all() as { name: string }[]).map(col => col.name));
-      if (!activityCols.has('source_account_id')) {
-        this.db.exec('ALTER TABLE activity_events ADD COLUMN source_account_id TEXT');
+    try {
+      this.db.exec(`PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;
+        CREATE TABLE IF NOT EXISTS projects(id TEXT PRIMARY KEY, path TEXT UNIQUE NOT NULL, data TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS tasks(id TEXT PRIMARY KEY, project_id TEXT NOT NULL, data TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS task_pins(task_id TEXT PRIMARY KEY);
+        CREATE TABLE IF NOT EXISTS runs(id TEXT PRIMARY KEY, task_id TEXT NOT NULL, request_key TEXT UNIQUE NOT NULL, status TEXT NOT NULL, data TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS items(id TEXT PRIMARY KEY, task_id TEXT NOT NULL, created INTEGER NOT NULL, data TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS deleted_tasks(id TEXT PRIMARY KEY, deleted INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS ai_review_inputs(task_id TEXT PRIMARY KEY, data TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS annotations(id TEXT PRIMARY KEY, project_id TEXT NOT NULL, data TEXT NOT NULL);
+        CREATE INDEX IF NOT EXISTS manuscript_notes_by_project ON annotations(project_id) WHERE ${onManuscript};
+        CREATE TABLE IF NOT EXISTS attachments(id TEXT PRIMARY KEY, project_id TEXT NOT NULL, data TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS anchor_sources(project_id TEXT NOT NULL, revision TEXT NOT NULL, text TEXT NOT NULL, PRIMARY KEY(project_id, revision));
+        CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, data TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS activity_events(key TEXT PRIMARY KEY, at INTEGER NOT NULL, kind TEXT NOT NULL, project_id TEXT, task_id TEXT, agent TEXT, model TEXT, undone_at INTEGER, data TEXT NOT NULL, source_account_id TEXT);
+        CREATE INDEX IF NOT EXISTS activity_events_at ON activity_events(at);
+        CREATE INDEX IF NOT EXISTS activity_events_project ON activity_events(project_id, at);
+        CREATE TABLE IF NOT EXISTS activity_sync_ledger(account_id TEXT NOT NULL, key TEXT NOT NULL, fingerprint TEXT NOT NULL, PRIMARY KEY(account_id, key));
+        CREATE INDEX IF NOT EXISTS task_items ON items(task_id,created);
+        CREATE INDEX IF NOT EXISTS task_runs ON runs(task_id,status);
+        CREATE INDEX IF NOT EXISTS task_threads ON tasks(json_extract(data,'$.threadId'));`);
+      // Keep the host's settings when upgrading a formerly shared workspace.
+      // Papers, tasks, notes and historical attribution stay intact; credentials
+      // and invitations are removed together so they cannot be reused.
+      this.transaction(() => {
+        const tables = new Set((this.db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all() as { name: string }[]).map(row => row.name));
+        if (tables.has('users') && tables.has('preferences')) this.db.exec(`
+          INSERT OR IGNORE INTO settings SELECT p.key, p.data FROM preferences p
+          JOIN users u ON u.id=p.user_id WHERE json_extract(u.data, '$.role')='owner';`);
+        for (const table of ['credentials', 'invites', 'sessions', 'members', 'preferences', 'users', 'migrations']) this.db.exec(`DROP TABLE IF EXISTS ${table}`);
+        const activityCols = new Set((this.db.prepare('PRAGMA table_info(activity_events)').all() as { name: string }[]).map(col => col.name));
+        if (!activityCols.has('source_account_id')) {
+          this.db.exec('ALTER TABLE activity_events ADD COLUMN source_account_id TEXT');
+        }
+        const ledgerCols = new Set((this.db.prepare('PRAGMA table_info(activity_sync_ledger)').all() as { name: string }[]).map(col => col.name));
+        if (!ledgerCols.has('account_id')) {
+          this.db.exec('DROP TABLE activity_sync_ledger; CREATE TABLE activity_sync_ledger(account_id TEXT NOT NULL, key TEXT NOT NULL, fingerprint TEXT NOT NULL, PRIMARY KEY(account_id, key));');
+        }
+        backfillActivity(this);
+      });
+    } catch (error) {
+      try {
+        this.db.close();
+      } catch {
+        // Ignore secondary close errors while rethrowing the constructor failure.
       }
-      const ledgerCols = new Set((this.db.prepare('PRAGMA table_info(activity_sync_ledger)').all() as { name: string }[]).map(col => col.name));
-      if (!ledgerCols.has('account_id')) {
-        this.db.exec('DROP TABLE activity_sync_ledger; CREATE TABLE activity_sync_ledger(account_id TEXT NOT NULL, key TEXT NOT NULL, fingerprint TEXT NOT NULL, PRIMARY KEY(account_id, key));');
-      }
-      backfillActivity(this);
-    });
+      throw error;
+    }
   }
   private rows<T>(table: string): T[] { return (this.db.prepare(`SELECT data FROM ${table} ORDER BY rowid`).all() as { data: string }[]).map(r => JSON.parse(r.data)); }
   projects() { return this.rows<Project>('projects'); }
@@ -464,7 +473,7 @@ export class Store extends EventEmitter {
     });
     return changed;
   }
-  clearImportedActivity(excludeAccountId?: string) {
+  clearImportedActivity(excludeAccountId?: string, afterDelete?: () => void) {
     this.transaction(() => {
       if (excludeAccountId) {
         this.db.prepare('DELETE FROM activity_events WHERE source_account_id IS NOT NULL AND source_account_id != ?').run(excludeAccountId);
@@ -473,6 +482,7 @@ export class Store extends EventEmitter {
         this.db.exec('DELETE FROM activity_events WHERE source_account_id IS NOT NULL');
         this.db.exec('DELETE FROM activity_sync_ledger');
       }
+      afterDelete?.();
     });
   }
   clearActivitySyncLedger(accountId?: string) {

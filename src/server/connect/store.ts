@@ -61,10 +61,15 @@ export class ConnectStore {
   private readonly sessions = new Map<string, ConnectSessionRecord>();
   private readonly revocationListeners = new Set<(sessionId: string | null) => void>();
 
-  constructor(private readonly dataDir: string, options?: { maxReplayEntries?: number }) {
+  constructor(
+    private readonly dataDir: string,
+    options?: { maxReplayEntries?: number; initialLink?: PersistedConnectLink | null },
+  ) {
     this.linkFilePath = path.join(dataDir, 'connect', 'link.json');
     this.maxReplayEntries = Math.max(1, options?.maxReplayEntries ?? MAX_REPLAY_ENTRIES);
-    this.linkCache = this.readLinkFromDisk();
+    this.linkCache = options && 'initialLink' in options && options.initialLink !== undefined
+      ? options.initialLink
+      : this.readLinkFromDisk();
   }
 
   onSessionRevoked(listener: (sessionId: string | null) => void): () => void {
@@ -112,11 +117,19 @@ export class ConnectStore {
     const dir = path.dirname(this.linkFilePath);
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
     const tmp = `${this.linkFilePath}.${randomUUID()}.tmp`;
+    let renamed = false;
     try {
       fs.writeFileSync(tmp, JSON.stringify(link, null, 2) + '\n', { mode: 0o600 });
       fs.renameSync(tmp, this.linkFilePath);
+      renamed = true;
     } finally {
-      fs.rmSync(tmp, { force: true });
+      if (!renamed) {
+        try {
+          fs.rmSync(tmp, { force: true });
+        } catch {
+          // Best-effort temporary file cleanup on failed write/rename.
+        }
+      }
     }
     this.linkCache = link;
   }

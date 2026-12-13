@@ -384,3 +384,134 @@ for (const afterReply of [false, true]) test(`closing Codex ${afterReply ? 'just
   }
   assert.deepEqual(disconnected, [], 'intentional closes do not emit disconnected on the later exit');
 });
+
+test('papilot service install does not freeze an auto-detected PAPILOT_CODEX_BIN into the LaunchAgent plist', { skip: process.platform !== 'darwin' && 'the background service installer is macOS-only', timeout: 30000 }, () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'papilot-service-install-'));
+  try {
+    const { devDependencies } = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
+    const version = devDependencies['@openai/codex'].replace(/^\D+/, '');
+    const home = path.join(root, 'home'), data = path.join(root, 'data'), bin = path.join(root, 'bin');
+    fs.mkdirSync(home, { recursive: true });
+    const installedCodex = fakeCodex(bin, version);
+    // Stand-in launchctl so the test exercises scripts/service.ts without touching the host's launchd.
+    fs.writeFileSync(path.join(bin, 'launchctl'), '#!/bin/sh\nif [ "$1" = "print" ]; then exit 1; fi\nexit 0\n', { mode: 0o755 });
+    const cli = path.resolve(import.meta.dirname, '../bin/papilot.mjs');
+    const plistFile = path.join(home, 'Library/LaunchAgents/local.papilot.plist');
+    const run = (extraEnv: NodeJS.ProcessEnv = {}) => spawnSync(process.execPath, [cli, '--data', data, 'service', 'install'], {
+      env: { ...env(home, bin, '/usr/bin', '/bin'), ...extraEnv },
+      encoding: 'utf8',
+      timeout: 30000,
+    });
+    const auto = run();
+    assert.equal(auto.status, 0, auto.error?.message || auto.stdout + auto.stderr);
+    const autoPlist = fs.readFileSync(plistFile, 'utf8');
+    assert.equal(autoPlist.includes('PAPILOT_CODEX_BIN'), false, 'auto-detected codex must not be frozen in the plist');
+    const explicit = run({ PAPILOT_CODEX_BIN: installedCodex });
+    assert.equal(explicit.status, 0, explicit.error?.message || explicit.stdout + explicit.stderr);
+    const explicitPlist = fs.readFileSync(plistFile, 'utf8');
+    assert.ok(explicitPlist.includes('<key>PAPILOT_CODEX_BIN</key><string>' + installedCodex + '</string>'), 'an explicit PAPILOT_CODEX_BIN is kept');
+
+    // When an older Codex on PATH would shadow the supported data-folder copy, service install pins the data-folder copy so launchd uses it.
+    const oldBin = path.join(root, 'old-bin'), dataShadow = path.join(root, 'data-shadow');
+    fakeCodex(oldBin, '0.1.0');
+    fs.writeFileSync(path.join(oldBin, 'launchctl'), '#!/bin/sh\nif [ "$1" = "print" ]; then exit 1; fi\nexit 0\n', { mode: 0o755 });
+    const dataCopy = fakeCodex(path.join(dataShadow, 'agents/node_modules/.bin'), version);
+    const shadowed = spawnSync(process.execPath, [cli, '--data', dataShadow, 'service', 'install'], {
+      env: env(home, oldBin, '/usr/bin', '/bin'),
+      encoding: 'utf8',
+      timeout: 30000,
+    });
+    assert.equal(shadowed.status, 0, shadowed.error?.message || shadowed.stdout + shadowed.stderr);
+    const shadowedPlist = fs.readFileSync(plistFile, 'utf8');
+    assert.ok(shadowedPlist.includes('<key>PAPILOT_CODEX_BIN</key><string>' + dataCopy + '</string>'), 'service install pins data-folder Codex when an older PATH copy would shadow it');
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('restarting Codex re-discovers an upgraded binary on PATH', { skip: !POSIX && 'uses a POSIX executable', timeout: 10000 }, async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'papilot-codex-upgrade-'));
+  const bin = path.join(root, 'bin');
+  const writeCodex = (modelId: string) => {
+    fs.mkdirSync(bin, { recursive: true });
+    fs.writeFileSync(path.join(bin, 'codex'), `#!${process.execPath}
+      const readline = require('node:readline');
+      if (process.argv.includes('--version')) { console.log('codex-cli 0.177.0'); process.exit(0); }
+      readline.createInterface({ input: process.stdin }).on('line', line => {
+        const message = JSON.parse(line);
+        if (message.id === undefined) return;
+        const result = message.method === 'model/list' ? { data: [{ model: ${JSON.stringify(modelId)}, displayName: ${JSON.stringify(modelId)} }] } : {};
+        console.log(JSON.stringify({ id: message.id, result }));
+      });
+    `, { mode: 0o755 });
+  };
+  const codex = new Codex(undefined, undefined, env(root, bin));
+  try {
+    writeCodex('gpt-6.2-astra');
+    await codex.start();
+    assert.deepEqual((await codex.request('model/list', {})).data.map((m: any) => m.model), ['gpt-6.2-astra']);
+    // Upgrade the binary on disk, then restart as Refresh does when Codex is idle.
+    writeCodex('gpt-6.3-astra');
+    codex.close();
+    await codex.start();
+    assert.deepEqual((await codex.request('model/list', {})).data.map((m: any) => m.model), ['gpt-6.3-astra']);
+  } finally {
+    codex.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('foreground papilot only pins PAPILOT_CODEX_BIN when an older Codex on PATH would shadow the data-folder copy', { skip: !POSIX && 'uses POSIX fake executables', timeout: 30000 }, () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'papilot-foreground-codex-'));
+  try {
+    const repoRoot = path.resolve(import.meta.dirname, '..');
+    const app = path.join(root, 'app'), home = path.join(root, 'home');
+    fs.mkdirSync(path.join(app, 'src/server'), { recursive: true });
+    fs.mkdirSync(home, { recursive: true });
+    fs.cpSync(path.join(repoRoot, 'bin'), path.join(app, 'bin'), { recursive: true });
+    fs.copyFileSync(path.join(repoRoot, 'package.json'), path.join(app, 'package.json'));
+    fs.symlinkSync(path.join(repoRoot, 'node_modules'), path.join(app, 'node_modules'), 'dir');
+    // Stub server entry that reports the PAPILOT_CODEX_BIN seen by the server and exits immediately.
+    fs.writeFileSync(path.join(app, 'src/server/main.ts'), 'console.log(JSON.stringify({ codexBin: process.env.PAPILOT_CODEX_BIN ?? null }));\n');
+    const { devDependencies } = JSON.parse(fs.readFileSync(path.join(repoRoot, 'package.json'), 'utf8'));
+    const tested = devDependencies['@openai/codex'].replace(/^\D+/, '');
+
+    const run = (data: string, pathDirs: string[], extra: NodeJS.ProcessEnv = {}) => {
+      const res = spawnSync(process.execPath, [path.join(app, 'bin/papilot.mjs'), '--data', data], {
+        env: { ...env(home, ...pathDirs), ...extra },
+        encoding: 'utf8',
+        timeout: 30000,
+      });
+      assert.equal(res.status, 0, res.error?.message || res.stdout + res.stderr);
+      const line = res.stdout.trim().split(/\r?\n/).findLast(l => l.startsWith('{"codexBin":'));
+      assert.ok(line, `expected JSON output, got:\n${res.stdout}\n${res.stderr}`);
+      return JSON.parse(line).codexBin as string | null;
+    };
+
+    // 1. Recent Codex on PATH -> do not freeze PAPILOT_CODEX_BIN.
+    const recentDir = path.join(root, 'recent-bin');
+    fakeCodex(recentDir, tested);
+    assert.equal(run(path.join(root, 'data-recent'), [recentDir]), null);
+
+    // 2. Explicit user PAPILOT_CODEX_BIN -> preserved verbatim.
+    assert.equal(run(path.join(root, 'data-explicit'), [recentDir], { PAPILOT_CODEX_BIN: '/explicit/codex' }), '/explicit/codex');
+
+    // 3. Managed install with only an unsupported older Codex on PATH (masking any host Homebrew Codex) -> warns and does not freeze PAPILOT_CODEX_BIN to 'codex'.
+    const managedOldDir = path.join(root, 'managed-old-bin');
+    fakeCodex(managedOldDir, '0.1.0');
+    const managedRes = spawnSync(process.execPath, [path.join(app, 'bin/papilot.mjs'), '--data', path.join(root, 'data-managed')], {
+      env: { ...env(home, managedOldDir), PAPILOT_INSTALL_METHOD: 'managed' },
+      encoding: 'utf8',
+      timeout: 30000,
+    });
+    assert.equal(managedRes.status, 0, managedRes.error?.message || managedRes.stdout + managedRes.stderr);
+    assert.match(managedRes.stderr, /Install a supported Codex separately/, 'managed branch must actually execute instead of falling through to a host Codex');
+    const managedLine = managedRes.stdout.trim().split(/\r?\n/).findLast(l => l.startsWith('{"codexBin":'));
+    assert.ok(managedLine);
+    assert.equal(JSON.parse(managedLine).codexBin, null);
+
+    // 4. Older Codex on PATH with a newer copy in data/agents -> pin the data-folder copy so PATH does not shadow it.
+    const oldDir = path.join(root, 'old-bin'), dataShadow = path.join(root, 'data-shadow');
+    fakeCodex(oldDir, '0.1.0');
+    const dataCopy = fakeCodex(path.join(dataShadow, 'agents/node_modules/.bin'), tested);
+    assert.equal(run(dataShadow, [oldDir]), dataCopy);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});

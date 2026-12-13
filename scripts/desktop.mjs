@@ -1,5 +1,6 @@
 import { npmCli } from '../engine/src/core/platform.mjs';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
@@ -8,6 +9,7 @@ import { spawnSync, spawn } from 'node:child_process';
 import { attachInstallerAssets, buildLayer, desktopVersion, shellFingerprint } from './desktop-layer.mjs';
 import { dedupeEngine } from './desktop-dedupe.mjs';
 import { tarCommand } from '../bin/agent-paths.mjs';
+import { cloudflaredAssetFor, cloudflaredBinaryName, installCloudflaredToPath } from '../bin/cloudflared-assets.mjs';
 import { buildWindowsIcon } from './build-windows-icon.mjs';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
@@ -117,6 +119,23 @@ if (process.argv[2] === 'layer') {
     path.resolve(path.dirname(node), '../share/doc/node/LICENSE.md')].find(file => fs.existsSync(file));
   if (!license) throw new Error('Use an official Node.js distribution with its LICENSE file to build the app.');
   fs.copyFileSync(license, '.desktop/runtime/LICENSE');
+
+  // Bundle the pinned cloudflared binary alongside Node so desktop users can enable
+  // Papilot Connect immediately without a runtime download from GitHub.
+  if (cloudflaredAssetFor()) {
+    const bundledCloudflared = path.join('.desktop/runtime/bin', cloudflaredBinaryName());
+    const localOverride = process.env.PAPILOT_BUNDLED_CLOUDFLARED?.trim();
+    if (localOverride) {
+      if (!fs.existsSync(localOverride)) throw new Error(`PAPILOT_BUNDLED_CLOUDFLARED does not exist: ${localOverride}`);
+      fs.copyFileSync(localOverride, bundledCloudflared);
+      if (process.platform !== 'win32') fs.chmodSync(bundledCloudflared, 0o755);
+      console.log(`Bundled cloudflared from ${localOverride}.`);
+    } else {
+      const cacheDir = process.env.PAPILOT_CLOUDFLARED_CACHE_DIR?.trim() || path.join(os.homedir(), '.cache', 'papilot-cloudflared');
+      const installed = await installCloudflaredToPath({ targetPath: bundledCloudflared, cacheDir });
+      console.log(`Bundled cloudflared ${installed.version} (${installed.fromCache ? 'cache' : 'downloaded'}).`);
+    }
+  }
 
   // Use npm's existing package allowlist; never copy the checkout or user data.
   fs.rmSync('.desktop/server', { recursive: true, force: true });

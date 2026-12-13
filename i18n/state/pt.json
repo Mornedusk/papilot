@@ -6427,7 +6427,7 @@
     "model": "gemini-4-argon-medium"
   },
   "Stop": {
-    "revision": "08df8a2bb697c35725d900224749da024b9d70474a57c40824f236478088a4e0",
+    "revision": "32318622c172a05620ea38ba4dbe4fa67962071584d069f634e23670b3426dc9",
     "textHash": "d36c5e504eb7c04c40d8ab5a3f2eb34d0146c02b599644cb97ad59f02b0509e4",
     "model": "gemini-4-argon-medium"
   },
@@ -6452,7 +6452,7 @@
     "model": "gemini-4-argon-medium"
   },
   "Stopped": {
-    "revision": "8a90c1d19960eabcf97b5cbba3f7782eb0e6264fb9f6fa280a8e323322a1836a",
+    "revision": "a96024928707c63c40e245cc2c96c0e8d93c800b58144d11b138825bdd852382",
     "textHash": "ef6b6b7eaa6a962a2a1e82c428771fb10d7ccbb46b3d658f24bc11c68333dbc7",
     "model": "gemini-4-argon-medium"
   },
@@ -7017,11 +7017,6 @@
     "textHash": "fb3620b9d016f8955450908e3a5e178463742229388ffafcbb62b2331b983391",
     "model": "gemini-4-argon-medium"
   },
-  "This task is reserved until its worktree cleanup is confirmed. Use Retry deletion if the connection was interrupted.": {
-    "revision": "ff8f31e22319877aebb656a31ca41d6bc4e11cdf985521494efc4de74dc02ae8",
-    "textHash": "3d388676a488867facff3086375ce66471f7c51114daab65ffc26d57b7119e0f",
-    "model": "gemini-4-argon-medium"
-  },
   "This version did not compile. The last PDF stays.": {
     "revision": "0b5795fc2ac866a21621c75f14c0b25ed532afeca0f5c6731f742fd4aba3046e",
     "textHash": "a0ed69f95048daea67bee759a2b5aeed3da803d65dbb513d9aa6c040e5cdfe98",
@@ -7467,50 +7462,15 @@
     "textHash": "a96073aa8dd76943fbcf3f085620c368c3f882a067b528c5ca09557a8bd2c5f3",
     "model": "gemini-4-argon-medium"
   },
-  "Uses CodeBuddy CLI and its saved login through ACP.": {
-    "revision": "110a0b56b6b2893b1aaabe9faa4e5c767f7335e4be1ec74ccf2d6731345ad00e",
-    "textHash": "c74bae4602f438512694e480556105603f401766a82b624934bc0369d6305095",
-    "model": "manual"
-  },
   "Uses DeepSeek Harness and the providers configured in dsh.": {
     "revision": "30816bbce9bb9aa3d5098ba0c3169d5560f88fbac2cade72ac362cf55fcb9299",
     "textHash": "d046eb016670fb9290a73ad55f76d0daac795b788cde603ee8e0bd2226de6972",
-    "model": "gemini-4-argon-medium"
-  },
-  "Uses GitHub Copilot CLI and its saved login or configured provider through ACP.": {
-    "revision": "a65a0f8144b0aa6004f4b72ef1249a6ea9fa52e627c4e14fcaca9a1ea17e351c",
-    "textHash": "98d3155af531c51dca93fb3d38471f7736813dfb22bd9a978b194c62a4591f26",
-    "model": "gemini-4-argon-high"
-  },
-  "Uses Grok Build CLI through ACP with its saved login or configured API credentials.": {
-    "revision": "b9aaf3ef8068cab43f89f1d9820ef6910f7ec6e764547e93e50356b9aacf0aeb",
-    "textHash": "6cd5e1a2f71466f58dafb48374c02b5d46ddf281429984a11b19ed618930d49f",
-    "model": "gemini-4-argon-high"
-  },
-  "Uses Kimi Code CLI and its saved login through ACP.": {
-    "revision": "256687a69515468046c7f05b6a5c92e292c3420bcde4d8d3d4c76308e71456f8",
-    "textHash": "92fe623f502a1e360ddbb7b4a061a988130f6d137a792e1d65638f8cf887eaec",
     "model": "gemini-4-argon-medium"
   },
   "Uses OpenCode with the providers and models you have connected.": {
     "revision": "d023c298adac88877b5b05548c059c462f91da56f8203735c6a826c7c66333d5",
     "textHash": "4ae381ca2ab70ceaf6f577ccda48aaf7f842af4eb87260718126129914fb1f3a",
     "model": "gemini-4-argon-medium"
-  },
-  "Uses Qoder CLI and its saved login through ACP.": {
-    "revision": "b6e0fb7beb46c31f98a2fc0c14b0f09116e6167f43f0597ef1c249b01ef5894d",
-    "textHash": "85296ec4fc039af666c11b8060802dc9125d295b34b24b17a256889c84daefd0",
-    "model": "manual"
-  },
-  "Uses Qwen Code and its saved login through ACP.": {
-    "revision": "f4be60bebebbb413510ad76e4730c43f9da2a41a73c7c1a3683111b6afa12d5e",
-    "textHash": "f010e7f22b19032a23e0036728c9baa73c4fed3014b7e561d9601a7754481964",
-    "model": "gemini-4-argon-medium"
-  },
-  "Uses a configured WorkBuddy ACP launcher. Its login must be available to the launcher.": {
-    "revision": "f851637607199afab553e6172027d46bc3aa5b0b7faabc475cef990bdd1509c8",
-    "textHash": "ba54fe2fe4eccbe3dfeda24d832e956172051de28a2e28cc309b49fffdaa3741",
-    "model": "manual"
   },
   "Uses the Cursor SDK with CURSOR_API_KEY. Papilot installs the SDK on first use.": {
     "revision": "b78a71b74e9fd64e1d8ef992bcd788a8bcee6b44497a87fc5da3d3725019be99",

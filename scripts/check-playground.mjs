@@ -56,7 +56,7 @@ try {
   await expect(page).toHaveTitle('Papilot Demo');
   await expect(page.locator('.brand-version')).toHaveText(`v${version}`);
   const banner = page.getByRole('region', { name: 'Demo', exact: true });
-  await expect(banner).toContainText('This is a static demo without LaTeX or LLM agent backends. To experience the full workflow, please download Papilot.');
+  await expect(banner).toContainText('This is a static demo without live LaTeX compilation or AI agents. To try it on your own paper, please download Papilot.');
   await expect(banner.getByRole('link', { name: 'Download Papilot', exact: true })).toHaveAttribute('href', 'https://papilot.ai/#download');
   await expect(banner.locator('nav, p')).toHaveCount(0);
   await expect(banner.locator('strong')).toHaveText('static demo');

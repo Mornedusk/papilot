@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { listenForFetch } from './fixtures/loopback.ts';
 import { EventEmitter } from 'node:events';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { execFileSync } from 'node:child_process';
@@ -629,10 +630,8 @@ async function reviewServer(handler: (request: IncomingMessage, response: Server
       await handler(request, response, body);
     } catch { response.destroy(); }
   });
-  await new Promise<void>((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', () => { server.off('error', reject); resolve(); }); });
-  const address = server.address();
-  if (!address || typeof address === 'string') throw new Error('The review fixture did not bind an HTTP port.');
-  return { calls, url: `http://127.0.0.1:${address.port}`, async close() { server.closeAllConnections(); await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve())); } };
+  const port = await listenForFetch(server);
+  return { calls, url: `http://127.0.0.1:${port}`, async close() { server.closeAllConnections(); await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve())); } };
 }
 
 test('enqueue preserves a newer building status after feedback loading yields', async () => {
@@ -1537,7 +1536,7 @@ test('every queued task starts at once, with no limit on how many run together',
   } finally { f.close(); }
 });
 
-test('concurrent review status checks cannot replay the decision twice', async () => {
+test('concurrent review status checks cannot replay the decision twice', async t => {
   const received = deferred<void>(), release = deferred<void>();
   const server = await reviewServer(async (_request, response) => {
     received.resolve();
@@ -1545,6 +1544,7 @@ test('concurrent review status checks cannot replay the decision twice', async (
     response.writeHead(200, { 'Content-Type': 'application/json' });
     response.end(JSON.stringify(pageState));
   });
+  t.after(() => server.close());
   const f = fixture(undefined, { reviewUrl: server.url });
   try {
     f.store.updateTask(f.task.id, { status: 'uncertain', pendingReview });
@@ -1556,10 +1556,10 @@ test('concurrent review status checks cannot replay the decision twice', async (
     await checking;
     assert.equal(server.calls.length, 1);
     assert.equal(f.store.task(f.task.id).status, 'reviewing');
-  } finally { release.resolve(); f.close(); await server.close(); }
+  } finally { release.resolve(); f.close(); }
 });
 
-test('an already-applied undo is checked using the same action ID without undoing another action', async () => {
+test('an already-applied undo is checked using the same action ID without undoing another action', async t => {
   const pendingUndo: PendingReview = { route: '/api/tasks/p-task/undo', body: { id: 'already-undone-action' }, previousStatus: 'interrupted' };
   let otherUndone = false;
   const server = await reviewServer((_request, response, body) => {
@@ -1567,6 +1567,7 @@ test('an already-applied undo is checked using the same action ID without undoin
     response.writeHead(400, { 'Content-Type': 'application/json' });
     response.end(JSON.stringify({ error: 'Nothing to undo here any more. Reload the page.' }));
   });
+  t.after(() => server.close());
   const f = fixture(undefined, { reviewUrl: server.url });
   try {
     f.store.updateTask(f.task.id, { status: 'uncertain', pendingReview: pendingUndo });
@@ -1577,7 +1578,7 @@ test('an already-applied undo is checked using the same action ID without undoin
     assert.equal(task.pendingReview, null);
     assert.match(task.error!, /Nothing to undo/);
     assert.equal(await f.workspace.reviewWrite(f.task.id, true, async () => 'allowed'), 'allowed');
-  } finally { f.close(); await server.close(); }
+  } finally { f.close(); }
 });
 
 test('review status checks retain uncertainty for transport, authentication, and malformed responses', async t => {
@@ -4646,5 +4647,136 @@ test('refreshAgent reloads connected agent models and retryTurn refreshes missin
     (f.workspace as any).allowedAgents = ['codex'];
     assert.equal(f.workspace.snapshot().tasks.find(t => t.id === f.task.id)?.canRetry, undefined);
     await assert.rejects(() => f.workspace.retryTurn(f.task.id), /not enabled|disabled|not allowed/i);
+  } finally { f.close(); }
+});
+
+test('refreshAgent restarts an idle signed-in Codex to load upgraded models, but never interrupts active turns or helpers', async () => {
+  const f = fixture();
+  let closes = 0, starts = 0;
+  let models = [{ model: 'gpt-6.2-astra', displayName: 'GPT-6.2-Astra', isDefault: true, supportedReasoningEfforts: [{ reasoningEffort: 'high' }], defaultReasoningEffort: 'high' }];
+  const disconnects: unknown[] = [];
+  try {
+    (f.workspace as any).allowedAgents = ['codex'];
+    f.codex.ready = true;
+    Object.assign(f.workspace.runtimes.codex, { installed: true, connected: true, authenticated: true, account: 'me@example.com', models: [{ id: 'gpt-6.2-astra', name: 'GPT-6.2-Astra', isDefault: true, efforts: ['high'], defaultEffort: 'high' }] });
+    (f.workspace as any).loaded.add('thread-idle');
+    f.codex.on('disconnected', e => disconnects.push(e));
+    (f.codex as any).close = () => { closes++; f.codex.ready = false; };
+    (f.codex as any).start = async () => {
+      if (f.codex.ready) return;
+      starts++;
+      f.codex.ready = true;
+      models = [{ model: 'gpt-6.3-astra', displayName: 'GPT-6.3-Astra', isDefault: false, supportedReasoningEfforts: [{ reasoningEffort: 'high' }], defaultReasoningEffort: 'high' }];
+    };
+    f.codex.handler = async method => {
+      if (method === 'account/read') return { account: { email: 'me@example.com' }, requiresOpenaiAuth: true };
+      if (method === 'model/list') return { data: models };
+      if (method === 'config/read') return { config: { model: 'gpt-6.3-astra' } };
+      if (method === 'thread/start') return { thread: { id: 'helper-thread' } };
+      if (method === 'turn/start') return { turn: { id: 'helper-turn' } };
+      return {};
+    };
+
+    // Idle signed-in Codex: explicit Refresh restarts Codex, clears loaded threads, resets noViewPdf, and loads the new catalog without flashing disconnected.
+    (f.workspace as any).noViewPdf = true;
+    await f.workspace.refreshAgent('codex');
+    assert.deepEqual([closes, starts], [1, 1], 'explicit Refresh restarts an idle signed-in Codex');
+    assert.deepEqual(disconnects, [], 'restarting an idle Codex does not emit an error disconnect');
+    assert.equal((f.workspace as any).loaded.has('thread-idle'), false, 'loaded threads are cleared so the next turn resumes cleanly on the new process');
+    assert.equal((f.workspace as any).noViewPdf, false, 'restarting Codex lets an upgraded binary retry view_pdf');
+    assert.deepEqual(f.workspace.runtimes.codex.models.map(m => m.id), ['gpt-6.3-astra']);
+
+    // connect(false) keeps a healthy signed-in Codex running; connect(true) restarts idle Codex.
+    await f.workspace.connect(false);
+    assert.deepEqual([closes, starts], [1, 1], 'non-refresh connect keeps healthy Codex running');
+    await f.workspace.connect(true);
+    assert.deepEqual([closes, starts], [2, 2], 'connect(true) restarts idle Codex');
+
+    // Concurrent refreshAgent('codex') calls coalesce into one restart instead of killing each other mid-probe.
+    const gate = deferred<void>();
+    const prevHandler = f.codex.handler;
+    f.codex.handler = async (method, params) => {
+      if (method === 'account/read') await gate.promise;
+      return prevHandler(method, params);
+    };
+    const r1 = f.workspace.refreshAgent('codex', false, true);
+    const r2 = f.workspace.refreshAgent('codex', false, true);
+    await tick();
+    gate.resolve();
+    await Promise.all([r1, r2]);
+    f.codex.handler = prevHandler;
+    assert.deepEqual([closes, starts], [3, 3], 'concurrent Refresh calls coalesce into a single restart');
+    assert.equal(f.workspace.runtimes.codex.connected, true);
+
+    // Active task turn on Codex: Refresh must not interrupt it.
+    (f.workspace as any).active.set(f.task.id, { id: 'run-1', taskId: f.task.id, requestKey: 'k1', prompt: 'Edit', status: 'running', createdAt: 1, reviewRound: 0 });
+    await f.workspace.refreshAgent('codex');
+    assert.deepEqual([closes, starts], [3, 3], 'Refresh keeps Codex running while a task turn is active');
+    (f.workspace as any).active.delete(f.task.id);
+
+    // Active ChatGPT Pro turn executed by Codex: Refresh must not interrupt it.
+    f.store.updateTask(f.task.id, { agent: 'chatgpt', manualTurn: { runId: 'run-m', stage: 'executing', executor: { agent: 'codex', model: 'gpt-6.3-astra', effort: 'high' } } as any });
+    (f.workspace as any).active.set(f.task.id, { id: 'run-m', taskId: f.task.id, requestKey: 'km', prompt: 'Apply', status: 'running', createdAt: 1, reviewRound: 0 });
+    await f.workspace.refreshAgent('codex');
+    assert.deepEqual([closes, starts], [3, 3], 'Refresh keeps Codex running while a ChatGPT Pro task executes on Codex');
+    (f.workspace as any).active.delete(f.task.id);
+    f.store.updateTask(f.task.id, { agent: 'codex', manualTurn: null });
+
+    // Active helper turn on Codex: Refresh must not interrupt it.
+    const helper = (f.workspace as any).helperTurn('codex', { cwd: '/unused', sandbox: 'read-only', instructions: '', prompt: 'Name it.', timeout: 60000, what: 'name the task' });
+    await tick();
+    await f.workspace.refreshAgent('codex');
+    assert.deepEqual([closes, starts], [3, 3], 'Refresh keeps Codex running while a helper turn is active');
+    f.codex.emit('notification', { method: 'item/completed', params: { threadId: 'helper-thread', item: { type: 'agentMessage', text: 'Title' } } });
+    f.codex.emit('notification', { method: 'turn/completed', params: { threadId: 'helper-thread', turn: { id: 'helper-turn', status: 'completed' } } });
+    assert.equal(await helper, 'Title');
+
+    // Pending approval/input request on Codex: Refresh must not interrupt it.
+    (f.workspace as any).requests.set('req-1', { id: 'req-1', rpcId: 1, agent: 'codex', taskId: f.task.id, kind: 'approval', title: 'Approve', detail: 'Check' });
+    await f.workspace.refreshAgent('codex');
+    assert.deepEqual([closes, starts], [3, 3], 'Refresh keeps Codex running while a request is awaiting user input');
+    (f.workspace as any).requests.delete('req-1');
+
+    // Wedged Codex (ready === true, connected === false): explicit Refresh still restarts it to recover.
+    f.workspace.runtimes.codex.connected = false;
+    await f.workspace.refreshAgent('codex');
+    assert.deepEqual([closes, starts], [4, 4], 'Refresh restarts a wedged Codex process to recover');
+    assert.equal(f.workspace.runtimes.codex.connected, true);
+
+    // If model/list fails after restart, connected stays true, cached models are preserved, and strict refresh surfaces the error.
+    f.codex.handler = async method => {
+      if (method === 'account/read') return { account: { email: 'me@example.com' }, requiresOpenaiAuth: true };
+      if (method === 'model/list') throw new Error('catalog timeout');
+      return {};
+    };
+    await assert.rejects(() => f.workspace.refreshAgent('codex', false, true), /catalog timeout/);
+    assert.equal(f.workspace.runtimes.codex.connected, true);
+    assert.deepEqual(f.workspace.runtimes.codex.models.map(m => m.id), ['gpt-6.3-astra']);
+    f.codex.handler = prevHandler;
+
+    // If restarting Codex fails during start(), connected becomes false and strict refresh rejects.
+    const prevStart = (f.codex as any).start;
+    (f.codex as any).start = async () => { throw new Error('Codex binary missing'); };
+    await assert.rejects(() => f.workspace.refreshAgent('codex', false, true), /Codex binary missing/);
+    assert.equal(f.workspace.runtimes.codex.connected, false);
+    assert.match(f.workspace.runtimes.codex.error || '', /Codex binary missing/);
+    (f.codex as any).start = prevStart;
+
+    // If detect() itself rejects outside the start try/catch, agentConnects still clears with no unhandled rejection and later refreshes succeed.
+    let unhandled: unknown = null;
+    const onUnhandled = (reason: unknown) => { unhandled = reason; };
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      f.codex.ready = false;
+      (f.codex as any).detect = async () => { throw new Error('detect exploded'); };
+      await assert.rejects(() => (f.workspace as any).connectAgent('codex', false, true), /detect exploded/);
+      await tick();
+      assert.equal(unhandled, null, 'connectAgent cleanup must not emit an unhandled rejection');
+      (f.codex as any).detect = async () => true;
+      await f.workspace.refreshAgent('codex', false, true);
+      assert.equal(f.workspace.runtimes.codex.connected, true);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
   } finally { f.close(); }
 });

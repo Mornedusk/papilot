@@ -376,22 +376,37 @@ export function CollaborationSettings({ enabled, online, runtimes, load, save }:
     }
   }, [selected, lanes]);
 
+  const isEnabled = state?.enabled ?? enabled;
+  const boardVisible = Boolean(isEnabled && state && resolved);
+
   useEffect(() => {
-    if (!selected) return;
+    if (!selected || !boardVisible) return;
     const el = inspectorRef.current;
     el?.scrollIntoView({ block: 'nearest' });
     if (!el) return;
+    const doc = el.ownerDocument;
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key !== 'Escape' || event.defaultPrevented) return;
+      if (!el.isConnected || el.getClientRects().length === 0) return;
       // Ignore Escape when a nested popover (e.g. SkillIconPicker or ChipSelect) is open.
-      if (el.querySelector(':popover-open')) return;
+      if (doc.querySelector(':popover-open')) return;
+      const settingsDialog = el.closest('dialog');
+      if (settingsDialog && !settingsDialog.open) return;
+      // Ignore Escape when another modal dialog is open on top of Settings.
+      for (const modal of doc.querySelectorAll('dialog:modal')) {
+        if (modal !== settingsDialog) return;
+      }
+      const target = event.target instanceof Node ? event.target : null;
+      const insideInspector = Boolean(target && el.contains(target));
+      const fallbackTarget = target === doc.body || target === doc.documentElement || (settingsDialog !== null && target === settingsDialog);
+      if (!insideInspector && !fallbackTarget) return;
       event.preventDefault();
       event.stopPropagation();
       closeInspector(true);
     };
-    el.addEventListener('keydown', onKeyDown);
-    return () => el.removeEventListener('keydown', onKeyDown);
-  }, [selected]);
+    doc.addEventListener('keydown', onKeyDown, true);
+    return () => doc.removeEventListener('keydown', onKeyDown, true);
+  }, [selected, boardVisible]);
 
   const isSelected = (candidate: NodeSelection) => {
     if (!selected || selected.kind !== candidate.kind) return false;
@@ -429,7 +444,6 @@ export function CollaborationSettings({ enabled, online, runtimes, load, save }:
     });
   };
 
-  const isEnabled = state?.enabled ?? enabled;
   const inspectorId = `${id}-inspector`;
 
   function renderInspector() {
@@ -454,8 +468,7 @@ export function CollaborationSettings({ enabled, online, runtimes, load, save }:
           description: cleanDesc,
         }));
       };
-      return <div ref={inspectorRef} id={inspectorId} className="collab-inspector" data-inspecting={`lane:${lane.id}`} role="region" aria-labelledby={`${inspectorId}-title`}
-        onKeyDown={event => { if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); closeInspector(true); } }}>
+      return <div ref={inspectorRef} id={inspectorId} className="collab-inspector" data-inspecting={`lane:${lane.id}`} role="region" aria-labelledby={`${inspectorId}-title`}>
         <div className="collab-inspector-head">
           {isCustomLane ? (
             <div className="collab-lane-icon-picker">
@@ -570,8 +583,7 @@ export function CollaborationSettings({ enabled, online, runtimes, load, save }:
     const fastOn = Boolean(serviceTiers && speed !== 'default');
     const fastId = `${id}-${slotKey}-fast`;
 
-    return <div ref={inspectorRef} id={inspectorId} className="collab-inspector" data-inspecting={slotKey} role="region" aria-labelledby={`${inspectorId}-title`}
-      onKeyDown={event => { if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); closeInspector(true); } }}>
+    return <div ref={inspectorRef} id={inspectorId} className="collab-inspector" data-inspecting={slotKey} role="region" aria-labelledby={`${inspectorId}-title`}>
       <div className="collab-inspector-head">
         <span className="collab-role-badge" data-tone={tone} aria-hidden="true"><Icon name={icon} size={14}/></span>
         <div className="collab-inspector-copy">

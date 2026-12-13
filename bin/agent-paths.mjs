@@ -233,22 +233,43 @@ export function spawnSyncCommand(command, args, options = {}) {
   const { file, args: shellArgs, options: shellOptions } = shellOut(command, args, options.env || process.env);
   return spawnSync(file, shellArgs, { ...options, ...shellOptions });
 }
-// Runs a command and resolves with its stdout. The rejection carries stdout and
-// stderr, which callers such as login checks inspect without leaking them.
+// Runs a command and resolves with its stdout. The rejection carries stdout,
+// stderr and timeout metadata, which callers inspect without leaking them.
 export function execCommand(command, args, options = {}) {
-  const { timeout, env, cwd } = options;
+  const { timeout, killSignal = 'SIGKILL', env, cwd } = options;
   return new Promise((resolve, reject) => {
-    const child = spawnCommand(command, args, { cwd, env, timeout, stdio: ['ignore', 'pipe', 'pipe'] });
-    let stdout = '', stderr = '';
+    // Give timed commands their own POSIX process group so killTree stops
+    // wrapper descendants too instead of leaving orphans or open stdio pipes.
+    const child = spawnCommand(command, args, {
+      cwd, env, detached: Boolean(timeout) && !WINDOWS, stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let stdout = '', stderr = '', settled = false, timedOut = false;
+    const finish = (callback) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      callback();
+    };
+    const timer = timeout ? setTimeout(() => {
+      timedOut = true;
+      try { if (child.pid) killTree(child.pid, killSignal); else child.kill(killSignal); }
+      catch { try { child.kill(killSignal); } catch { /* already gone */ } }
+      finally {
+        const failure = new Error(`${command} timed out`);
+        failure.stdout = stdout; failure.stderr = stderr; failure.timedOut = true;
+        finish(() => reject(failure));
+      }
+    }, timeout) : null;
+    timer?.unref?.();
     child.stdout?.on('data', (data) => { stdout += data; });
     child.stderr?.on('data', (data) => { stderr += data; });
-    child.on('error', (error) => reject(error));
-    child.on('close', (code) => {
-      if (code === 0) { resolve(stdout); return; }
-      const failure = new Error(stderr.trim() || `${command} failed (${code})`);
-      failure.stdout = stdout; failure.stderr = stderr;
+    child.on('error', (error) => finish(() => reject(error)));
+    child.on('close', (code, signal) => finish(() => {
+      if (!timedOut && !signal && code === 0) { resolve(stdout); return; }
+      const failure = new Error(timedOut ? `${command} timed out` : stderr.trim() || `${command} failed (${signal || code})`);
+      failure.stdout = stdout; failure.stderr = stderr; failure.code = code; failure.signal = signal; failure.timedOut = timedOut;
       reject(failure);
-    });
+    }));
   });
 }
 // Ends a command with everything it started. Windows has no process groups for

@@ -5,9 +5,11 @@ import os from 'node:os';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
+import { crc32, deflateRawSync } from 'node:zlib';
 import { PaperCreations } from '../src/server/create-paper.ts';
 import { Universe, templateChoice, universeBase } from '../src/server/universe.ts';
 import type { Project } from '../src/shared.ts';
+import { deflatedZip, gzippedTar } from './fixtures/archive-fixtures.ts';
 
 const BASE = 'https://universe.test/universe/';
 const git = (root: string, ...args: string[]) => execFileSync('git', ['-C', root, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
@@ -128,4 +130,46 @@ test('template choices and the Universe address are validated', () => {
   assert.equal(universeBase(undefined), 'https://papilot.ai/universe/');
   assert.equal(universeBase('http://127.0.0.1:4410/universe'), 'http://127.0.0.1:4410/universe/');
   assert.throws(() => universeBase('http://example.com/universe/'), /https/);
+});
+
+test('Universe template downloads reject LaTeX ZIP bombs and Typst tar.gz bombs without writing a paper folder', async t => {
+  // Build a tiny deflated ZIP expanding to 260 MiB (above the 256 MiB production in-memory cap).
+  const block = Buffer.alloc(1024 * 1024, 0x41);
+  const deflated = deflateRawSync(block, { level: 1 });
+  const blockCrc = crc32(block);
+  const latexBomb = deflatedZip(Array.from({ length: 260 }, (_, i) => ({
+    name: i === 0 ? 'thesis.tex' : `pad-${i}.bin`,
+    compressed: deflated,
+    uncompressedSize: block.length,
+    crc: blockCrc,
+  })));
+
+  // Build a tiny Typst .tar.gz declaring 257 MiB under template/ (above the 256 MiB production cap).
+  const typstBomb = await gzippedTar([{ name: 'template/a.typ', size: 257 * 1024 * 1024 }]);
+
+  const TYPST_BASE = 'https://typst.test/preview/';
+  const fetcher = (async (input: string | URL | Request) => {
+    const url = String(input);
+    if (url === BASE + 'v1/index.json') return Response.json({ schema: 1, templates: [entry('bomb', latexBomb)] });
+    if (url === BASE + 'v1/templates/bomb/1.0.0.zip') return new Response(new Uint8Array(latexBomb));
+    if (url === TYPST_BASE + 'index.json') return Response.json([{ name: 'typst-bomb', version: '1.0.0', description: 'Bomb', template: { path: 'template', entrypoint: 'a.typ' } }]);
+    if (url === TYPST_BASE + 'typst-bomb-1.0.0.tar.gz') return new Response(new Uint8Array(typstBomb));
+    return new Response('missing', { status: 404 });
+  }) as typeof fetch;
+
+  const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'papilot-universe-bomb-')));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const parent = path.join(root, 'papers'); fs.mkdirSync(parent);
+  const register = async (folder: string, name: string): Promise<Project> => ({ id: randomUUID(), name, path: folder, createdAt: Date.now() });
+  const creations = new PaperCreations(path.join(root, 'data'), new Universe(BASE, fetcher, Date.now, TYPST_BASE));
+
+  await assert.rejects(
+    creations.create({ id: randomUUID(), name: 'LaTeX Bomb', parent, template: { id: 'bomb', version: '1.0.0' } }, register),
+    /could not be read/,
+  );
+  await assert.rejects(
+    creations.create({ id: randomUUID(), name: 'Typst Bomb', parent, template: { id: 'typst-bomb', version: '1.0.0', format: 'typst' } }, register),
+    /could not be read/,
+  );
+  assert.deepEqual(fs.readdirSync(parent), [], 'No paper folder is created for rejected template bombs');
 });

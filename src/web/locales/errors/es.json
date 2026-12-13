@@ -121,6 +121,7 @@
   "Could not compile the saved version. {reason}": "No se pudo compilar la versión guardada. {reason}",
   "Could not complete the environment checks. Please try again.": "No se pudieron completar las comprobaciones del entorno. Vuelve a intentarlo.",
   "Could not create the paper folder. Check the save location and its permissions.": "No se pudo crear la carpeta del artículo. Comprueba la ubicación de guardado y sus permisos.",
+  "Could not download cloudflared: invalid download redirect.": "No se pudo descargar cloudflared: redirección de descarga no válida.",
   "Could not download the source. Check the link and try again.": "No se pudo descargar el código fuente. Revisa el enlace y vuelve a intentarlo.",
   "Could not download the template. Check the internet connection and try again.": "No se pudo descargar la plantilla. Comprueba la conexión a internet e inténtalo de nuevo.",
   "Could not list the files of this repository.": "No se pudieron listar los archivos de este repositorio.",
@@ -149,7 +150,9 @@
   "Describe what to do with each selected color group.": "Describe qué hacer con cada grupo de color seleccionado.",
   "Device sign-in is only available from the local workspace.": "El inicio de sesión por dispositivo solo está disponible en el espacio de trabajo local.",
   "Download desktop updates from GitHub Releases.": "Descarga las actualizaciones de escritorio desde GitHub Releases.",
+  "Downloaded cloudflared binary exceeded the maximum allowed size.": "El binario de cloudflared descargado superó el tamaño máximo permitido.",
   "Downloaded cloudflared checksum did not match the pinned release.": "La suma de verificación del cloudflared descargado no coincide con la versión fijada.",
+  "Downloading cloudflared timed out. Check your connection or proxy settings and try again.": "Se agotó el tiempo de espera al descargar cloudflared. Comprueba tu conexión o la configuración del proxy e inténtalo de nuevo.",
   "Drop one folder or LaTeX ZIP file.": "Suelta una carpeta o un archivo ZIP de LaTeX.",
   "Each option needs a brief, specific reason. Try again.": "Cada opción necesita una justificación breve y concreta. Vuelve a intentarlo.",
   "Empty synthesis.": "Síntesis vacía.",
@@ -379,6 +382,7 @@
   "Sign-in code expired. Start again.": "El código de inicio de sesión ha caducado. Vuelve a empezar.",
   "Sign-in code expired. Try signing in again.": "El código de inicio de sesión caducó. Intenta iniciar sesión de nuevo.",
   "Sign-in was cancelled.": "Se canceló el inicio de sesión.",
+  "Sign-out is in progress. Try again in a moment.": "Se está cerrando la sesión. Vuelve a intentarlo en un momento.",
   "Source archive links and special files are not supported.": "No se admiten enlaces ni archivos especiales en el archivo de código fuente.",
   "Stage at least one change to commit.": "Prepara al menos un cambio para confirmar.",
   "Stage at least one change.": "Prepara al menos un cambio.",
@@ -470,6 +474,7 @@
   "The server restarted before a review action was confirmed. Select Check status before continuing.": "El servidor se reinició antes de que se confirmara una acción de revisión. Selecciona Comprobar estado antes de continuar.",
   "The server restarted during deletion. Retry deletion to confirm cleanup.": "El servidor se reinició durante la eliminación. Vuelve a intentar la eliminación para confirmar la limpieza.",
   "The server restarted during the PDF build. Check the review and rebuild it if needed.": "El servidor se reinició durante la compilación del PDF. Comprueba la revisión y vuelve a compilarla si es necesario.",
+  "The signed-in Papilot Connect account changed. Refresh and try again.": "La cuenta de Papilot Connect con sesión iniciada ha cambiado. Actualiza y vuelve a intentarlo.",
   "The source archive contains the same file twice.": "El archivo de código fuente contiene el mismo archivo más de una vez.",
   "The source archive is damaged.": "El archivo de origen está dañado.",
   "The source changed while merging delegated edits. Retry the delegation.": "El código fuente cambió al combinar las modificaciones delegadas. Vuelva a delegar la tarea.",
@@ -640,7 +645,5 @@
   "npm is unavailable to Papilot.": "npm no está disponible para Papilot.",
   "too large": "demasiado grande",
   "unsupported index": "índice no compatible",
-  "“{file}” contains null bytes. Check its encoding and contents in a text editor.": "«{file}» contiene bytes nulos. Comprueba su codificación y su contenido en un editor de texto.",
-  "The signed-in Papilot Connect account changed. Refresh and try again.": "La cuenta de Papilot Connect con sesión iniciada ha cambiado. Actualiza y vuelve a intentarlo.",
-  "Sign-out is in progress. Try again in a moment.": "Se está cerrando la sesión. Vuelve a intentarlo en un momento."
+  "“{file}” contains null bytes. Check its encoding and contents in a text editor.": "«{file}» contiene bytes nulos. Comprueba su codificación y su contenido en un editor de texto."
 }

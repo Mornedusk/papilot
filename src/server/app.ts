@@ -1545,6 +1545,13 @@ export async function buildApp(options: AppOptions) {
     return action === 'fetch' ? work() : serialGit(project.id, work);
   });
   app.post<{ Params: { id: string } }>('/api/projects/:id/manuscript', project(), async request => manuscript(request.params.id, true, await requestedDocument(request)));
+  app.post<{ Params: { id: string }; Body: { buildId: string } }>('/api/projects/:id/manuscript/stop', {
+    ...project(), schema: { body: { type: 'object', required: ['buildId'], properties: { buildId: { type: 'string' } } } },
+  }, async request => {
+    const { id } = request.params, document = await requestedDocument(request);
+    const stopped = await manuscripts.stopBuild(manuscripts.session(id, document), store.project(id).path, request.body.buildId);
+    return stopped ? manuscript(id, false, document) : null;
+  });
   // The file browser: the repository's files, and the root document the
   // paper compiles, which can be any of its root documents.
   const listProjectFiles = async (id: string) => {

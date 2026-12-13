@@ -46,6 +46,7 @@ test('the shell fingerprint changes exactly when an update would need a new inst
       ['the Electron app', () => write(path.join(root, 'desktop/main.ts'), 'changed main')],
       ['a helper copied into Electron', () => write(path.join(root, 'engine/src/core/platform.mjs'), 'updated process handling')],
       ['the shared update downloader', () => write(path.join(root, 'bin/update-download.mjs'), 'updated downloader')],
+      ['the pinned cloudflared asset list', () => write(path.join(root, 'bin/cloudflared-assets.mjs'), 'updated cloudflared')],
       ['how the installer is staged', () => write(path.join(root, 'scripts/desktop.mjs'), 'changed stage')],
       ['how engine dependencies are deduplicated', () => write(path.join(root, 'scripts/desktop-dedupe.mjs'), 'changed dedupe')],
     ] as const) {
@@ -108,8 +109,14 @@ test('the engine keeps only dependencies the server does not already provide', (
     write(path.join(server, 'engine/node_modules/mupdf/dist/mupdf.wasm'), 'x'.repeat(1000));
     const bin = path.join(server, 'engine/node_modules/.bin');
     fs.mkdirSync(bin, { recursive: true });
-    fs.symlinkSync('../mupdf/cli.js', path.join(bin, 'mupdf'));
-    fs.symlinkSync('../only-engine/cli.js', path.join(bin, 'only-engine'));
+    const keptBin = process.platform === 'win32' ? 'only-engine.cmd' : 'only-engine';
+    if (process.platform === 'win32') {
+      write(path.join(bin, 'mupdf.cmd'), '@"%dp0%\\..\\mupdf\\cli.js" %*');
+      write(path.join(bin, keptBin), '@"%dp0%\\..\\only-engine\\cli.js" %*');
+    } else {
+      fs.symlinkSync('../mupdf/cli.js', path.join(bin, 'mupdf'));
+      fs.symlinkSync('../only-engine/cli.js', path.join(bin, keptBin));
+    }
     write(path.join(bin, 'static.cmd'), '@"%dp0%\\..\\@fastify\\static\\cli.js" %*');
     write(path.join(bin, 'keep.cmd'), '@"%dp0%\\..\\@scope\\kept\\cli.js" %*');
     pkg('engine', '@scope/kept', '2.0.0'); pkg('.', '@scope/kept', '1.0.0');
@@ -120,7 +127,7 @@ test('the engine keeps only dependencies the server does not already provide', (
     const left = (name: string) => fs.existsSync(path.join(server, 'engine/node_modules', name));
     assert.ok(!left('mupdf') && !left('@fastify'), 'identical versions resolve from the server');
     assert.ok(left('react') && left('only-engine') && left('@scope/kept'), 'other versions and engine-only packages stay');
-    assert.deepEqual(fs.readdirSync(bin).sort(), ['directory', 'keep.cmd', 'only-engine'], 'directories stay; executables of removed packages are gone, Windows shims too');
+    assert.deepEqual(fs.readdirSync(bin).sort(), ['directory', 'keep.cmd', keptBin], 'directories stay; executables of removed packages are gone, Windows shims too');
   } finally { fs.rmSync(server, { recursive: true, force: true }); }
 });
 
