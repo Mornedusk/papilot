@@ -77,9 +77,9 @@ async function setup(options: { sshToken?: string } = {}) {
   });
   const url = await app.listen({ host: '127.0.0.1', port: 0 });
   listener.port = Number(new URL(url).port);
-  const sshHeaders = options.sshToken ? { 'x-papilot-ssh-token': options.sshToken } : {};
+  const sshHeaders: Record<string, string> = options.sshToken ? { 'x-papilot-ssh-token': options.sshToken } : {};
   const state = await (await fetch(url + '/api/state', { headers: sshHeaders })).json() as { csrf: string };
-  const headers = { origin: url, 'x-papilot-token': state.csrf, ...sshHeaders };
+  const headers: Record<string, string> = { origin: url, 'x-papilot-token': state.csrf, ...sshHeaders };
   return {
     dir, repo, app, url, headers,
     async close() {
