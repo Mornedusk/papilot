@@ -7,12 +7,13 @@ import { desktopWindow } from './desktop-chrome.tsx';
 // On macOS the app gives a floating group's window no title bar: its tabs
 // hold the traffic lights and move the window (desktop/popout-windows.ts).
 const trafficLightsInStrip = desktopWindow && window.papilotDesktop?.platform === 'darwin';
-import { ActionMenu } from './action-menu.tsx';
+import { ActionMenu, type MenuAction } from './action-menu.tsx';
 import { Icon } from './icons.tsx';
 import { t } from './i18n.ts';
+import { isNode, viewOf } from './owner-window.ts';
 import {
-  closeTab, detachTab, dockGroup, DOCKS, dropZone, frontTab, EDGES, fitFloat, groupOf, groupZone, MAIN_HEIGHT, MAIN_WIDTH, mergeGroup, migrateLayout, MIN_HEIGHT, MIN_WIDTH,
-  moveTab, NEW_TASK, normalize, openTab, parseLayout, resizeFloat, retainTabs, select, tabIndex, type Dock, type Edge, type Group, type Layout, type Rect,
+  closeTab, detachTab, dockGroup, DOCKS, dropZone, frontTab, EDGES, fitFloat, groupOf, groupZone, isPreview, keepTab, MAIN_HEIGHT, MAIN_WIDTH, mergeGroup, migrateLayout, MIN_HEIGHT, MIN_WIDTH,
+  moveTab, NEW_TASK, normalize, openTab, parseLayout, resizeFloat, retainTabs, select, stripPreviews, tabIndex, type Dock, type Edge, type Group, type Layout, type Rect,
 } from './panel-layout.ts';
 
 // The side panels' tab groups around the PDF or a task's review
@@ -61,7 +62,7 @@ const savedLayout = () => parseLayout(browserStorage.getItem(KEY))
 export function usePanelLayout() {
   const [layout, setLayout] = useState<Layout>(savedLayout);
   useEffect(() => {
-    browserStorage.setItem(KEY, JSON.stringify(layout));
+    browserStorage.setItem(KEY, JSON.stringify(stripPreviews(layout)));
     for (const key of OLD_KEYS) browserStorage.removeItem(key);
   }, [layout]);
   // The group filling the window, such as a chat read on its own. A group
@@ -81,11 +82,11 @@ export function usePanelLayout() {
     layout, update, filled, setFilled, popouts, setPopouts, active, setActive,
     /** Brings a tab forward wherever it is, showing the panels; a tab in a
      *  window brings that window forward. */
-    reveal(tab: string, { fill = false, show = true }: { fill?: boolean; show?: boolean } = {}) {
+    reveal(tab: string, { fill = false, show = true, preview = false, visible }: { fill?: boolean; show?: boolean; preview?: boolean; visible?: (tab: string) => boolean } = {}) {
       setActive(tab);
       // Only in front of its group, as when a task opens, it leaves hidden
       // panels hidden.
-      update(current => ({ ...openTab(current, tab), ...show ? { hidden: false } : {} }));
+      update(current => ({ ...openTab(current, tab, { preview, visible }), ...show ? { hidden: false } : {} }));
       if (!show) return;
       // The tab's group, which may be in a window.
       const group = groupOf(latest.current, tab), away = group && popouts[group.id];
@@ -93,6 +94,8 @@ export function usePanelLayout() {
       if (fill) setFilled(group?.id ?? null);
       else if (filled && group?.id !== filled) setFilled(null);
     },
+    /** Promotes a preview tab so later previews open beside it instead of replacing it. */
+    keep(tab: string) { update(current => keepTab(current, tab)); },
     /** Adds a tab beside the others without bringing it forward. */
     place(tab: string) { update(current => openTab(current, tab, false)); },
     close(tab: string) { update(current => closeTab(current, tab)); },
@@ -112,6 +115,114 @@ export type Panels = ReturnType<typeof usePanelLayout>;
 type Target = { kind: 'tabs'; group: string; index: number; rect: Rect } | { kind: 'join' | 'split'; group: string; rect: Rect; away?: boolean }
   | { kind: 'dock'; dock: Dock; rect: Rect } | { kind: 'float'; rect: Rect } | { kind: 'window'; rect: Rect };
 type Subject = { tab: string; group: string } | { group: string; tab?: undefined };
+
+interface TabMenuAction extends MenuAction {
+  /** Whether closing the menu before running `select` should restore focus to the opener tab. */
+  restoreFocus?: boolean;
+}
+
+interface TabMenuState {
+  x: number;
+  y: number;
+  label: string;
+  actions: TabMenuAction[];
+  opener: HTMLElement | null;
+}
+
+// Native manual-popover context menu for tabs, portaled into the opener's
+// window (including pop-outs), clamped to its viewport, dismissed on outside
+// pointerdown / Escape / ancestor scroll so macOS right-click pointerup never
+// dismisses a newly opened menu.
+function TabContextMenu({ state, onClose }: { state: TabMenuState | null; onClose: () => void }) {
+  const menu = useRef<HTMLDivElement>(null);
+  const openerRef = useRef<HTMLElement | null>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+  const targetDoc = state?.opener?.ownerDocument ?? document;
+  const close = (restore = true) => {
+    const panel = menu.current;
+    if (panel?.isConnected && panel.matches(':popover-open')) try { panel.hidePopover(); } catch { /* closing */ }
+    if (restore && openerRef.current?.isConnected && !openerRef.current.ownerDocument.defaultView?.closed) openerRef.current.focus({ preventScroll: true });
+    onCloseRef.current();
+  };
+  useLayoutEffect(() => {
+    const panel = menu.current;
+    if (!state || !panel) return;
+    const doc = panel.ownerDocument, view = viewOf(panel);
+    if (doc.defaultView?.closed) { onCloseRef.current(); return; }
+    openerRef.current = state.opener ?? (doc.activeElement as HTMLElement | null);
+    for (const open of doc.querySelectorAll<HTMLElement>(':popover-open')) {
+      if (open !== panel) try { open.hidePopover(); } catch { /* already closed */ }
+    }
+    if (!panel.matches(':popover-open')) panel.showPopover();
+    // Reset coordinates before measuring so a previous right-edge position does
+    // not shrink-wrap a wider menu when switching directly between tabs.
+    panel.style.left = '0px';
+    panel.style.top = '0px';
+    const left = Math.max(8, Math.min(state.x, view.innerWidth - panel.offsetWidth - 8));
+    const top = Math.max(8, Math.min(state.y, view.innerHeight - panel.offsetHeight - 8));
+    panel.style.left = `${left}px`;
+    panel.style.top = `${top}px`;
+    panel.querySelector<HTMLElement>('[role="menuitem"]:not(:disabled)')?.focus({ preventScroll: true });
+  }, [state]);
+  useEffect(() => {
+    const panel = menu.current;
+    if (!state || !panel) return;
+    const doc = panel.ownerDocument, view = viewOf(panel);
+    if (doc.defaultView?.closed) { onCloseRef.current(); return; }
+    const dismiss = () => close(false);
+    const onPointerDown = (event: PointerEvent) => {
+      if (isNode(event.target) && panel.contains(event.target)) return;
+      // Right-clicking another tab opens its menu on contextmenu; keep this
+      // popover alive until that handler updates or clears state.
+      if (event.button === 2 && (event.target as Element | null)?.closest?.('[role="tab"]')) return;
+      close(false);
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); close(true); }
+    };
+    const onScroll = (event: Event) => {
+      if (isNode(event.target) && event.target.contains(openerRef.current) && !panel.contains(event.target)) dismiss();
+    };
+    doc.addEventListener('pointerdown', onPointerDown, true);
+    doc.addEventListener('keydown', onKeyDown, true);
+    view.addEventListener('resize', dismiss);
+    view.addEventListener('blur', dismiss);
+    view.addEventListener('pagehide', dismiss);
+    const mobileSheet = view === window && view.matchMedia('(max-width: 680px)').matches;
+    if (!mobileSheet) doc.addEventListener('scroll', onScroll, true);
+    return () => {
+      doc.removeEventListener('pointerdown', onPointerDown, true);
+      doc.removeEventListener('keydown', onKeyDown, true);
+      view.removeEventListener('resize', dismiss);
+      view.removeEventListener('blur', dismiss);
+      view.removeEventListener('pagehide', dismiss);
+      doc.removeEventListener('scroll', onScroll, true);
+    };
+  }, [state]);
+  if (!state || !targetDoc.body || targetDoc.defaultView?.closed) return null;
+  const choices = () => Array.from(menu.current?.querySelectorAll<HTMLElement>('[role="menuitem"]:not(:disabled)') || []);
+  return createPortal(<div ref={menu} popover="manual" role="menu" aria-label={state.label} className="action-menu"
+    onKeyDown={event => {
+      if (event.key === 'Tab') { close(true); return; }
+      event.stopPropagation();
+      if (event.key === 'Escape') { event.preventDefault(); close(true); }
+      else if (['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) {
+        event.preventDefault();
+        const items = choices(), current = items.indexOf(menu.current!.ownerDocument.activeElement as HTMLElement);
+        const index = event.key === 'Home' ? 0 : event.key === 'End' ? items.length - 1 : (current + (event.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length;
+        items[index]?.focus();
+      }
+    }}>
+    {state.actions.map((action, index) => {
+      const icon = typeof action.icon === 'string' ? <Icon name={action.icon} size={15}/> : action.icon;
+      const item = <button key={action.id || action.label} type="button" role="menuitem" disabled={action.disabled} onClick={() => { close(action.restoreFocus !== false); action.select?.(); }}>
+        {icon}<span className="menu-label">{action.label}</span>
+      </button>;
+      return index > 0 && action.divider ? [<div key={action.label + '-divider'} role="separator" className="menu-separator"/>, item] : item;
+    })}
+  </div>, targetDoc.body);
+}
 
 const boxOf = (element: Element): Rect => { const r = element.getBoundingClientRect(); return { x: r.left, y: r.top, width: r.width, height: r.height }; };
 const inside = (point: { x: number; y: number }, rect: Rect) => point.x >= rect.x && point.x <= rect.x + rect.width && point.y >= rect.y && point.y <= rect.y + rect.height;
@@ -171,6 +282,7 @@ export function PanelGroups({ panels, tabs, enabled, middle, lead, title, label,
   }, [enabled]);
   // Says where a panel went, for screen readers.
   const [announcement, setAnnouncement] = useState('');
+  const [tabMenu, setTabMenu] = useState<TabMenuState | null>(null);
   useEffect(() => { if (!announcement) return; const timer = setTimeout(() => setAnnouncement(''), 1000); return () => clearTimeout(timer); }, [announcement]);
   const where: Record<Dock | 'window' | 'fill', string> = { right: t('Docked on the right'), left: t('Docked on the left'), bottom: t('Docked at the bottom'), float: t('Floating over the page'), window: t('In a separate window'), fill: t('Filling the window') };
 
@@ -184,6 +296,7 @@ export function PanelGroups({ panels, tabs, enabled, middle, lead, title, label,
   const openWindow = (groupId: string, dropped?: { left: number; top: number; width: number; height: number }) => {
     const element = area.current?.querySelector(`[data-group="${groupId}"]`), box = element?.getBoundingClientRect();
     const opened = openPopout('dock-' + groupId, groupTitle(shown.find(entry => entry.group.id === groupId)), () => {
+      setTabMenu(current => current?.opener?.ownerDocument === opened?.window.document ? null : current);
       setPopouts(current => { const { [groupId]: _, ...rest } = current; return rest; });
       const dock = layoutRef.current.groups.find(group => group.id === groupId)?.dock;
       if (dock) setAnnouncement(where[dock]);
@@ -197,6 +310,7 @@ export function PanelGroups({ panels, tabs, enabled, middle, lead, title, label,
   const closeWindow = (groupId: string) => {
     const popout = popouts[groupId];
     if (!popout) return;
+    setTabMenu(current => current?.opener?.ownerDocument === popout.window.document ? null : current);
     popout.dispose();
     setPopouts(current => { const { [groupId]: _, ...rest } = current; return rest; });
   };
@@ -275,9 +389,21 @@ export function PanelGroups({ panels, tabs, enabled, middle, lead, title, label,
   // One panel shows the tab the page or the author picked.
   const single = enabled ? null : (show && byId.has(show) ? show : byId.has(panels.active) ? panels.active : shown[0]?.selected);
   const closeFocus = useRef<{ doc: Document; group: string } | null>(null);
+  const focusTab = useRef<{ doc: Document; tab: string } | null>(null);
   const activeGroups = useRef(new WeakMap<Document, string>());
   const focusedPane = useRef(new WeakMap<Document, { host: HTMLElement; element: HTMLElement }>());
   useEffect(() => {
+    const targetTab = focusTab.current;
+    if (targetTab) {
+      focusTab.current = null;
+      if (!targetTab.doc.defaultView?.closed) {
+        const button = targetTab.doc.getElementById(tabDomId(uid + '-tab', targetTab.tab));
+        const groupId = button?.closest<HTMLElement>('.panel-group')?.dataset.group;
+        if (groupId) activeGroups.current.set(targetTab.doc, groupId);
+        panels.setActive(targetTab.tab);
+        button?.focus({ preventScroll: true });
+      }
+    }
     const pending = closeFocus.current;
     if (!pending) return;
     closeFocus.current = null;
@@ -673,14 +799,50 @@ export function PanelGroups({ panels, tabs, enabled, middle, lead, title, label,
         startMove(event, { group: group.id });
       },
     } : {};
+    const closeOthers = (keepId: string) => {
+      for (const other of own) {
+        if (other === keepId) continue;
+        const item = byId.get(other);
+        if (item && !item.pinned && item.onClose) item.onClose();
+      }
+      selectTab(group.id, keepId);
+    };
+    const previewHint = t('Preview — double-click to keep open');
     const tabFor = (id: string) => {
-      const tab = byId.get(id)!, on = id === selected;
+      const tab = byId.get(id)!, on = id === selected, preview = isPreview(layout, id);
       const unsaved = `${t('Unsaved')} · ${t('Close (the draft is kept)')}`;
-      return <span key={id} className="panel-tab" data-tab={id} data-selected={on || undefined} data-pinned={tab.pinned || undefined} data-dragging={drag?.subject.tab === id || undefined}>
-        <button type="button" role="tab" {...tab.attributes} id={tabDomId(uid + '-tab', id)} aria-selected={on} tabIndex={on ? 0 : -1} title={tab.title || tab.label}
+      const tabTitle = preview ? `${tab.title || tab.label} · ${previewHint}` : (tab.title || tab.label);
+      return <span key={id} className="panel-tab" data-tab={id} data-selected={on || undefined} data-pinned={tab.pinned || undefined} data-preview={preview || undefined} data-dragging={drag?.subject.tab === id || undefined}>
+        <button type="button" role="tab" {...tab.attributes} id={tabDomId(uid + '-tab', id)} aria-selected={on} aria-description={preview ? previewHint : undefined} tabIndex={on ? 0 : -1} title={tabTitle}
           onPointerDown={options.movable ? event => startMove(event, { tab: id, group: group.id }) : undefined}
           onClickCapture={event => { if (moved.current && event.detail > 0) { moved.current = false; event.preventDefault(); event.stopPropagation(); } }}
-          onClick={() => selectTab(group.id, id)} onAuxClick={tab.onClose ? event => { if (event.button === 1) { event.preventDefault(); tab.onClose!(); } } : undefined}>
+          onClick={() => selectTab(group.id, id)}
+          onDoubleClick={preview ? () => panels.keep(id) : undefined}
+          onContextMenu={event => {
+            const doc = event.currentTarget.ownerDocument;
+            const others = own.filter(other => other !== id && !byId.get(other)?.pinned && Boolean(byId.get(other)?.onClose));
+            const actions: TabMenuAction[] = [
+              ...preview ? [{ id: 'keep', label: t('Keep open'), icon: 'pin', select: () => panels.keep(id) }] : [],
+              ...tab.onClose ? [{ id: 'close', label: tab.closeLabel || t('Close'), icon: 'close', divider: preview, restoreFocus: false, select: () => {
+                closeFocus.current = { doc, group: enabled ? group.id : 'single' };
+                tab.onClose!();
+              } }] : [],
+              ...others.length ? [{ id: 'close-others', label: t('Close other tabs'), restoreFocus: false, select: () => {
+                focusTab.current = { doc, tab: id };
+                closeOthers(id);
+              } }] : [],
+              ...!away && options.movable && own.length > 1 ? [{ id: 'split', label: t('Move tab to a new group'), icon: 'dockRight', divider: true, restoreFocus: false, select: () => {
+                focusTab.current = { doc, tab: id };
+                update(current => detachTab(current, id, { nextTo: group.id }));
+              } }] : [],
+            ];
+            if (!actions.length) { setTabMenu(null); return; }
+            event.preventDefault();
+            const fromKeyboard = event.clientX === 0 && event.clientY === 0;
+            const rect = fromKeyboard ? event.currentTarget.getBoundingClientRect() : null;
+            setTabMenu({ x: rect ? rect.left : event.clientX, y: rect ? rect.bottom + 4 : event.clientY, label: t('Tab actions for {label}', { label: tab.label }), actions, opener: event.currentTarget });
+          }}
+          onAuxClick={tab.onClose ? event => { if (event.button === 1) { event.preventDefault(); tab.onClose!(); } } : undefined}>
           <Icon name={tab.icon} size={14}/><span className="tab-label">{tab.label}</span>{tab.badge}
         </button>
         {tab.popOut && on && !away && <button type="button" className="panel-tab-action" aria-label={t('Open in a new window')} title={t('Open in a new window')} onClick={tab.popOut}><Icon name="external" size={12}/></button>}
@@ -730,7 +892,10 @@ export function PanelGroups({ panels, tabs, enabled, middle, lead, title, label,
     setFilled(null);
     panels.setActive(NEW_TASK);
     // Every tab comes back into one group on the right, New task first.
-    update(current => normalize({ groups: [{ id: 'g1', dock: 'right', tabs: [NEW_TASK, ...current.groups.flatMap(group => group.tabs).filter(tab => tab !== NEW_TASK)], selected: NEW_TASK }], sizes: {} }));
+    update(current => {
+      const preview = current.groups.find(group => group.preview)?.preview;
+      return normalize({ groups: [{ id: 'g1', dock: 'right', tabs: [NEW_TASK, ...current.groups.flatMap(group => group.tabs).filter(tab => tab !== NEW_TASK)], selected: NEW_TASK, ...preview ? { preview } : {} }], sizes: {} });
+    });
     setAnnouncement(where.right);
   };
   const groupView = (entry: typeof shown[number], options: { movable: boolean; menu: boolean }) => <section key={entry.group.id} className="panel-group" data-group={entry.group.id} data-dock={entry.group.dock}
@@ -774,6 +939,7 @@ export function PanelGroups({ panels, tabs, enabled, middle, lead, title, label,
     </div>}
     <div key="announcement" className="sr-only" aria-live="polite">{announcement}</div>
     {blocked && <div key="blocked" role="alert" className="toast toast-status"><Icon name="alert" size={16}/><span>{t('Allow pop-ups for Papilot to open a window.')}</span></div>}
+    <TabContextMenu key="tab-menu" state={tabMenu} onClose={() => setTabMenu(null)}/>
     <Fragment key="panes">{portals}</Fragment>
   </div>;
 }

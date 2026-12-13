@@ -9,7 +9,7 @@
 
 export type Dock = 'right' | 'left' | 'bottom' | 'float';
 export interface Rect { x: number; y: number; width: number; height: number }
-export interface Group { id: string; dock: Dock; tabs: string[]; selected: string; float?: Rect }
+export interface Group { id: string; dock: Dock; tabs: string[]; selected: string; preview?: string; float?: Rect }
 export interface Layout {
   groups: Group[];
   /** The docked width of each side and the height of the bottom, once resized. */
@@ -56,7 +56,8 @@ export function parseLayout(value: string | null): Layout | null {
       const tabs = group.tabs.filter(tab => typeof tab === 'string' && tab && !seen.has(tab) && Boolean(seen.add(tab)));
       if (!tabs.length) return [];
       ids.add(group.id);
-      return [{ id: group.id, dock: group.dock, tabs, selected: tabs.includes(group.selected) ? group.selected : tabs[0], ...isRect(group.float) ? { float: group.float } : {} }];
+      const preview = typeof group.preview === 'string' && group.preview !== NEW_TASK && tabs.includes(group.preview) ? group.preview : undefined;
+      return [{ id: group.id, dock: group.dock, tabs, selected: tabs.includes(group.selected) ? group.selected : tabs[0], ...preview ? { preview } : {}, ...isRect(group.float) ? { float: group.float } : {} }];
     });
     const sizes = saved.sizes && typeof saved.sizes === 'object' ? saved.sizes : {};
     return normalize({ groups, sizes: { left: size(sizes.left), right: size(sizes.right), bottom: size(sizes.bottom) }, ...saved.hidden === true ? { hidden: true } : {} });
@@ -81,12 +82,16 @@ export function migrateLayout(place: string | null, width: string | null, collap
 }
 
 /** Each tab in one group, no empty groups, every group showing one of its
- *  tabs, and New task somewhere. */
+ *  tabs, at most one preview tab across the layout, and New task somewhere. */
 export function normalize(layout: Layout): Layout {
   const seen = new Set<string>();
+  let hasPreview = false;
   let groups = layout.groups.map(group => {
     const tabs = group.tabs.filter(tab => !seen.has(tab) && Boolean(seen.add(tab)));
-    return { ...group, tabs, selected: tabs.includes(group.selected) ? group.selected : tabs[tabs.length - 1] };
+    const preview = !hasPreview && group.preview && group.preview !== NEW_TASK && tabs.includes(group.preview) ? group.preview : undefined;
+    if (preview) hasPreview = true;
+    const { preview: _, ...rest } = group;
+    return { ...rest, tabs, selected: tabs.includes(group.selected) ? group.selected : tabs[tabs.length - 1], ...preview ? { preview } : {} };
   }).filter(group => group.tabs.length);
   if (!seen.has(NEW_TASK)) {
     if (groups.length) groups = groups.map((group, index) => index === 0 ? { ...group, tabs: [NEW_TASK, ...group.tabs] } : group);
@@ -96,6 +101,7 @@ export function normalize(layout: Layout): Layout {
 }
 
 export const groupOf = (layout: Layout, tab: string) => layout.groups.find(group => group.tabs.includes(tab));
+export const isPreview = (layout: Layout, tab: string) => groupOf(layout, tab)?.preview === tab;
 
 /** The tab a group shows: the one in front while it is open; otherwise, as
  *  for a closed editor that keeps its place for when it opens again, its
@@ -109,14 +115,69 @@ export function frontTab(group: Group, open: (tab: string) => boolean): string |
 
 /** A tab in front, added first if it has no group: a chat joins the other
  *  chats, any other tab the group with New task. Added behind, it leaves its
- *  group's tab in front. */
-export function openTab(layout: Layout, tab: string, front = true): Layout {
+ *  group's tab in front. A preview tab reuses an existing visible preview slot
+ *  instead of appending another tab, until promoted with `keepTab`. */
+export function openTab(layout: Layout, tab: string, options: boolean | { front?: boolean; preview?: boolean; visible?: (tab: string) => boolean } = true): Layout {
+  const front = typeof options === 'boolean' ? options : options.front ?? true;
+  const preview = typeof options === 'boolean' ? false : Boolean(options.preview) && tab !== NEW_TASK;
+  const visible = typeof options === 'boolean' ? () => true : options.visible ?? (() => true);
   const held = groupOf(layout, tab);
-  if (held) return front ? select(layout, held.id, tab) : layout;
+  if (held) {
+    const promote = !preview && held.preview === tab;
+    if (!promote && (!front || held.selected === tab)) return layout;
+    return {
+      ...layout,
+      groups: layout.groups.map(group => {
+        if (group !== held) return group;
+        const { preview: current, ...rest } = group;
+        return { ...rest, selected: front ? tab : group.selected, ...current && !promote ? { preview: current } : {} };
+      }),
+    };
+  }
+  // Drop any preview tab hidden in another document so it never hijacks placement
+  // or violates the single-preview invariant.
+  const base = preview && layout.groups.some(group => group.preview && !visible(group.preview))
+    ? normalize({ ...layout, groups: layout.groups.map(group => group.preview && !visible(group.preview) ? without(group, group.preview) : group) })
+    : layout;
   const chat = chatTask(tab) !== null;
-  const home = (chat && layout.groups.find(group => group.tabs.some(other => chatTask(other) !== null))) || groupOf(layout, NEW_TASK) || layout.groups[0];
-  if (!home) return normalize({ ...layout, groups: [{ id: nextId(layout), dock: 'right', tabs: [tab], selected: tab }] });
-  return { ...layout, groups: layout.groups.map(group => group === home ? { ...group, tabs: [...group.tabs, tab], selected: front ? tab : group.selected } : group) };
+  const home = (preview && chat && base.groups.find(group => group.preview && visible(group.preview) && chatTask(group.preview) !== null))
+    || (preview && base.groups.find(group => Boolean(group.preview && visible(group.preview))))
+    || (chat && base.groups.find(group => group.tabs.some(other => visible(other) && chatTask(other) !== null)))
+    || groupOf(base, NEW_TASK)
+    || base.groups[0];
+  if (!home) return normalize({ ...base, groups: [{ id: nextId(base), dock: 'right', tabs: [tab], selected: tab, ...preview ? { preview: tab } : {} }] });
+  return {
+    ...base,
+    groups: base.groups.map(group => {
+      if (group !== home) return group;
+      if (preview && group.preview && group.tabs.includes(group.preview)) {
+        const replacing = group.preview;
+        const tabs = group.tabs.map(other => other === replacing ? tab : other);
+        return { ...group, tabs, selected: front || group.selected === replacing ? tab : group.selected, preview: tab };
+      }
+      return { ...group, tabs: [...group.tabs, tab], selected: front ? tab : group.selected, ...preview ? { preview: tab } : {} };
+    }),
+  };
+}
+
+/** Promotes a preview tab so later previews open beside it instead of replacing it. */
+export function keepTab(layout: Layout, tab: string): Layout {
+  const held = groupOf(layout, tab);
+  if (!held || held.preview !== tab) return layout;
+  return {
+    ...layout,
+    groups: layout.groups.map(group => {
+      if (group !== held) return group;
+      const { preview: _, ...rest } = group;
+      return rest;
+    }),
+  };
+}
+
+/** Drops temporary preview tabs before saving the layout across sessions. */
+export function stripPreviews(layout: Layout): Layout {
+  if (layout.groups.every(group => !group.preview)) return layout;
+  return normalize({ ...layout, groups: layout.groups.map(group => group.preview ? without(group, group.preview) : group) });
 }
 
 export function select(layout: Layout, groupId: string, tab: string): Layout {
@@ -128,7 +189,8 @@ function without(group: Group, tab: string): Group {
   const index = group.tabs.indexOf(tab);
   if (index < 0) return group;
   const tabs = group.tabs.filter(other => other !== tab);
-  return { ...group, tabs, selected: group.selected === tab ? tabs[Math.min(index, tabs.length - 1)] ?? '' : group.selected };
+  const { preview, ...rest } = group;
+  return { ...rest, tabs, selected: group.selected === tab ? tabs[Math.min(index, tabs.length - 1)] ?? '' : group.selected, ...preview && preview !== tab ? { preview } : {} };
 }
 
 /** A tab taken out of its group, which closes if it was its last. New task
@@ -148,7 +210,9 @@ export function moveTab(layout: Layout, tab: string, groupId: string, index?: nu
     const tabs = group.tabs.filter(other => other !== tab);
     // An index counts the tabs as shown, including the one being moved.
     const from = group.tabs.indexOf(tab), at = index === undefined ? tabs.length : Math.max(0, Math.min(tabs.length, from >= 0 && from < index ? index - 1 : index));
-    return { ...group, tabs: [...tabs.slice(0, at), tab, ...tabs.slice(at)], selected: tab };
+    // Moving or reordering a preview tab promotes it.
+    const { preview, ...rest } = group;
+    return { ...rest, tabs: [...tabs.slice(0, at), tab, ...tabs.slice(at)], selected: tab, ...preview && preview !== tab ? { preview } : {} };
   });
   return normalize({ ...layout, groups });
 }
@@ -192,7 +256,12 @@ export function mergeGroup(layout: Layout, groupId: string, into?: string): Layo
     || [...layout.groups.slice(0, index)].reverse().find(group => group.dock === source.dock)
     || layout.groups.find(group => group.id !== groupId);
   if (!target) return layout;
-  return normalize({ ...layout, groups: layout.groups.filter(group => group !== source).map(group => group === target ? { ...group, tabs: [...group.tabs, ...source.tabs], selected: source.selected } : group) });
+  return normalize({ ...layout, groups: layout.groups.filter(group => group !== source).map(group => {
+    if (group !== target) return group;
+    const { preview: targetPreview, ...rest } = group;
+    const preview = targetPreview ?? source.preview;
+    return { ...rest, tabs: [...group.tabs, ...source.tabs], selected: source.selected, ...preview ? { preview } : {} };
+  }) });
 }
 
 /** Tabs that may no longer exist, such as the chats of deleted tasks, go. */

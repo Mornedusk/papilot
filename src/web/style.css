@@ -431,6 +431,10 @@ body.moving-panel{-webkit-user-select:none;user-select:none}
 .panel-tab:has(>.panel-tab-close)>[role=tab]{padding-right:2px}
 .panel-tab>[role=tab]>svg{flex-shrink:0}
 .panel-tab .tab-label{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-align:start}
+/* A preview tab shows its title in italic until kept open (double-click,
+   drag, or interacting with the conversation). Enable style synthesis so CJK
+   titles slant too despite :root's font-synthesis: none. */
+.panel-tab[data-preview] .tab-label{font-style:italic;font-synthesis:style}
 /* Narrowing, a tab in the back gives up its cross first, keeping its icon
    and as much of its name as fits; narrower still, only its icon, named by
    its tooltip and, for screen readers, its hidden label, with a badge on

@@ -23,6 +23,7 @@ Notable changes to Papilot, newest first. The format follows [Keep a Changelog](
 
 ### Changed
 
+- Open task chats in a single italic preview tab (like an editor's preview tab) instead of adding a permanent tab on every sidebar click. Switching tasks replaces the preview tab in place; double-clicking the tab, dragging or splitting it, choosing **Keep open** from its context menu, or interacting with the chat promotes it so later tasks open beside it. Right-clicking any tab also offers **Close** and **Close other tabs**, and unpromoted preview tabs are not accumulated across browser reloads.
 - Default new editing tasks to each agent's native **Auto** permission mode when supported (such as **Claude**, **Grok**, and ACP agents advertising `auto`), and otherwise **Full access** when offered, while keeping per-agent permission choices and read-only `/ai-review` / helper turns unchanged.
 - Remove artificial file size, count, and draft-quota limits across chat attachments (streaming uploads to disk and falling back to on-disk paths when an image exceeds vision API payload limits), archive imports, and the source editor; allow **Papilot Writer** to read, list, and search external folders and symlinks on the machine and copy external files into the task worktree with `copy_file`, and allow **Antigravity** to read all attached file types in workspace mode.
 

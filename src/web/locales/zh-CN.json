@@ -116,6 +116,7 @@
   "Click a passage or drag over text to edit its source directly. Saving updates the PDF without an agent.": "点击段落或拖动选中文本，即可直接编辑源码。保存后会更新 PDF，无需使用智能体。",
   "Clock": "时钟",
   "Close comment": "收起评论",
+  "Close other tabs": "关闭其他标签页",
   "Close preview": "关闭预览",
   "Cloud settings from {device} were found. Choose how to start syncing:": "检测到来自 {device} 的云端设置，请选择同步方式：",
   "Collaboration mode": "协作模式",
@@ -283,6 +284,7 @@
   "Items with a citation key": "含引用键的条目",
   "Keep Overleaf’s": "保留 Overleaf 版本",
   "Keep in sync with Overleaf": "与 Overleaf 保持同步",
+  "Keep open": "保持打开",
   "Keys set in the environment that starts Papilot are used as well. Restart Papilot after changing its environment.": "启动 Papilot 的环境中设置的密钥也会被使用。更改环境后请重启 Papilot。",
   "Last name": "姓",
   "Last synced": "上次同步",
@@ -453,6 +455,7 @@
   "Preparing this option’s PDF diff…": "正在生成此方案的 PDF diff…",
   "Presentation": "演示文稿",
   "Preview unavailable": "预览不可用",
+  "Preview — double-click to keep open": "预览 — 双击保持打开",
   "Previous anchor": "上一个锚点",
   "Previous difference": "上一处差异",
   "Primary": "主邮箱",
@@ -594,6 +597,7 @@
   "Syncing now": "正在同步",
   "Syncing snapshot to GitHub…": "正在将快照同步至 GitHub…",
   "System prompt": "系统提示词",
+  "Tab actions for {label}": "{label} 的标签页操作",
   "Table": "表格",
   "Tag": "标签",
   "Target": "目标",
@@ -615,6 +619,7 @@
   "The review could not be loaded.": "无法加载审阅。",
   "The review is taking longer than expected.": "审阅耗时超出预期。",
   "The server returned an invalid response. Please try again.": "服务器返回了无效响应，请重试。",
+  "The signed-in Papilot Connect account changed. Refresh and try again.": "已登录的 Papilot Connect 账号已变更。请刷新后重试。",
   "The staged macOS application could not be verified.": "无法验证已暂存的 macOS 应用。",
   "The task needs conflict resolution before it can be applied. See the conversation.": "此任务需要先解决冲突才能应用。请查看对话。",
   "The task source is not available yet.": "任务源码尚不可用。",
@@ -782,6 +787,5 @@
   "{title} · Review": "{title} · 审阅",
   "{tokens} of {window} tokens": "{tokens} / {window} 个 token",
   "{used}/{limit} tunnels used": "已使用 {used}/{limit} 条隧道",
-  "§{number} {title}": "§{number} {title}",
-  "The signed-in Papilot Connect account changed. Refresh and try again.": "已登录的 Papilot Connect 账号已变更。请刷新后重试。"
+  "§{number} {title}": "§{number} {title}"
 }

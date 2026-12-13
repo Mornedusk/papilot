@@ -19,7 +19,7 @@ function place(note: ReviewNote) {
   const page = note.where.match(/PDF page ([^·]+)/)?.[1].trim();
   return <><span className="review-draft-side">{label}</span>{page && <span className="review-draft-page">· {t('Page {page}', { page })}</span>}</>;
 }
-export function ReviewDraftCards({ task, feedbackCount, onReveal }: { task: Task; feedbackCount: number; onReveal: () => void }) {
+export function ReviewDraftCards({ task, feedbackCount, onReveal, onInteract }: { task: Task; feedbackCount: number; onReveal: () => void; onInteract?: () => void }) {
   const draft = reviewDraft(task.id), state = useReviewDraft(task.id), box = useRef<HTMLDivElement>(null);
   const links = useNoteResults();
   const [expanded, setExpanded] = useState(true);
@@ -48,9 +48,9 @@ export function ReviewDraftCards({ task, feedbackCount, onReveal }: { task: Task
         {note.group && note.returned?.groupInstruction && <p className="group-instruction-sent">{groupName(note.group)} · {note.returned.groupInstruction}</p>}
         {note.quote && <blockquote data-kind={note.kind}>{note.quote}</blockquote>}
         {!note.returned && !note.strip.startsWith('paper:') && note.round !== task.review?.round && <small>{t('From review round {n}', { n: note.round })}</small>}
-        <textarea data-note-id={note.id} aria-label={t('Comment {n}', { n: index + 1 })} placeholder={note.kind === 'delete' ? t('Replace with… (leave empty to delete)') : note.group ? t('Comment for {group} (optional)', { group: groupName(note.group) }) : t('What should change here?')} rows={2} value={note.comment} readOnly={state.busy} onChange={event => draft.edit(note.id, event.target.value)} onKeyDown={event => { event.stopPropagation(); }}/>
+        <textarea data-note-id={note.id} aria-label={t('Comment {n}', { n: index + 1 })} placeholder={note.kind === 'delete' ? t('Replace with… (leave empty to delete)') : note.group ? t('Comment for {group} (optional)', { group: groupName(note.group) }) : t('What should change here?')} rows={2} value={note.comment} readOnly={state.busy} onChange={event => { draft.edit(note.id, event.target.value); if (event.target.value) onInteract?.(); }} onKeyDown={event => { event.stopPropagation(); }}/>
       </div>)}
-      {state.notes.some(note => note.group) && <textarea className="review-group-instructions" aria-label={t('Instructions for color groups')} placeholder={t('What should change in each color group?')} rows={2} value={state.instructions} readOnly={state.busy} onChange={event => draft.instructions(event.target.value)}/>}
+      {state.notes.some(note => note.group) && <textarea className="review-group-instructions" aria-label={t('Instructions for color groups')} placeholder={t('What should change in each color group?')} rows={2} value={state.instructions} readOnly={state.busy} onChange={event => { draft.instructions(event.target.value); if (event.target.value) onInteract?.(); }}/>}
     </div>}
   </div>;
 }
