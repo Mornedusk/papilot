@@ -37,7 +37,6 @@ export function finishRuntimeShutdown(options: {
     options.exit(0);
   };
   const timer = setTimeout(finalize, options.timeoutMs ?? RUNTIME_SHUTDOWN_TIMEOUT_MS);
-  timer.unref();
   void options.close.then(() => {
     if (done) return;
     options.onClosed?.();

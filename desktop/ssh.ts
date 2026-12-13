@@ -5,7 +5,7 @@ import http from 'node:http';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
-import { validSshHost } from './environment.js';
+import { validSshHost, type Environment } from './environment.js';
 import { findCommand, terminateTree } from './platform.mjs';
 import { listenLoopback, sshProxy, verifySshTarget, type SshTarget } from './ssh-proxy.js';
 import { sshAskpass, SshAuthenticationCancelled, type AskSsh } from './ssh-auth.js';
@@ -184,6 +184,12 @@ function readReady(child: ChildProcessWithoutNullStreams, host: string, port: nu
   });
 }
 
+export type SshReconnectOptions = {
+  signal?: AbortSignal;
+  progress?: (text: string) => void;
+  throwOnError?: boolean;
+};
+
 export async function startSsh(options: { host: string; assets: string; port: number; log: string; signal: AbortSignal;
   reconnected?: (info: { replaced: boolean }) => void;
   auth?: { directory: string; node: string; ask: AskSsh }; progress?: (text: string) => void; whenUploading?: () => void;
@@ -200,16 +206,20 @@ export async function startSsh(options: { host: string; assets: string; port: nu
   let child: ChildProcessWithoutNullStreams | undefined;
   let target: SshTarget | undefined;
   let workspace = '';
-  async function attach(initial = false) {
+  async function attach(initial = false, callerSignal?: AbortSignal, progress?: (text: string) => void) {
     const pipe = '/tmp/papilot-' + randomBytes(16).toString('hex');
     const port = await forwardedPort();
-    signal.throwIfAborted();
+    const outerSignal = callerSignal ? AbortSignal.any([signal, callerSignal]) : signal;
+    outerSignal.throwIfAborted();
     const attempt = new AbortController();
-    const attemptSignal = AbortSignal.any([signal, attempt.signal, AbortSignal.timeout(initial ? 900000 : 300000)]);
+    const abortAttempt = () => attempt.abort(outerSignal.reason);
+    outerSignal.addEventListener('abort', abortAttempt, { once: true });
+    const attemptSignal = AbortSignal.any([outerSignal, attempt.signal, AbortSignal.timeout(initial ? 900000 : 300000)]);
     let tail = '';
-    const auth = options.auth && await sshAskpass(options.auth.directory, options.auth.node, options.auth.ask, attempt, () => tail.slice(-1400).trim());
+    let auth: Awaited<ReturnType<typeof sshAskpass>> | undefined;
     let tunnel: ChildProcessWithoutNullStreams | undefined;
     try {
+      auth = options.auth && await sshAskpass(options.auth.directory, options.auth.node, options.auth.ask, attempt, () => tail.slice(-1400).trim());
       attemptSignal.throwIfAborted();
       tunnel = child = spawnSsh(options.host, sshBootstrap, [archive.id, pipe, initial ? 'open' : 'reconnect', archive.checksum, String(archive.size)],
         `127.0.0.1:${port}:${pipe}/http.sock`, auth?.env);
@@ -217,10 +227,11 @@ export async function startSsh(options: { host: string; assets: string; port: nu
       const pending = await readReady(tunnel, options.host, port, attemptSignal, initial ? archive.file : undefined, text => {
         if (!log.writableEnded) log.write(text);
         if (initial) options.progress?.(text);
+        else progress?.(text);
       }, text => { tail = text; }, options.whenUploading);
-      try { await verifySshTarget(pending, AbortSignal.any([signal, AbortSignal.timeout(5000)])); }
+      try { await verifySshTarget(pending, AbortSignal.any([outerSignal, AbortSignal.timeout(5000)])); }
       catch (error) {
-        signal.throwIfAborted();
+        outerSignal.throwIfAborted();
         throw new Error(`Papilot started on ${options.host}, but SSH could not reach it. Check that the SSH server permits local TCP and Unix socket forwarding.`, { cause: error });
       }
       if (workspace && pending.workspace !== workspace) throw new Error('This SSH alias now points to a different workspace. Reopen Papilot to connect to it.');
@@ -228,7 +239,10 @@ export async function startSsh(options: { host: string; assets: string; port: nu
       target = pending;
       return { closed, instance: pending.instance };
     } catch (error) { if (tunnel) terminateTree(tunnel); throw error; }
-    finally { auth?.close(); }
+    finally {
+      outerSignal.removeEventListener('abort', abortAttempt);
+      auth?.close();
+    }
   }
 
   const proxy = await sshProxy(options.port, () => target).catch(error => { log.end(); throw error; });
@@ -244,42 +258,82 @@ export async function startSsh(options: { host: string; assets: string; port: nu
   let connection: Awaited<ReturnType<typeof attach>> | undefined;
   let instance = '';
   let paused = false;
-  let attaching: Promise<boolean> | undefined;
+  let attaching: Promise<{ ok: true } | { ok: false; error: unknown }> | undefined;
+  let activeAttempt: AbortController | undefined;
+  const progressListeners = new Set<(text: string) => void>();
   let sleepAbort: AbortController | undefined;
   let wakePaused: (() => void) | undefined;
-  async function attemptAttach(): Promise<boolean> {
-    if (signal.aborted) return false;
-    if (target) return true;
+  async function attemptAttach(): Promise<{ ok: true } | { ok: false; error: unknown }> {
+    if (signal.aborted) return { ok: false, error: signal.reason ?? new Error(`The SSH connection to ${options.host} closed.`) };
+    if (target) return { ok: true };
     if (attaching) return attaching;
+    const attempt = activeAttempt = new AbortController();
     attaching = (async () => {
       try {
-        const next = await attach();
+        const next = await attach(false, attempt.signal, text => {
+          for (const listener of progressListeners) listener(text);
+        });
         connection = next;
         const replaced = next.instance !== instance;
         if (replaced) instance = next.instance;
         options.reconnected?.({ replaced });
-        return true;
+        return { ok: true as const };
       } catch (error) {
         if (error instanceof SshAuthenticationCancelled) {
           paused = true;
-          return false;
+          return { ok: false as const, error };
         }
         if (!signal.aborted && !log.writableEnded) log.write(`SSH reconnect: ${error instanceof Error ? error.message : error}\n`);
-        return false;
+        return { ok: false as const, error };
       } finally {
+        if (activeAttempt === attempt) activeAttempt = undefined;
         attaching = undefined;
       }
     })();
     return attaching;
   }
-  async function reconnect(): Promise<boolean> {
-    if (signal.aborted) return false;
+  async function reconnect(reconnectOptions?: SshReconnectOptions): Promise<boolean> {
+    if (signal.aborted) {
+      if (reconnectOptions?.throwOnError) throw signal.reason ?? new Error(`The SSH connection to ${options.host} closed.`);
+      return false;
+    }
     if (target) return true;
-    paused = false;
-    const ok = await attemptAttach();
-    wakePaused?.();
-    sleepAbort?.abort();
-    return ok;
+    const callerSignal = reconnectOptions?.signal;
+    if (callerSignal?.aborted) {
+      if (reconnectOptions?.throwOnError) throw callerSignal.reason;
+      return false;
+    }
+    const wasPaused = paused;
+    const onAbort = () => activeAttempt?.abort(callerSignal!.reason);
+    callerSignal?.addEventListener('abort', onAbort, { once: true });
+    if (reconnectOptions?.progress) progressListeners.add(reconnectOptions.progress);
+    let result: { ok: true } | { ok: false; error: unknown };
+    try {
+      result = await attemptAttach();
+    } finally {
+      callerSignal?.removeEventListener('abort', onAbort);
+      if (reconnectOptions?.progress) progressListeners.delete(reconnectOptions.progress);
+    }
+    if (result.ok) {
+      paused = false;
+      wakePaused?.();
+      sleepAbort?.abort();
+      return true;
+    }
+    if (callerSignal?.aborted) {
+      paused = wasPaused;
+      if (reconnectOptions?.throwOnError) throw callerSignal.reason;
+      return false;
+    }
+    if (!(result.error instanceof SshAuthenticationCancelled)) {
+      paused = false;
+      wakePaused?.();
+      sleepAbort?.abort();
+    }
+    if (reconnectOptions?.throwOnError) {
+      throw result.error instanceof Error ? result.error : new Error(String(result.error));
+    }
+    return false;
   }
   try {
     connection = await attach(true);
@@ -301,7 +355,7 @@ export async function startSsh(options: { host: string; assets: string; port: nu
         catch { if (signal.aborted) return; }
         finally { sleepAbort = undefined; }
         if (signal.aborted || target || paused) continue;
-        const ok = await attemptAttach();
+        const { ok } = await attemptAttach();
         if (!ok && !paused && !signal.aborted) {
           sleepAbort = new AbortController();
           try { await delay(failureBackoffMs, undefined, { signal: AbortSignal.any([signal, sleepAbort.signal]) }); }
@@ -312,4 +366,24 @@ export async function startSsh(options: { host: string; assets: string; port: nu
     })();
   } catch (error) { await stop(); throw error; }
   return { origin: proxy.origin, workspace, key: proxy.key, connected: () => Boolean(target) && !signal.aborted, reconnect, stop };
+}
+
+export type SshConnection = Awaited<ReturnType<typeof startSsh>>;
+
+/** Reuses the existing SSH session in place when the chooser targets the same host whose proxy is already loaded. */
+export async function reconnectExistingSsh(options: {
+  currentEnvironment: Environment;
+  currentOrigin: string;
+  remote: Pick<SshConnection, 'origin' | 'connected' | 'reconnect'> | undefined;
+  target: Extract<Environment, { kind: 'ssh' }>;
+  signal: AbortSignal;
+  progress?: (text: string) => void;
+}): Promise<'not-applicable' | 'connected' | 'reconnected'> {
+  const { currentEnvironment, currentOrigin, remote, target, signal, progress } = options;
+  if (!remote || currentEnvironment.kind !== 'ssh' || currentEnvironment.host !== target.host || currentOrigin !== remote.origin) {
+    return 'not-applicable';
+  }
+  if (remote.connected()) return 'connected';
+  await remote.reconnect({ signal, progress, throwOnError: true });
+  return 'reconnected';
 }

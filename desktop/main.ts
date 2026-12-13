@@ -10,7 +10,7 @@ import { desktopNotifications } from './notifications.js';
 import { chooseEnvironment, type EnvironmentRequest } from './environment-window.js';
 import { prepareWsl, startWsl, linuxPath } from './wsl.js';
 import { environmentName, readEnvironment, saveEnvironment, type Environment, type EnvironmentAppearance } from './environment.js';
-import { startSsh } from './ssh.js';
+import { reconnectExistingSsh, startSsh, type SshConnection } from './ssh.js';
 import { DESKTOP_TOKEN } from './ssh-proxy.js';
 import { promptSsh } from './ssh-auth-window.js';
 import { overleafSignIn } from './overleaf-sign-in.js';
@@ -27,8 +27,9 @@ if (process.platform === 'win32') app.setAppUserModelId('ai.papilot.desktop');
 if (process.env.PAPILOT_DESKTOP_DATA) app.setPath('userData', path.resolve(process.env.PAPILOT_DESKTOP_DATA));
 let window: BrowserWindow | null = null;
 let backend: ReturnType<typeof startBackend> | Awaited<ReturnType<typeof startWsl>> | undefined;
-let remote: Awaited<ReturnType<typeof startSsh>> | undefined;
+let remote: SshConnection | undefined;
 let remoteSession: Electron.Session | undefined;
+let sshAuthParent: BrowserWindow | undefined;
 const remoteStartup = new AbortController();
 let environment: Environment = { kind: 'native' };
 let quitting = false, stopping = false, stopped = false, switching = false, origin = '';
@@ -518,20 +519,32 @@ else {
     };
     async function connectRemote(value: Extract<Environment, { kind: 'ssh' }>, request?: EnvironmentRequest) {
       if (openingRemote || switching) throw new Error('An environment is already opening.');
-      const sameHost = remote && environment.kind === 'ssh' && environment.host === value.host;
-      if (sameHost && remote?.connected()) return showWindow;
-      openingRemote = true;
-      const profile = createHash('sha256').update(value.host).digest('hex');
-      const remotePort = path.join(data, `desktop-port-ssh-${profile}.json`);
-      const helper = app.getAppPath().endsWith('.asar') ? app.getAppPath() + '.unpacked' : app.getAppPath();
       const signal = request ? AbortSignal.any([remoteStartup.signal, request.signal]) : remoteStartup.signal;
-      let connection: Awaited<ReturnType<typeof startSsh>> | undefined;
+      const previousAuthParent = sshAuthParent;
+      openingRemote = true;
+      sshAuthParent = request?.parent;
+      let connection: SshConnection | undefined;
       try {
-        if (sameHost && remote) { await remote.stop(); remote = undefined; }
+        const reused = await reconnectExistingSsh({
+          currentEnvironment: environment,
+          currentOrigin: origin,
+          remote,
+          target: value,
+          signal,
+          progress: request?.progress,
+        });
+        if (reused !== 'not-applicable') {
+          openingRemote = false;
+          sshAuthParent = previousAuthParent;
+          return showWindow;
+        }
+        const profile = createHash('sha256').update(value.host).digest('hex');
+        const remotePort = path.join(data, `desktop-port-ssh-${profile}.json`);
+        const helper = app.getAppPath().endsWith('.asar') ? app.getAppPath() + '.unpacked' : app.getAppPath();
         const next = connection = await startSsh({ host: value.host, assets: wslAssets, port: readPort(remotePort), log, signal, progress: request?.progress, whenUploading: request?.whenUploading,
           auth: { directory: helper, node: node!, ask: (prompt, promptSignal) => {
-            const parent = request?.parent;
-            return promptSsh(value.host, prompt, promptSignal, environmentAppearance(), parent && !parent.isDestroyed() ? parent : window ?? undefined);
+            const parent = sshAuthParent && !sshAuthParent.isDestroyed() ? sshAuthParent : window ?? undefined;
+            return promptSsh(value.host, prompt, promptSignal, environmentAppearance(), parent);
           } },
           reconnected: () => { if (remote === next && window && !window.isDestroyed()) window.webContents.send('papilot:ssh-reconnected'); } });
         signal.throwIfAborted();
@@ -567,10 +580,12 @@ else {
           window?.destroy();
           showWindow();
           openingRemote = switching = false;
+          sshAuthParent = previousAuthParent;
         };
       } catch (error) {
         await connection?.stop();
         openingRemote = switching = false;
+        sshAuthParent = previousAuthParent;
         throw error;
       }
     }

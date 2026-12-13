@@ -106,6 +106,27 @@ try {
   await assertContrastAA(page.locator('#status.error'), 'Dark-mode SSH error banner');
   await page.screenshot({ path: 'test-results/environment-ssh-dark.png' }); await page.close();
 
+  for (const dark of [false, true]) {
+    page = await browser.newPage({ viewport: { width: 560, height: 425 }, locale: 'en-US' });
+    page.on('pageerror', error => errors.push(error.message));
+    await page.addInitScript(dark => {
+      window.papilotSshPrompt = {
+        get: async () => ({
+          host: 'lab-gpu',
+          kind: 'secret',
+          message: 'Password for user@lab-gpu:',
+          instructions: '',
+          appearance: { locale: 'en', dark },
+        }),
+        answer: async () => {},
+      };
+    }, dark);
+    await page.goto(`http://127.0.0.1:${server.server.address().port}/ssh-auth.html`);
+    await expect(page.locator('#host')).toHaveText('Remote SSH · lab-gpu');
+    await assertContrastAA(page.locator('#host'), `${dark ? 'Dark' : 'Light'}-mode SSH auth host label`);
+    await page.close();
+  }
+
   page = await open({ current: { kind: 'native' }, missing: ['git'] });
   await expect(page.locator('input[value=native]')).toBeChecked();
   await expect(page.locator('#continue')).toHaveText('Explore the demo');
