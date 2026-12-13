@@ -125,7 +125,16 @@ async function main() {
     const codex = findCodex();
     process.exit(codex ? spawnSyncCommand(codex, codexArgs, { stdio: 'inherit' }).status ?? 1 : 1);
   }
-  if (service !== 'stop') process.env.PAPILOT_CODEX_BIN = findCodex() || 'codex';
+  if (service !== 'stop') {
+    const onPath = process.env.PAPILOT_CODEX_BIN ? null : findExecutable('codex');
+    const codex = findCodex();
+    // Only pin the data-folder copy when an older Codex on PATH would shadow it;
+    // otherwise let runtime lookup, background services, and Refresh discover
+    // newly installed or upgraded binaries dynamically.
+    if (!process.env.PAPILOT_CODEX_BIN && codex && onPath && codex !== onPath) {
+      process.env.PAPILOT_CODEX_BIN = codex;
+    }
+  }
   const { register } = await import('tsx/esm/api');
   register();
   if (service) {
