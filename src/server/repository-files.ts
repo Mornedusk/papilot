@@ -6,7 +6,7 @@ import { pipeline } from 'node:stream/promises';
 import { promisify } from 'node:util';
 import { pathToFileURL } from 'node:url';
 import { ENGINE } from './paths.ts';
-import { existingDocument, isRootDocument } from './imports.ts';
+import { existingSourceDocument, isRootDocument } from './imports.ts';
 import { imageType } from './attachments.ts';
 import { realPath } from './real-path.ts';
 import type { RepositoryFile } from '../shared.ts';
@@ -39,8 +39,11 @@ export async function compiledBefore(root: string) {
 /** Notes on a removed/renamed root follow the current document. A different
  *  root that still exists keeps its own notes, including deleted notes. */
 export async function noteDocumentFilter(root: string, document: string | null | undefined) {
+  const { currentDocument, readSettings } = await config();
+  let current: string | null = null;
+  try { current = currentDocument(root, readSettings(root)); } catch { /* Missing or non-Git folder has no current document. */ }
   const before = await compiledBefore(root), elsewhere = new Map<string, boolean>();
-  const away = (file: string) => elsewhere.get(file) ?? elsewhere.set(file, before.has(file) ? existingDocument(root, file) : rootDocument(root, file)).get(file)!;
+  const away = (file: string) => elsewhere.get(file) ?? elsewhere.set(file, before.has(file) || file === current ? existingSourceDocument(root, file) : rootDocument(root, file)).get(file)!;
   return (note: { document?: string }) => !note.document || note.document === document || !away(note.document);
 }
 
@@ -312,7 +315,7 @@ async function typstIncluded(root: string, files: string[]) {
 /** Checks that `main` can be the root document the paper compiles. */
 export async function checkDocument(root: string, main: unknown): Promise<string> {
   const { currentDocument, readSettings, loadProject } = await config();
-  if (!existingDocument(root, main) || !(isRootDocument(root, main) || (await compiledBefore(root)).has(main) || currentDocument(root, readSettings(root)) === main))
+  if (!existingSourceDocument(root, main) || !(isRootDocument(root, main) || (await compiledBefore(root)).has(main) || currentDocument(root, readSettings(root)) === main))
     throw new Error('Choose a Typst file, or a TeX file with \\documentclass and \\begin{document}.');
   loadProject(root, undefined, main);
   return main;

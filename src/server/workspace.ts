@@ -3153,7 +3153,7 @@ ${['antigravity', 'zcode'].includes(runAgent) ? 'Use file tools for manuscript e
     ]);
     return { files: paths.map(path => ({ path, status: 'M', from: undefined })), patch, recent };
   }
-  async applyTask(taskId: string, keepCurrent = false, commit?: { message?: string; confirmation?: string }, mergeAgent?: HelperChoice) {
+  async applyTask(taskId: string, keepCurrent = false, commit?: { message?: string; confirmation?: string }, mergeAgent?: HelperChoice, sync?: () => void) {
     const task = this.store.task(taskId), project = this.store.project(task.projectId);
     if (task.mode === 'review') throw new Error('AI review has no manuscript changes to apply.');
     if (!task.deferred) throw new Error('Accepted changes are already in the manuscript.');
@@ -3163,6 +3163,7 @@ ${['antigravity', 'zcode'].includes(runAgent) ? 'Use file tools for manuscript e
     // Kept with the task, so a merge suggestion prepared after a restart uses it too.
     this.store.updateTask(taskId, { mergeAgent: mergeAgent ?? null });
     const result = await this.exclusiveCommit(project.id, async () => {
+      sync?.();
       const retry = Boolean(commit && commit.message === undefined);
       this.reviewWrites.add(taskId);
       try {
@@ -3171,7 +3172,7 @@ ${['antigravity', 'zcode'].includes(runAgent) ? 'Use file tools for manuscript e
         if (result.delivery) this.store.updateTask(taskId, { delivery: result.delivery, reconciliation: null });
         if (result.reconciliation) this.store.updateTask(taskId, { reconciliation: result.reconciliation });
         return { ...result, git: await gitStatus(project.path) };
-      } finally { await this.refresh(taskId); this.reviewWrites.delete(taskId); }
+      } finally { await this.refresh(taskId); this.reviewWrites.delete(taskId); sync?.(); }
     }).catch(async error => {
       // A lost response is not a failed application. refresh above checks the
       // engine's persisted result before we retry or start the suggestion.

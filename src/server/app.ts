@@ -318,6 +318,13 @@ export async function buildApp(options: AppOptions) {
   const documentSync = new DocumentSync(refreshManuscript, id => serialGit.busyFor(id) || workspace.writingPaper(id));
   for (const paper of store.projects()) documentSync.watch(paper);
   app.addHook('onClose', async () => documentSync.stop());
+  const withDocumentSync = async <T>(projectId: string, work: () => Promise<T>, options?: { abortOnExternal?: boolean }): Promise<T> => {
+    if (documentSync.syncNow(projectId) && options?.abortOnExternal) {
+      throw Object.assign(new Error('The current version changed. Refresh the history and try again.'), { statusCode: 409 });
+    }
+    try { return await work(); }
+    finally { documentSync.syncNow(projectId); }
+  };
   // Refresh when a Git action or a decision on the paper's own uncommitted
   // changes can have changed its files. A task changes them when it is
   // applied, or, for one that writes accepted changes directly, once its
@@ -1185,7 +1192,7 @@ export async function buildApp(options: AppOptions) {
     const conflict = b.conflictAgent;
     if (conflict !== undefined && (!conflict || typeof conflict !== 'object' || !isAgentId(conflict.agent) || isManualAgent(conflict.agent))) throw new Error('Choose a supported agent.');
     const mergeAgent = conflict ? { agent: agent(conflict.agent), ...helperModelSettings(conflict) } : undefined;
-    const result = await serialGit(task.projectId, () => workspace.applyTask(task.id, b.keepCurrent === true, b.mode === 'commit' ? { message: retryCommit ? undefined : string(b.message, 'Commit message', 5000), ...(b.confirmation ? { confirmation: string(b.confirmation, 'Commit confirmation', 100) } : {}) } : undefined, mergeAgent));
+    const result = await serialGit(task.projectId, () => workspace.applyTask(task.id, b.keepCurrent === true, b.mode === 'commit' ? { message: retryCommit ? undefined : string(b.message, 'Commit message', 5000), ...(b.confirmation ? { confirmation: string(b.confirmation, 'Commit confirmation', 100) } : {}) } : undefined, mergeAgent, () => documentSync.syncNow(task.projectId)));
     if (delivered(result.delivery)) refreshManuscript(task.projectId);
     // Applied without a commit message, the task still offers what Papilot noticed.
     workspace.learnOnSave(task.id);
@@ -1457,7 +1464,7 @@ export async function buildApp(options: AppOptions) {
   app.post<{ Params: { id: string } }>('/api/projects/:id/git/restore', project(), request => {
     const project = store.project(request.params.id), b = request.body as any;
     const hash = string(b?.hash, 'Version', 64), head = string(b?.head, 'Current version', 64);
-    return serialGit(project.id, () => workspace.exclusiveCommit(project.id, () => gitRestoreVersion(project.path, hash, head)));
+    return serialGit(project.id, () => workspace.exclusiveCommit(project.id, () => withDocumentSync(project.id, () => gitRestoreVersion(project.path, hash, head))));
   });
   app.get<{ Params: { id: string }; Querystring: { path?: string; scope?: string } }>('/api/projects/:id/git/diff', project(), request => gitDiff(store.project(request.params.id).path, string(request.query.path, 'File path', 4096), request.query.scope === 'staged' ? 'staged' : request.query.scope === 'unstaged' ? 'unstaged' : 'all'));
   const paths = (value: unknown): string[] => Array.isArray(value) ? value.filter((p: unknown): p is string => typeof p === 'string') : [];
@@ -1487,7 +1494,7 @@ export async function buildApp(options: AppOptions) {
   // The Git panel confirms before discarding; this cannot be undone.
   app.post<{ Params: { id: string } }>('/api/projects/:id/git/discard', project(), request => {
     const project = store.project(request.params.id), b = request.body as any;
-    return serialGit(project.id, async () => ({ git: await gitDiscard(project.path, paths(b.paths)) }));
+    return serialGit(project.id, () => workspace.exclusiveCommit(project.id, () => withDocumentSync(project.id, async () => ({ git: await gitDiscard(project.path, paths(b.paths)) }), { abortOnExternal: true })));
   });
   // An agent writes a commit message for the chosen files, or a fresh one
   // instead of the message it already wrote for them; nothing is written.
@@ -1557,8 +1564,8 @@ export async function buildApp(options: AppOptions) {
       reply.raw.on('close', closed);
       if (request.raw.aborted || request.raw.destroyed || (reply.raw.destroyed && !reply.raw.writableFinished)) aborted();
       try {
-        const uploaded = await serialGit(current.id, () => workspace.exclusiveCommit(current.id, () =>
-          uploadRepositoryFiles(current.path, request.files(), request.query.dir, controller.signal)));
+        const uploaded = await serialGit(current.id, () => workspace.exclusiveCommit(current.id, () => withDocumentSync(current.id, () =>
+          uploadRepositoryFiles(current.path, request.files(), request.query.dir, controller.signal))));
         refreshManuscript(current.id);
         return { uploaded, ...(await listProjectFiles(current.id)) };
       } catch (error) {
@@ -1668,10 +1675,10 @@ export async function buildApp(options: AppOptions) {
   app.post<{ Params: { id: string } }>('/api/projects/:id/manuscript/source', { ...project(), bodyLimit: 64 * 1024 * 1024 }, request => {
     const project = store.project(request.params.id);
     // Like reverting a change: one Git write at a time, never during a commit.
-    return serialGit(project.id, () => workspace.exclusiveCommit(project.id, async () => {
+    return serialGit(project.id, () => workspace.exclusiveCommit(project.id, () => withDocumentSync(project.id, async () => {
       const saved = await saveSource(project.id, project.path, request.body), at = Date.now();
       return { ...saved, source: authored(project.id, saved.source), tree: await manuscripts.written(project.id, project.path), at };
-    }));
+    })));
   });
   app.get<{ Params: { id: string }; Querystring: { key?: string; file?: string; start?: string; end?: string; near?: string } }>('/api/projects/:id/manuscript/source/place', project(), request => {
     const project = store.project(request.params.id), q = request.query;
@@ -1999,12 +2006,12 @@ export async function buildApp(options: AppOptions) {
       }
       return result;
     };
-    return serialGit(project.id, () => action === 'revert' ? workspace.exclusiveCommit(project.id, act) : act());
+    return serialGit(project.id, () => action === 'revert' ? workspace.exclusiveCommit(project.id, () => withDocumentSync(project.id, act)) : act());
   });
   app.post<{ Params: { projectId: string } }>('/review/:projectId/api/changes/undo', changesAccess, async request => {
     changesToken(request);
     const project = store.project(request.params.projectId), id = string((request.body as any)?.id, 'Revert ID', 80);
-    return serialGit(project.id, () => workspace.exclusiveCommit(project.id, async () => {
+    return serialGit(project.id, () => workspace.exclusiveCommit(project.id, () => withDocumentSync(project.id, async () => {
       const result = await (await requestedChanges(request)).undo(project.id, project.path, options.csrf, id);
       const key = `decision:changes:${project.id}:${id}`, revert = store.activityEvent(key);
       store.undoActivity(key);
@@ -2013,7 +2020,7 @@ export async function buildApp(options: AppOptions) {
         store.recordActivity({ key: event.key, at: event.at, kind: event.kind, projectId: event.projectId, taskId: event.taskId, agent: event.agent, model: event.model, data: event.data }, true);
       }
       return result;
-    }));
+    })));
   });
 
   // The complete PDF of a round's new version, for the review's full paper.

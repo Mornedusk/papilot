@@ -13,7 +13,10 @@ import { documentFormat, formatInstructions } from '../src/server/paper-format.t
 import { repositoryFiles } from '../src/server/repository-files.ts';
 import { libraryInputs } from '../src/server/references.ts';
 import { loadSkills, parseSkill } from '../src/server/skills.ts';
-import { compileTypstPreview } from '../src/server/typst-preview.ts';
+import { compileTypstPreview, makeOverlay, typstPreviewLayout } from '../src/server/typst-preview.ts';
+import { Manuscripts } from '../src/server/manuscript.ts';
+import { EventEmitter } from 'node:events';
+import { PassThrough } from 'node:stream';
 import { Universe } from '../src/server/universe.ts';
 import { paperMap, paperOutline } from '../src/server/writer/paper-map.ts';
 import { decide } from '../src/server/writer/policy.ts';
@@ -419,4 +422,185 @@ test('concurrent .bib add_reference calls preserve both entries, prose bibliogra
   // 3. Surrogate-pair `\u{1F600}` escapes on line 1 do not shift `final` on line 2 to line 1.
   const search = await tools.get('search_text')!.execute('c4', { query: 'final' } as never, undefined, undefined, undefined as never);
   assert.match((search.content[0] as { text: string }).text, /main\.typ:2:/);
+});
+
+test('compileTypstPreview honors source_dir/doc_dir, materializes safe in-root symlinks, and waits for child close before removing overlay', async t => {
+  const outside = folder(t, { 'secret.typ': '= Outside Secret\n' });
+  const root = folder(t, {
+    'paper/main.typ': '#import "/template.typ": t\n#include "sections/body.typ"\n',
+    'paper/template.typ': '#let t(body) = body\n',
+    'paper/sections/body.typ': 'Hello.\n',
+  });
+  fs.symlinkSync(path.join(root, 'paper/template.typ'), path.join(root, 'paper/template-link.typ'));
+  fs.symlinkSync(path.join(root, 'paper/sections'), path.join(root, 'paper/sections-link'));
+  fs.symlinkSync(path.join(outside, 'secret.typ'), path.join(root, 'paper/escape.typ'));
+  fs.symlinkSync(path.join(root, 'paper/missing.typ'), path.join(root, 'paper/dangling.typ'));
+  fs.symlinkSync(path.join(root, 'paper'), path.join(root, 'paper/self-cycle'));
+  await prepareRepository(root);
+  fs.mkdirSync(path.join(root, '.git/papilot'), { recursive: true });
+  fs.writeFileSync(path.join(root, '.git/papilot/settings.json'), JSON.stringify({ main: 'paper/main.typ' }));
+
+  // 1. Default layout for subdirectory Typst paper sets source_dir = doc_dir = "paper".
+  assert.deepEqual(await typstPreviewLayout(root, 'paper/main.typ'), {
+    sourceDir: 'paper',
+    docDir: 'paper',
+    mainBase: 'main.typ',
+  });
+
+  // 2. makeOverlay copies safe in-root file/dir symlinks, ignores escaping/dangling/cyclic symlinks.
+  const overlay = await makeOverlay(path.join(root, 'paper'), 'sections/body.typ', 'Edited body.\n', new AbortController().signal);
+  assert.ok(overlay);
+  try {
+    assert.equal(fs.readFileSync(path.join(overlay!, 'template-link.typ'), 'utf8'), '#let t(body) = body\n');
+    assert.equal(fs.readFileSync(path.join(overlay!, 'sections-link/body.typ'), 'utf8'), 'Hello.\n');
+    assert.equal(fs.readFileSync(path.join(overlay!, 'sections/body.typ'), 'utf8'), 'Edited body.\n');
+    assert.equal(fs.existsSync(path.join(overlay!, 'escape.typ')), false);
+    assert.equal(fs.existsSync(path.join(overlay!, 'dangling.typ')), false);
+  } finally {
+    fs.rmSync(overlay!, { recursive: true, force: true });
+  }
+
+  // 3. compileTypstPreview passes --root and cwd matching Builder.compileTypst (both default source_dir and source_dir: "").
+  const calls: Array<{ args: readonly string[]; cwd: string }> = [];
+  const fakeSuccess = ((_cmd: string, args: readonly string[], opts: { cwd?: string }) => {
+    calls.push({ args, cwd: String(opts.cwd || '') });
+    const child = Object.assign(new EventEmitter(), {
+      stdin: new PassThrough(),
+      stdout: new PassThrough(),
+      stderr: new PassThrough(),
+      kill: () => true,
+    });
+    queueMicrotask(() => {
+      child.stdout.end(Buffer.from('%PDF-1.7\n'));
+      child.emit('close', 0);
+    });
+    return child as any;
+  }) as any;
+
+  // Default source_dir="paper" editing main.typ uses stdin with --root <root>/paper and cwd <root>/paper.
+  const r1 = await compileTypstPreview({
+    projectId: 'p-layout-1',
+    root,
+    document: 'paper/main.typ',
+    file: 'paper/main.typ',
+    text: '= Live\n',
+    spawnProcess: fakeSuccess,
+  });
+  assert.equal(r1.ok, true);
+  assert.equal(calls[0].args[calls[0].args.indexOf('--root') + 1], path.join(root, 'paper'));
+  assert.equal(calls[0].cwd, path.join(root, 'paper'));
+
+  // Explicit source_dir="" uses overlay of repo root with cwd <overlay>/paper and input main.typ.
+  fs.mkdirSync(path.join(root, '.git/papilot'), { recursive: true });
+  fs.writeFileSync(path.join(root, '.git/papilot/settings.json'), JSON.stringify({ main: 'paper/main.typ', source_dir: '' }));
+  const r2 = await compileTypstPreview({
+    projectId: 'p-layout-2',
+    root,
+    document: 'paper/main.typ',
+    file: 'paper/main.typ',
+    text: '= Live Root\n',
+    spawnProcess: fakeSuccess,
+  });
+  assert.equal(r2.ok, true);
+  const rootArg = calls[1].args[calls[1].args.indexOf('--root') + 1];
+  assert.equal(calls[1].cwd, path.join(rootArg, 'paper'));
+  assert.equal(calls[1].args[calls[1].args.length - 2], 'main.typ');
+
+  // 4. On abort, overlay directory is NOT deleted until after child emits 'close'.
+  let overlayDuringKill = '';
+  let existedWhileRunning = false;
+  let resolveSpawned!: () => void;
+  const spawned = new Promise<void>(resolve => { resolveSpawned = resolve; });
+  const fakeAbort = ((_cmd: string, args: readonly string[]) => {
+    overlayDuringKill = args[args.indexOf('--root') + 1];
+    const child = Object.assign(new EventEmitter(), {
+      stdin: new PassThrough(),
+      stdout: new PassThrough(),
+      stderr: new PassThrough(),
+      kill: () => {
+        setTimeout(() => {
+          existedWhileRunning = fs.existsSync(overlayDuringKill);
+          child.emit('close', null);
+        }, 40);
+        return true;
+      },
+    });
+    resolveSpawned();
+    return child as any;
+  }) as any;
+  const ac = new AbortController();
+  const pending = compileTypstPreview({
+    projectId: 'p-abort-race',
+    root,
+    document: 'paper/main.typ',
+    file: 'paper/sections/body.typ',
+    text: 'Typing...\n',
+    signal: ac.signal,
+    spawnProcess: fakeAbort,
+  });
+  await spawned;
+  ac.abort();
+  const abortRes = await pending;
+  assert.deepEqual(abortRes, { ok: false, aborted: true });
+  assert.equal(existedWhileRunning, true, 'overlay must remain while child process is still exiting');
+  assert.equal(fs.existsSync(overlayDuringKill), false, 'overlay must be removed once child closes');
+
+  // 5. If spawnProcess throws synchronously, overlay is cleaned up immediately without waiting for EXIT_WAIT_MS.
+  let thrownOverlay = '';
+  const startedAt = Date.now();
+  await assert.rejects(() => compileTypstPreview({
+    projectId: 'p-spawn-throw',
+    root,
+    document: 'paper/main.typ',
+    file: 'paper/sections/body.typ',
+    text: 'Boom.\n',
+    spawnProcess: ((_cmd: string, args: readonly string[]) => {
+      thrownOverlay = args[args.indexOf('--root') + 1];
+      throw new Error('sync spawn boom');
+    }) as any,
+  }), /sync spawn boom/);
+  assert.ok(Date.now() - startedAt < 500, 'synchronous spawn error should clean up immediately without stalling');
+  assert.ok(thrownOverlay);
+  assert.equal(fs.existsSync(thrownOverlay), false);
+});
+
+test('Manuscripts.start exposes typst.log for successful Typst builds and omits log for Markdown builds', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'papilot-typst-log-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const buildDir = path.join(dir, 'build-1');
+  const srcDir = path.join(buildDir, 'src');
+  const outDir = path.join(srcDir, 'build');
+  fs.mkdirSync(outDir, { recursive: true });
+  const pdf = path.join(outDir, 'main.pdf');
+  fs.writeFileSync(pdf, '%PDF-1.7\n');
+  fs.writeFileSync(path.join(buildDir, 'typst.log'), `main.typ:2:1: warning: unknown font family in ${buildDir}/src\n`);
+
+  const manuscripts = new Manuscripts();
+  try {
+    (manuscripts as any).start('typst-proj', dir, 'tree-1', undefined, false, {
+      project: { format: 'typst', source_dir: '', main: 'main.typ' },
+      result: { key: 'k-typst', tree: 'tree-1', targets: ['full'], root: srcDir, cwd: srcDir, pdf, seconds: 0.1, warnings: [] },
+      pages: [{ width: 612, height: 792 }],
+    });
+    await new Promise(resolve => setTimeout(resolve, 50));
+    const probs = await manuscripts.problems('typst-proj');
+    assert.equal(probs.log, true);
+    const logText = manuscripts.log('typst-proj');
+    assert.match(logText, /unknown font family/);
+    assert.doesNotMatch(logText, new RegExp(buildDir.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+
+    // Markdown builds must never treat the Markdown source file itself as a compilation log.
+    const mdFile = path.join(srcDir, 'essay.md');
+    fs.writeFileSync(mdFile, '# Secret draft\n');
+    (manuscripts as any).start('md-proj', dir, 'tree-2', undefined, false, {
+      project: { format: 'markdown', source_dir: '', main: 'essay.md' },
+      result: { key: 'k-md', tree: 'tree-2', targets: ['full'], root: srcDir, cwd: srcDir, pdf: mdFile, seconds: 0, warnings: [] },
+      pages: [],
+    });
+    await new Promise(resolve => setTimeout(resolve, 50));
+    assert.equal((await manuscripts.problems('md-proj')).log, false);
+    assert.throws(() => manuscripts.log('md-proj'), /no compilation log/i);
+  } finally {
+    await manuscripts.stop();
+  }
 });
