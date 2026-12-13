@@ -121,6 +121,7 @@
   "Could not compile the saved version. {reason}": "Den sparade versionen kunde inte kompileras. {reason}",
   "Could not complete the environment checks. Please try again.": "Det gick inte att slutföra miljökontrollerna. Försök igen.",
   "Could not create the paper folder. Check the save location and its permissions.": "Kunde inte skapa artikelmappen. Kontrollera platsen där du sparar och dess behörigheter.",
+  "Could not download cloudflared: invalid download redirect.": "Det gick inte att ladda ned cloudflared: ogiltig omdirigering vid nedladdning.",
   "Could not download the source. Check the link and try again.": "Källfilerna kunde inte hämtas. Kontrollera länken och försök igen.",
   "Could not download the template. Check the internet connection and try again.": "Det gick inte att ladda ned mallen. Kontrollera internetanslutningen och försök igen.",
   "Could not list the files of this repository.": "Det gick inte att lista filerna i detta arkiv.",
@@ -149,7 +150,9 @@
   "Describe what to do with each selected color group.": "Beskriv vad som ska göras med varje vald färggrupp.",
   "Device sign-in is only available from the local workspace.": "Enhetsinloggning är endast tillgänglig från den lokala arbetsytan.",
   "Download desktop updates from GitHub Releases.": "Ladda ner skrivbordsuppdateringar från GitHub Releases.",
+  "Downloaded cloudflared binary exceeded the maximum allowed size.": "Den nedladdade cloudflared-binärfilen överskred den maximalt tillåtna storleken.",
   "Downloaded cloudflared checksum did not match the pinned release.": "Kontrollsumman för nedladdade cloudflared stämmer inte med den låsta versionen.",
+  "Downloading cloudflared timed out. Check your connection or proxy settings and try again.": "Nedladdningen av cloudflared tog för lång tid. Kontrollera din anslutning eller dina proxyinställningar och försök igen.",
   "Drop one folder or LaTeX ZIP file.": "Släpp en mapp eller en LaTeX-ZIP-fil.",
   "Each option needs a brief, specific reason. Try again.": "Varje alternativ behöver en kort, konkret motivering. Försök igen.",
   "Empty synthesis.": "Tom syntes.",
@@ -379,6 +382,7 @@
   "Sign-in code expired. Start again.": "Inloggningskoden har gått ut. Börja om.",
   "Sign-in code expired. Try signing in again.": "Inloggningskoden har gått ut. Försök logga in igen.",
   "Sign-in was cancelled.": "Inloggningen avbröts.",
+  "Sign-out is in progress. Try again in a moment.": "Utloggning pågår. Försök igen om en stund.",
   "Source archive links and special files are not supported.": "Länkar och specialfiler i källarkiv stöds inte.",
   "Stage at least one change to commit.": "Förbered minst en ändring att checka in.",
   "Stage at least one change.": "Förbered minst en ändring.",
@@ -470,6 +474,7 @@
   "The server restarted before a review action was confirmed. Select Check status before continuing.": "Servern startades om innan en granskningsåtgärd bekräftades. Välj Kontrollera status innan du fortsätter.",
   "The server restarted during deletion. Retry deletion to confirm cleanup.": "Servern startades om under borttagningen. Försök ta bort igen för att bekräfta rensningen.",
   "The server restarted during the PDF build. Check the review and rebuild it if needed.": "Servern startades om under PDF-bygget. Kontrollera granskningen och bygg om den vid behov.",
+  "The signed-in Papilot Connect account changed. Refresh and try again.": "Det inloggade Papilot Connect-kontot har ändrats. Uppdatera och försök igen.",
   "The source archive contains the same file twice.": "Källarkivet innehåller samma fil mer än en gång.",
   "The source archive is damaged.": "Källarkivet är skadat.",
   "The source changed while merging delegated edits. Retry the delegation.": "Källtexten ändrades medan de delegerade ändringarna slogs samman. Delegera uppgiften igen.",
@@ -640,7 +645,5 @@
   "npm is unavailable to Papilot.": "npm är inte tillgängligt för Papilot.",
   "too large": "för stor",
   "unsupported index": "indexet stöds inte",
-  "“{file}” contains null bytes. Check its encoding and contents in a text editor.": "”{file}” innehåller nollbyte. Kontrollera kodningen och innehållet i en textredigerare.",
-  "The signed-in Papilot Connect account changed. Refresh and try again.": "Det inloggade Papilot Connect-kontot har ändrats. Uppdatera och försök igen.",
-  "Sign-out is in progress. Try again in a moment.": "Utloggning pågår. Försök igen om en stund."
+  "“{file}” contains null bytes. Check its encoding and contents in a text editor.": "”{file}” innehåller nollbyte. Kontrollera kodningen och innehållet i en textredigerare."
 }

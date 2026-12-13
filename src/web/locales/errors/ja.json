@@ -121,6 +121,7 @@
   "Could not compile the saved version. {reason}": "保存済みの版をコンパイルできませんでした。{reason}",
   "Could not complete the environment checks. Please try again.": "環境チェックを完了できませんでした。もう一度お試しください。",
   "Could not create the paper folder. Check the save location and its permissions.": "論文フォルダーを作成できませんでした。保存先とそのアクセス権を確認してください。",
+  "Could not download cloudflared: invalid download redirect.": "cloudflaredをダウンロードできませんでした: ダウンロードのリダイレクトが無効です。",
   "Could not download the source. Check the link and try again.": "ソースをダウンロードできませんでした。リンクを確認して再試行してください。",
   "Could not download the template. Check the internet connection and try again.": "テンプレートをダウンロードできませんでした。インターネット接続を確認して、もう一度お試しください。",
   "Could not list the files of this repository.": "このリポジトリのファイル一覧を取得できませんでした。",
@@ -149,7 +150,9 @@
   "Describe what to do with each selected color group.": "選択した各色グループに対する処理内容を入力してください。",
   "Device sign-in is only available from the local workspace.": "デバイスサインインはローカルワークスペースでのみ利用できます。",
   "Download desktop updates from GitHub Releases.": "デスクトップ版のアップデートは GitHub Releases からダウンロードしてください。",
+  "Downloaded cloudflared binary exceeded the maximum allowed size.": "ダウンロードしたcloudflaredバイナリが最大許容サイズを超えています。",
   "Downloaded cloudflared checksum did not match the pinned release.": "ダウンロードした cloudflared のチェックサムが固定リリースと一致しませんでした。",
+  "Downloading cloudflared timed out. Check your connection or proxy settings and try again.": "cloudflaredのダウンロードがタイムアウトしました。接続またはプロキシ設定を確認して、もう一度お試しください。",
   "Drop one folder or LaTeX ZIP file.": "1つのフォルダまたはLaTeXのZIPファイルをドロップしてください。",
   "Each option needs a brief, specific reason. Try again.": "各案には短く具体的な理由が必要です。もう一度お試しください。",
   "Empty synthesis.": "統合結果が空です。",
@@ -379,6 +382,7 @@
   "Sign-in code expired. Start again.": "サインインコードの有効期限が切れました。やり直してください。",
   "Sign-in code expired. Try signing in again.": "サインインコードの有効期限が切れました。もう一度サインインしてください。",
   "Sign-in was cancelled.": "サインインがキャンセルされました。",
+  "Sign-out is in progress. Try again in a moment.": "サインアウト処理中です。しばらくしてからもう一度お試しください。",
   "Source archive links and special files are not supported.": "ソースアーカイブ内のリンクと特殊ファイルには対応していません。",
   "Stage at least one change to commit.": "コミットする変更を少なくとも 1 つステージしてください。",
   "Stage at least one change.": "少なくとも 1 つの変更をステージしてください。",
@@ -470,6 +474,7 @@
   "The server restarted before a review action was confirmed. Select Check status before continuing.": "レビュー操作の確認前にサーバーが再起動しました。続行する前に「ステータスを確認」を選択してください。",
   "The server restarted during deletion. Retry deletion to confirm cleanup.": "削除中にサーバーが再起動しました。クリーンアップを完了するため、削除を再試行してください。",
   "The server restarted during the PDF build. Check the review and rebuild it if needed.": "PDF のビルド中にサーバーが再起動しました。レビューを確認し、必要に応じて再ビルドしてください。",
+  "The signed-in Papilot Connect account changed. Refresh and try again.": "サインイン中の Papilot Connect アカウントが変更されました。更新してからもう一度お試しください。",
   "The source archive contains the same file twice.": "ソースアーカイブに同じファイルが重複しています。",
   "The source archive is damaged.": "ソースアーカイブが破損しています。",
   "The source changed while merging delegated edits. Retry the delegation.": "委任した編集のマージ中にソースが変更されました。委任をやり直してください。",
@@ -640,7 +645,5 @@
   "npm is unavailable to Papilot.": "Papilot から npm を利用できません。",
   "too large": "サイズが大きすぎます",
   "unsupported index": "サポートされていないインデックスです",
-  "“{file}” contains null bytes. Check its encoding and contents in a text editor.": "「{file}」にヌルバイトが含まれています。テキストエディターで文字コードと内容を確認してください。",
-  "The signed-in Papilot Connect account changed. Refresh and try again.": "サインイン中の Papilot Connect アカウントが変更されました。更新してからもう一度お試しください。",
-  "Sign-out is in progress. Try again in a moment.": "サインアウト処理中です。しばらくしてからもう一度お試しください。"
+  "“{file}” contains null bytes. Check its encoding and contents in a text editor.": "「{file}」にヌルバイトが含まれています。テキストエディターで文字コードと内容を確認してください。"
 }

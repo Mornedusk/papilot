@@ -522,7 +522,7 @@ export interface ConnectTunnelInfo {
   tunnelName: string | null;
   error: string | null;
   cloudflared:
-    | { available: true; executablePath: string; source: 'override' | 'managed' | 'path'; version: string | null }
+    | { available: true; executablePath: string; source: 'override' | 'managed' | 'bundled' | 'path'; version: string | null }
     | { available: false; supported: boolean; reason: string };
 }
 

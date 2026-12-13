@@ -1,7 +1,8 @@
 import { piExecutable, PI_MIN_VERSION, supportedPi } from './pi-cli.mjs';
 import { ZCODE_MIN_VERSION, zcodeLaunch, zcodeVersion } from './zcode-cli.mjs';
-import { agentPath, findExecutable, killTree, spawnCommand } from './agent-paths.mjs';
+import { agentPath, findExecutable, killTree, spawnCommand, WINDOWS } from './agent-paths.mjs';
 import { codexInstallations } from './codex-lookup.mjs';
+import { agyEnvironment, isAgyCatalogTimeout, listAgyModels } from './agy-cli.mjs';
 import { agentSdkFolder, managedInstall } from './installation.mjs';
 // Deliberately uses only Node built-ins: diagnostics must work before npm setup.
 import fs from 'node:fs';
@@ -21,12 +22,15 @@ const help = `Usage: papilot doctor [--repo <folder>] [--json] [--data <folder>]
   --port <number>  Check this local server port (default: PAPILOT_PORT or 7274)
   --help           Show this help
 
-Checks the current environment and, on macOS, installed service tool paths.
+Checks the current environment and, on macOS/Linux, installed service tool paths.
 Does not install software, start Papilot, compile papers or send model prompts.
 Exit codes: 0 = no blocking errors (warnings may remain), 1 = blocking errors,
 2 = invalid command-line options. Agent configuration is not a live API test.`;
 
-const expand = value => path.resolve(value.startsWith('~/') ? path.join(os.homedir(), value.slice(2)) : value);
+const expand = (value, base = process.cwd()) => {
+  if (value.startsWith('~/')) return path.resolve(path.join(os.homedir(), value.slice(2)));
+  return path.isAbsolute(value) ? path.resolve(value) : path.resolve(base, value);
+};
 const supportedNode = version => { const [major, minor] = version.split('.').map(Number); return major > 22 || (major === 22 && minor >= 22); };
 const parseSemver = value => {
   const match = String(value || '').match(/(\d+)\.(\d+)\.(\d+)/);
@@ -46,7 +50,7 @@ function command(file, args, options = {}) {
   const { timeout = 5000, killSignal = 'SIGKILL', ...spawnOptions } = options;
   return new Promise(resolve => {
     // Never return raw stderr: login commands can print credentials or account data.
-    const child = spawnCommand(file, args, { cwd: os.homedir(), ...spawnOptions });
+    const child = spawnCommand(file, args, { cwd: os.homedir(), detached: !WINDOWS, ...spawnOptions });
     let stdout = '', stderr = '', settled = false, timedOut = false;
     const finish = (ok, reason) => { if (settled) return; settled = true; clearTimeout(timer); resolve({ ok, stdout, stderr, reason }); };
     // Own the deadline and termination together. Windows taskkill can report a
@@ -136,6 +140,7 @@ export async function doctor(args) {
     check(id, result.ok, severity, `${file}${result.ok ? '' : `: ${result.reason}`}`, fix);
     return result.ok ? file : null;
   }
+  const antigravity = agyCheck();
   const [git] = await Promise.all([
     tool('git', ['--version'], 'Install Git and open a new terminal.'),
     tool('latexmk', ['-v'], 'Install a full TeX distribution (MacTeX or TeX Live), and add its binaries to PATH.'),
@@ -224,12 +229,25 @@ export async function doctor(args) {
   }
   async function agyCheck() {
     const file = agentExecutable(process.env.PAPILOT_AGY_BIN || 'agy');
-    if (!file) { check('agent.antigravity', false, 'info', missingAgent('agy', 'PAPILOT_AGY_BIN'), 'Install Antigravity and sign in to agy on this host. If already installed, correct PAPILOT_AGY_BIN or the server PATH, then restart Papilot.'); return false; }
-    const proxy = process.env.PAPILOT_AGY_PROXY;
-    const env = proxy ? { ...process.env, HTTPS_PROXY: proxy, HTTP_PROXY: proxy, https_proxy: proxy, http_proxy: proxy, NO_PROXY: '127.0.0.1,localhost' } : process.env;
-    const result = await command(file, ['models'], { env });
-    const ready = result.ok && result.stdout.split('\n').some(line => /^\S+\t\S/.test(line));
-    check('agent.antigravity', ready, 'warn', `${file}: ${ready ? 'model listing succeeded (no generation tested)' : result.reason || 'no models returned'}.`, 'Sign in to agy and try agy models. If your region requires a proxy, set PAPILOT_AGY_PROXY.');
+    if (!file) { check('agent.antigravity', false, 'info', missingAgent('agy', 'PAPILOT_AGY_BIN'), 'Install the standalone Antigravity CLI and sign in on this host. If already installed, correct PAPILOT_AGY_BIN or the server PATH, then restart Papilot.'); return false; }
+    const env = agyEnvironment();
+    const deadline = performance.now() + 25_000;
+    let detail = 'model listing succeeded (no generation tested)';
+    let ready = false;
+    try {
+      await listAgyModels(async args => {
+        const remaining = deadline - performance.now();
+        if (remaining <= 0) throw Object.assign(new Error('timed out'), { timedOut: true });
+        const result = await command(file, args, { env, timeout: Math.min(20_000, remaining) });
+        const timedOut = result.reason === 'timed out';
+        if (!result.ok) throw Object.assign(new Error(result.reason), { stderr: timedOut ? '' : result.stderr, timedOut });
+        return result.stdout;
+      });
+      ready = true;
+    } catch (error) {
+      detail = isAgyCatalogTimeout(error) ? 'model catalog lookup timed out after retry' : error.message;
+    }
+    check('agent.antigravity', ready, 'warn', `${file}: ${detail}`, 'Sign in to agy and try agy models. If your region requires a proxy, set PAPILOT_AGY_PROXY.');
     return ready;
   }
   // ACP agents: the CLI must offer its ACP mode. Login is not checked, so no credential is read.
@@ -290,7 +308,7 @@ export async function doctor(args) {
     check('agent.pi', ready, 'warn', `${file}: ${ready ? 'Pi CLI available; login and generation were not tested' : result.reason || `Pi ${PI_MIN_VERSION} or newer is required`}.`, 'Update Pi, run pi and use /login or configure a provider, then reconnect.');
     return ready;
   }
-  const agents = await Promise.all([piCheck(), codexCheck(), claudeCheck(), cursorCheck(), copilotCheck(), grokCheck(), agyCheck(), kimiCheck(), glmCheck(), zcodeCheck(), deepseekCheck(), qwenCheck(), opencodeCheck(), qoderCheck(), codebuddyCheck(), workbuddyCheck()]);
+  const agents = await Promise.all([piCheck(), codexCheck(), claudeCheck(), cursorCheck(), copilotCheck(), grokCheck(), antigravity, kimiCheck(), glmCheck(), zcodeCheck(), deepseekCheck(), qwenCheck(), opencodeCheck(), qoderCheck(), codebuddyCheck(), workbuddyCheck()]);
   check('agents', agents.some(Boolean), 'warn', agents.some(Boolean) ? 'At least one agent passed its configuration check; live editing was not tested.' : 'No agent passed its configuration check. PDF reading can still be used with a working TeX installation.', 'Configure one agent before starting editing tasks.');
 
   if (repo) {
@@ -351,9 +369,68 @@ export async function doctor(args) {
         const node = settings.ProgramArguments?.[2];
         const validNode = typeof node === 'string' && executable(node, env);
         check('service.tools', !missing.length && !different.length && validNode, 'warn', !validNode ? 'The service Node executable is missing.' : missing.length ? `The saved service PATH is missing: ${missing.join(', ')}.` : different.length ? `Service and terminal resolve different tools: ${different.join(', ')}.` : 'The saved service paths match the terminal tools.', 'Reinstall with papilot service install from the intended environment; use PAPILOT_SERVICE_PATH for your TeX/Python directory.');
-        const serviceData = expand(env.PAPILOT_DATA || path.join(settings.WorkingDirectory || root, '.papilot'));
+        const serviceData = expand(env.PAPILOT_DATA || path.join(settings.WorkingDirectory || root, '.papilot'), settings.WorkingDirectory || root);
         check('service.data', serviceData === data, 'warn', serviceData === data ? 'The service data folder matches this diagnostic target.' : `The service uses a different data folder: ${serviceData}`, 'Run doctor with the service data folder (--data), or reinstall the service with the intended PAPILOT_DATA.');
       } catch { check('service', false, 'warn', 'The installed service configuration could not be read.', 'Run papilot service install to recreate the service configuration.'); }
+    }
+  } else if (process.platform === 'linux') {
+    const xdg = (process.env.XDG_CONFIG_HOME || '').trim();
+    const unitFile = path.join(xdg && path.isAbsolute(xdg) ? xdg : path.join(os.homedir(), '.config'), 'systemd', 'user', 'papilot.service');
+    if (!fs.existsSync(unitFile)) check('service', true, 'info', 'Linux systemd user service is not installed (optional).');
+    else {
+      try {
+        const unitText = fs.readFileSync(unitFile, 'utf8');
+        let workingDirectory = '';
+        let envFile = '';
+        let envFileOptional = false;
+        let node = '';
+        const unescapeExec = s => s.replace(/%%/g, '%').replace(/\$\$/g, '$');
+        for (const rawLine of unitText.split(/\r?\n/)) {
+          const line = rawLine.trim();
+          if (line.startsWith('WorkingDirectory=')) workingDirectory = line.slice('WorkingDirectory='.length).trim().replace(/%%/g, '%');
+          else if (line.startsWith('EnvironmentFile=')) {
+            let raw = line.slice('EnvironmentFile='.length).trim();
+            if (raw.startsWith('-')) { envFileOptional = true; raw = raw.slice(1); }
+            envFile = raw.replace(/%%/g, '%');
+          } else if (line.startsWith('ExecStart=')) {
+            const cmd = line.slice('ExecStart='.length).trim();
+            if (cmd.startsWith('"')) {
+              let token = '';
+              for (let i = 1; i < cmd.length; i++) {
+                if (cmd[i] === '\\' && i + 1 < cmd.length) token += cmd[++i];
+                else if (cmd[i] === '"') break;
+                else token += cmd[i];
+              }
+              node = unescapeExec(token);
+            } else node = unescapeExec(cmd.split(/\s+/)[0] || '');
+          }
+        }
+        if (envFile && !envFileOptional && !fs.existsSync(envFile)) {
+          check('service', false, 'warn', `The systemd service environment file is missing: ${envFile}`, 'Run papilot service install to recreate the service configuration.');
+        } else {
+          const env = {};
+          if (envFile && fs.existsSync(envFile)) {
+            for (const rawLine of fs.readFileSync(envFile, 'utf8').split(/\r?\n/)) {
+              const line = rawLine.trim();
+              if (!line || line.startsWith('#') || line.startsWith(';')) continue;
+              const eq = line.indexOf('=');
+              if (eq <= 0) continue;
+              const key = line.slice(0, eq).trim();
+              let value = line.slice(eq + 1).trim();
+              if (value.startsWith('"') && value.endsWith('"') && value.length >= 2) value = value.slice(1, -1).replace(/\\(["\\])/g, '$1');
+              else if (value.startsWith("'") && value.endsWith("'") && value.length >= 2) value = value.slice(1, -1);
+              env[key] = value;
+            }
+          }
+          const tools = ['git', 'latexmk', 'synctex', ...availableEngines];
+          const missing = tools.filter(name => !executable(name, env));
+          const different = tools.filter(name => executable(name, env) !== executable(name));
+          const validNode = Boolean(node) && executable(node, env);
+          check('service.tools', !missing.length && !different.length && validNode, 'warn', !validNode ? 'The service Node executable is missing.' : missing.length ? `The saved service PATH is missing: ${missing.join(', ')}.` : different.length ? `Service and terminal resolve different tools: ${different.join(', ')}.` : 'The saved service paths match the terminal tools.', 'Reinstall with papilot service install from the intended environment; use PAPILOT_SERVICE_PATH for your TeX/Python directory.');
+          const serviceData = expand(env.PAPILOT_DATA || path.join(workingDirectory || root, '.papilot'), workingDirectory || root);
+          check('service.data', serviceData === data, 'warn', serviceData === data ? 'The service data folder matches this diagnostic target.' : `The service uses a different data folder: ${serviceData}`, 'Run doctor with the service data folder (--data), or reinstall the service with the intended PAPILOT_DATA.');
+        }
+      } catch { check('service', false, 'warn', 'The installed systemd service configuration could not be read.', 'Run papilot service install to recreate the service configuration.'); }
     }
   }
   // Keep reports stable even though independent probes finish in any order.

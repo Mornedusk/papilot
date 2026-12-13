@@ -5,10 +5,11 @@ import { randomUUID } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { pathToFileURL } from 'node:url';
+import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import yauzl from 'yauzl';
 import tar from 'tar-stream';
-import { gunzip } from 'node:zlib';
+import { createGunzip } from 'node:zlib';
 import { downloadPaperSource } from './paper-link.ts';
 import { DATA, ENGINE } from './paths.ts';
 import { realPath } from './real-path.ts';
@@ -183,8 +184,76 @@ export async function openFolder(input: { path?: unknown; main?: unknown }, know
   await rememberMain(root, main, await engineFor(root, main, (await configModule()).readSettings(root)));
   return { project: await register(root, path.basename(root)) };
 }
+export interface ArchiveLimits { maxBytes: number; maxFiles: number; maxStreamBytes?: number }
+// Real resource ceilings for external/untrusted archives (remote URLs and Universe templates).
+// Local user ZIP uploads stream directly to disk and remain unbounded.
+const MEMORY_ARCHIVE_LIMITS: ArchiveLimits = { maxBytes: 256 * 1024 * 1024, maxFiles: 20_000, maxStreamBytes: 512 * 1024 * 1024 };
+const REMOTE_ARCHIVE_LIMITS: ArchiveLimits = { maxBytes: 512 * 1024 * 1024, maxFiles: 20_000 };
+const SNIFF_BYTES = 300_000;
+class ArchiveLimitError extends Error {
+  constructor() { super('The source response is too large to import.'); }
+}
+async function* boundedChunks(source: AsyncIterable<unknown>, maxBytes: number, shared = { bytes: 0, exceeded: false }, earlyError?: () => unknown) {
+  const prior = earlyError?.();
+  if (prior) throw prior;
+  for await (const raw of source) {
+    const chunk = Buffer.isBuffer(raw) ? raw : Buffer.from(raw as Uint8Array);
+    if ((shared.bytes += chunk.length) > maxBytes) { shared.exceeded = true; throw new ArchiveLimitError(); }
+    yield chunk;
+  }
+  const late = earlyError?.();
+  if (late) throw late;
+}
+function openBoundedStream(buffer: Buffer, maxBytes: number) {
+  const isGzip = buffer[0] === 0x1f && buffer[1] === 0x8b;
+  const state = { bytes: 0, exceeded: false };
+  if (!isGzip) {
+    const stream = Readable.from(boundedChunks(Readable.from([buffer]), maxBytes, state));
+    return { stream, state, close: () => { stream.on('error', () => undefined); stream.destroy(); } };
+  }
+  const gz = createGunzip();
+  let closed = false;
+  const stream = Readable.from((async function* () {
+    try {
+      if (closed) return;
+      // Start decompression only once the consumer begins pulling so `for await`
+      // attaches its error listener in the same turn as `gz.end(buffer)`.
+      gz.end(buffer);
+      for await (const raw of gz) {
+        if (closed) return;
+        const chunk = Buffer.isBuffer(raw) ? raw : Buffer.from(raw);
+        if ((state.bytes += chunk.length) > maxBytes) { state.exceeded = true; throw new ArchiveLimitError(); }
+        yield chunk;
+      }
+    } catch (error) {
+      if (closed) return;
+      if (error instanceof ArchiveLimitError || state.exceeded) {
+        state.exceeded = true;
+        throw new ArchiveLimitError();
+      }
+      throw new Error('The source archive is damaged.');
+    } finally {
+      closed = true;
+      gz.on('error', () => undefined);
+      gz.destroy();
+    }
+  })());
+  stream.once('close', () => { closed = true; });
+  return {
+    stream,
+    state,
+    close: () => {
+      closed = true;
+      gz.on('error', () => undefined);
+      gz.destroy();
+      stream.on('error', () => undefined);
+      stream.destroy();
+    },
+  };
+}
 // Uploaded ZIPs and Universe templates share path and file-type validation.
-async function zipEntries(buffer: Buffer | string, visit: (name: string, stream: NodeJS.ReadableStream) => Promise<void>, _bounded = false, signal?: AbortSignal) {
+async function zipEntries(buffer: Buffer | string, visit: (name: string, stream: NodeJS.ReadableStream) => Promise<void>, bounded: boolean | ArchiveLimits = false, signal?: AbortSignal) {
+  const limits = bounded === true ? REMOTE_ARCHIVE_LIMITS : bounded || null;
   const zip = await new Promise<yauzl.ZipFile>((resolve, reject) => {
     const options = { lazyEntries: true, strictFileNames: true, validateEntrySizes: true };
     const ready = (error: Error | null, value: yauzl.ZipFile) => error ? reject(error) : resolve(value);
@@ -193,30 +262,49 @@ async function zipEntries(buffer: Buffer | string, visit: (name: string, stream:
   });
   // A file-backed ZIP releases its descriptor asynchronously; callers may delete it next.
   const closed = typeof buffer === 'string' ? new Promise<void>(resolve => zip.once('close', resolve)) : undefined;
+  let count = 0, declared = 0;
+  const actual = { bytes: 0, exceeded: false };
   try { await new Promise<void>((resolve, reject) => {
-    const fail = (error: unknown) => { zip.close(); reject(error); };
-    zip.on('error', fail); zip.on('end', resolve);
+    let done = false;
+    const finish = (fn: () => void) => { if (done) return; done = true; fn(); };
+    const fail = (error: unknown) => finish(() => { zip.close(); reject(error); });
+    zip.on('error', fail); zip.on('end', () => finish(resolve));
     zip.on('entry', (entry: yauzl.Entry) => { void (async () => {
       signal?.throwIfAborted();
+      if (limits && ++count > limits.maxFiles) throw new ArchiveLimitError();
       const name = safeName(entry.fileName.replace(/\/$/, ''));
       const mode = (entry.externalFileAttributes >>> 16) & 0o170000;
       if (mode && mode !== 0o100000 && mode !== 0o040000) throw new Error('ZIP links and special files are not supported.');
       if (name.split('/').some(skip) || entry.fileName.endsWith('/')) { zip.readEntry(); return; }
-      const stream = await new Promise<NodeJS.ReadableStream>((resolve, reject) => zip.openReadStream(entry, (error, stream) => error ? reject(error) : resolve(stream)));
+      if (limits && (declared += entry.uncompressedSize) > limits.maxBytes) throw new ArchiveLimitError();
+      const raw = await new Promise<NodeJS.ReadableStream>((resolve, reject) => zip.openReadStream(entry, (error, stream) => error ? reject(error) : resolve(stream)));
+      let stream: NodeJS.ReadableStream = raw;
+      if (limits) {
+        // Capture early deflate/size errors emitted before `Readable.from` begins pulling.
+        let rawError: unknown = null;
+        raw.on('error', error => { rawError ??= error; });
+        stream = Readable.from(boundedChunks(raw, limits.maxBytes, actual, () => rawError));
+      }
       // An unconsumed entry stream keeps the ZIP open, so release it if the visitor fails before piping it.
-      try { await visit(name, stream); } catch (error) { (stream as NodeJS.ReadableStream & { destroy(): void }).destroy(); throw error; }
+      try { await visit(name, stream); } catch (error) {
+        stream.on('error', () => undefined);
+        raw.on('error', () => undefined);
+        (stream as NodeJS.ReadableStream & { destroy(): void }).destroy();
+        (raw as NodeJS.ReadableStream & { destroy(): void }).destroy();
+        throw error;
+      }
       zip.readEntry();
     })().catch(fail); });
     zip.readEntry();
   }); } finally { zip.close(); await closed; }
 }
-export function extractZip(buffer: Buffer | string, root: string, bounded = false, signal?: AbortSignal) {
+export function extractZip(buffer: Buffer | string, root: string, bounded: boolean | ArchiveLimits = false, signal?: AbortSignal) {
   return zipEntries(buffer, async (name, stream) => {
     const target = path.join(root, name); fs.mkdirSync(path.dirname(target), { recursive: true });
     await pipeline(stream, fs.createWriteStream(target, { flags: 'wx', mode: 0o600 }), { signal });
   }, bounded, signal);
 }
-export async function readZip(buffer: Buffer) {
+export async function readZip(buffer: Buffer, limits: ArchiveLimits = MEMORY_ARCHIVE_LIMITS) {
   const files = new Map<string, Buffer>(), seen = new Set<string>();
   await zipEntries(buffer, async (name, stream) => {
     // Case-insensitive file systems would merge these into one file.
@@ -225,72 +313,174 @@ export async function readZip(buffer: Buffer) {
     const chunks: Buffer[] = [];
     for await (const chunk of stream) chunks.push(chunk as Buffer);
     files.set(name, Buffer.concat(chunks));
-  }, true);
+  }, limits);
   return files;
 }
 
 /** Reads a gzipped tar archive into memory, optionally keeping only files under
- *  `subdir` (stripped of that prefix). */
-export async function readTarGz(buffer: Buffer, subdir?: string): Promise<Map<string, Buffer>> {
-  if (buffer[0] === 0x1f && buffer[1] === 0x8b) {
-    try { buffer = await promisify(gunzip)(buffer); }
-    catch { throw new Error('The source archive is damaged.'); }
-  }
+ *  `subdir` (stripped of that prefix), enforcing streaming decompression bounds. */
+export async function readTarGz(buffer: Buffer, subdir?: string, limits: ArchiveLimits = MEMORY_ARCHIVE_LIMITS): Promise<Map<string, Buffer>> {
   const prefix = subdir ? safeName(subdir.replace(/^(?:\.\/)+/, '').replace(/\/+$/, '')) + '/' : '';
   const files = new Map<string, Buffer>(), seen = new Set<string>();
+  const streamLimit = limits.maxStreamBytes ?? limits.maxBytes;
+  const bounded = openBoundedStream(buffer, streamLimit);
+  let entryError: unknown = null, count = 0, declared = 0, retained = 0;
+  const pending = new Set<Promise<void>>();
   const archive = tar.extract();
-  await new Promise<void>((resolve, reject) => {
-    archive.on('error', reject); archive.on('finish', resolve);
-    archive.on('entry', (header, stream, next) => { void (async () => {
+  archive.on('entry', (header, stream, next) => {
+    const discard = () => { stream.on('error', () => undefined); stream.resume(); next(); };
+    if (entryError) { stream.on('error', () => undefined); stream.destroy(); return; }
+    let task!: Promise<void>;
+    task = (async () => {
+      if (++count > limits.maxFiles) throw new ArchiveLimitError();
       const raw = header.name.replace(/^(?:\.\/)+/, '').replace(/\/$/, '');
-      if (prefix && raw !== prefix.slice(0, -1) && !raw.startsWith(prefix)) { stream.resume(); next(); return; }
+      if (prefix && raw !== prefix.slice(0, -1) && !raw.startsWith(prefix)) { discard(); return; }
       if (header.type !== 'file' && header.type !== 'directory') throw new Error('Source archive links and special files are not supported.');
       const relative = prefix ? raw.slice(prefix.length) : raw;
-      if (!relative && header.type === 'directory') { stream.resume(); next(); return; }
+      if (!relative && header.type === 'directory') { discard(); return; }
       const name = safeName(relative);
-      if (header.type === 'directory' || name.split('/').some(skip)) { stream.resume(); next(); return; }
+      if (header.type === 'directory' || name.split('/').some(skip)) { discard(); return; }
       if (seen.has(name.toLowerCase())) throw new Error('The source archive contains the same file twice.');
       seen.add(name.toLowerCase());
+      if ((declared += header.size ?? 0) > limits.maxBytes) throw new ArchiveLimitError();
       const chunks: Buffer[] = [];
-      for await (const chunk of stream) chunks.push(chunk as Buffer);
-      files.set(name, Buffer.concat(chunks));
+      for await (const rawChunk of stream) {
+        const chunk = rawChunk as Buffer;
+        if ((retained += chunk.length) > limits.maxBytes) throw new ArchiveLimitError();
+        chunks.push(chunk);
+      }
+      files.set(name, chunks.length === 1 ? chunks[0] : Buffer.concat(chunks));
       next();
-    })().catch(error => archive.destroy(error)); });
-    archive.end(buffer);
+    })().catch(error => {
+      const ownFailure = !entryError && !archive.destroying && !archive.destroyed;
+      if (ownFailure) {
+        entryError = error;
+        archive.destroy(error as Error);
+      }
+      stream.on('error', () => undefined);
+      stream.destroy();
+    }).finally(() => {
+      pending.delete(task);
+    });
+    pending.add(task);
   });
+  try {
+    await pipeline(bounded.stream, archive);
+  } catch (error) {
+    if (entryError) throw entryError;
+    if (error instanceof ArchiveLimitError || bounded.state.exceeded) throw new ArchiveLimitError();
+    throw error;
+  } finally {
+    bounded.close();
+    while (pending.size) await Promise.all([...pending]);
+  }
   return files;
 }
 
-export async function extractSource(buffer: Buffer, root: string, zipOnly = false) {
-  if (buffer.subarray(0, 2).toString() === 'PK') return extractZip(buffer, root, false);
-  if (zipOnly) throw new Error('Overleaf did not return a source ZIP. Try a read-only sharing link or upload the ZIP.');
-  if (buffer[0] === 0x1f && buffer[1] === 0x8b) {
-    try { buffer = await promisify(gunzip)(buffer); }
-    catch { throw new Error('The source archive is damaged.'); }
-  }
-  const head = buffer.subarray(0, 300000).toString('utf8');
-  if (/^\s*(?:<!doctype\s+html|<html|<\?xml)|^%PDF-/i.test(head)) throw new Error('This link returned a web page or PDF, not LaTeX source. Use an arXiv paper link, an Overleaf sharing link, or a source archive download.');
-  // arXiv also serves single TeX submissions, with or without gzip.
-  if (!buffer.includes(0) && /\\(?:documentclass|documentstyle|begin\s*\{document\})/.test(head)) {
-    fs.writeFileSync(path.join(root, 'main.tex'), buffer, { flag: 'wx', mode: 0o600 }); return;
-  }
+async function extractTarToDir(input: NodeJS.ReadableStream, root: string, limits: ArchiveLimits) {
   const archive = tar.extract(), seen = new Set<string>();
-  await new Promise<void>((resolve, reject) => {
-    archive.on('error', reject); archive.on('finish', resolve);
-    archive.on('entry', (header, stream, next) => { void (async () => {
+  let count = 0, declared = 0, entryError: unknown = null;
+  const pending = new Set<Promise<void>>();
+  const actual = { bytes: 0, exceeded: false };
+  archive.on('entry', (header, stream, next) => {
+    const discard = () => { stream.on('error', () => undefined); stream.resume(); next(); };
+    if (entryError) { stream.on('error', () => undefined); stream.destroy(); return; }
+    let task!: Promise<void>;
+    task = (async () => {
+      if (++count > limits.maxFiles) throw new ArchiveLimitError();
       if (header.type !== 'file' && header.type !== 'directory') throw new Error('Source archive links and special files are not supported.');
       // Conventional tar exports prefix names with ./ and may include ./ itself.
       const raw = header.name.replace(/^(?:\.\/)+/, '').replace(/\/$/, '');
-      if (!raw && header.type === 'directory') { stream.resume(); next(); return; }
+      if (!raw && header.type === 'directory') { discard(); return; }
       const name = safeName(raw);
-      if (header.type === 'directory' || name.split('/').some(skip)) { stream.resume(); next(); return; }
+      if (header.type === 'directory' || name.split('/').some(skip)) { discard(); return; }
       if (seen.has(name.toLowerCase())) throw new Error('The source archive contains the same file twice.');
       seen.add(name.toLowerCase());
+      if ((declared += header.size ?? 0) > limits.maxBytes) throw new ArchiveLimitError();
       const target = path.join(root, name); fs.mkdirSync(path.dirname(target), { recursive: true });
-      await pipeline(stream, fs.createWriteStream(target, { flags: 'wx', mode: 0o600 })); next();
-    })().catch(error => archive.destroy(error)); });
-    archive.end(buffer);
+      await pipeline(Readable.from(boundedChunks(stream, limits.maxBytes, actual)), fs.createWriteStream(target, { flags: 'wx', mode: 0o600 }));
+      next();
+    })().catch(error => {
+      const ownFailure = !entryError && !archive.destroying && !archive.destroyed;
+      if (ownFailure) {
+        entryError = error;
+        archive.destroy(error as Error);
+      }
+      stream.on('error', () => undefined);
+      stream.destroy();
+    }).finally(() => {
+      pending.delete(task);
+    });
+    pending.add(task);
   });
+  try { await pipeline(input, archive); }
+  catch (error) {
+    if (entryError) throw entryError;
+    if (actual.exceeded) throw new ArchiveLimitError();
+    throw error;
+  } finally {
+    // Wait for any active file write stream to close its descriptor before callers clean up `root`.
+    while (pending.size) await Promise.all([...pending]);
+  }
+}
+
+export async function extractSource(buffer: Buffer, root: string, zipOnly = false, limits: ArchiveLimits = REMOTE_ARCHIVE_LIMITS) {
+  if (buffer.subarray(0, 2).toString() === 'PK') return extractZip(buffer, root, limits);
+  if (zipOnly) throw new Error('Overleaf did not return a source ZIP. Try a read-only sharing link or upload the ZIP.');
+  const bounded = openBoundedStream(buffer, limits.maxBytes);
+  const iter = bounded.stream[Symbol.asyncIterator]();
+  const closeIter = async () => {
+    bounded.close();
+    try { await iter.return?.(); } catch { /* Already closed or errored. */ }
+  };
+  try {
+    const headChunks: Buffer[] = [];
+    let headLen = 0, done = false;
+    while (headLen < SNIFF_BYTES) {
+      const next = await iter.next();
+      if (next.done) { done = true; break; }
+      const chunk = Buffer.isBuffer(next.value) ? next.value : Buffer.from(next.value);
+      headChunks.push(chunk);
+      headLen += chunk.length;
+    }
+    const headBuf = headChunks.length === 1 ? headChunks[0] : Buffer.concat(headChunks, headLen);
+    const sniff = headBuf.subarray(0, SNIFF_BYTES);
+    const head = sniff.toString('utf8');
+    if (/^\s*(?:<!doctype\s+html|<html|<\?xml)|^%PDF-/i.test(head)) {
+      await closeIter();
+      throw new Error('This link returned a web page or PDF, not LaTeX source. Use an arXiv paper link, an Overleaf sharing link, or a source archive download.');
+    }
+    // arXiv also serves single TeX submissions, with or without gzip.
+    if (!sniff.includes(0) && /\\(?:documentclass|documentstyle|begin\s*\{document\})/.test(head)) {
+      if (headBuf.subarray(SNIFF_BYTES).includes(0)) throw new Error('The source archive is damaged.');
+      const target = path.join(root, 'main.tex');
+      const singleTex = Readable.from((async function* () {
+        if (headBuf.length) yield headBuf;
+        if (!done) {
+          for await (const raw of { [Symbol.asyncIterator]: () => iter }) {
+            const chunk = Buffer.isBuffer(raw) ? raw : Buffer.from(raw);
+            if (chunk.includes(0)) throw new Error('The source archive is damaged.');
+            yield chunk;
+          }
+        }
+      })());
+      await pipeline(singleTex, fs.createWriteStream(target, { flags: 'wx', mode: 0o600 }));
+      return;
+    }
+    const tarInput = Readable.from((async function* () {
+      if (headBuf.length) yield headBuf;
+      if (!done) {
+        for await (const chunk of { [Symbol.asyncIterator]: () => iter }) yield chunk;
+      }
+    })());
+    await extractTarToDir(tarInput, root, limits);
+  } catch (error) {
+    await closeIter();
+    if (error instanceof ArchiveLimitError || bounded.state.exceeded) throw new ArchiveLimitError();
+    throw error;
+  } finally {
+    await closeIter();
+  }
 }
 
 export class PaperImports {

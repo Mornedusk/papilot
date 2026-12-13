@@ -298,6 +298,7 @@
   "Close comment": "Stäng kommentar",
   "Close note": "Stäng anteckning",
   "Close notes": "Stäng anteckningar",
+  "Close other tabs": "Stäng andra flikar",
   "Close preview": "Stäng förhandsgranskning",
   "Close search": "Stäng sökning",
   "Close suggestion": "Stäng förslag",
@@ -774,6 +775,7 @@
   "Keep latest wording and commit": "Behåll senaste formulering och checka in",
   "Keep on manuscript": "Behåll i manuskriptet",
   "Keep on the pen": "Behåll på pennan",
+  "Keep open": "Håll öppen",
   "Keep the latest wording in overlapping passages and save the other accepted changes.": "Behåll den senaste formuleringen i överlappande avsnitt och spara övriga godkända ändringar.",
   "Keep this document’s": "Behåll det här dokumentets",
   "Kept": "Behållen",
@@ -1189,6 +1191,7 @@
   "Press a key…": "Tryck på en tangent…",
   "Preview": "Förhandsgranska",
   "Preview unavailable": "Förhandsvisning saknas",
+  "Preview — double-click to keep open": "Förhandsgranskning — dubbelklicka för att hålla öppen",
   "Previous anchor": "Föregående ankare",
   "Previous change": "Föregående ändring",
   "Previous difference": "Föregående skillnad",
@@ -1632,6 +1635,7 @@
   "Syncing…": "Synkroniserar…",
   "System": "System",
   "System prompt": "Systemprompt",
+  "Tab actions for {label}": "Flikåtgärder för {label}",
   "Table": "Tabell",
   "Tables, figures, spacing, macros, formatting, and visual layout": "Tabeller, figurer, avstånd, makron, formatering och visuell layout",
   "Tag": "Etikett",
@@ -1692,6 +1696,7 @@
   "The review could not be loaded.": "Granskningen kunde inte läsas in.",
   "The review is taking longer than expected.": "Granskningen tar längre tid än väntat.",
   "The server returned an invalid response. Please try again.": "Servern returnerade ett ogiltigt svar. Försök igen.",
+  "The signed-in Papilot Connect account changed. Refresh and try again.": "Det inloggade Papilot Connect-kontot har ändrats. Uppdatera och försök igen.",
   "The skill must contain instructions.": "Färdigheten måste innehålla instruktioner.",
   "The staged macOS application could not be verified.": "Den förberedda macOS-appen kunde inte verifieras.",
   "The task needs conflict resolution before it can be applied. See the conversation.": "Uppgiftens konflikter måste lösas innan den kan tillämpas. Se konversationen.",
@@ -2181,6 +2186,5 @@
   "{words} words · {chars} chars": "{words} ord · {chars} tecken",
   "§{number} {title}": "§{number} {title}",
   "−{n} line": "−{n} rad",
-  "−{n} lines": "−{n} rader",
-  "The signed-in Papilot Connect account changed. Refresh and try again.": "Det inloggade Papilot Connect-kontot har ändrats. Uppdatera och försök igen."
+  "−{n} lines": "−{n} rader"
 }

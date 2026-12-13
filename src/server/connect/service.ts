@@ -4,9 +4,9 @@ import os from 'node:os';
 import { normalizeSecureRelayUrl, readConnectPublicConfig, type ConnectPublicConfig } from './config.ts';
 import {
   computeDpopJwkThumbprint,
+  createAndPersistEnvironmentIdentity,
   decodeRelayJwtUnverified,
   hasBoundedCloudProofLifetime,
-  loadOrCreateEnvironmentIdentity,
   normalizePem,
   normalizeRelayIssuer,
   RELAY_HEALTH_REQUEST_TYP,
@@ -22,9 +22,17 @@ import {
   verifyRelayJwt,
   type DpopPublicJwk,
   type EnvironmentIdentity,
+  type ReadEnvironmentIdentityResult,
 } from './crypto.ts';
 import { CloudflaredSupervisor, type TunnelRuntimeStatus, type TunnelSupervisor } from './cloudflared.ts';
-import { ConnectOAuthManager } from './oauth.ts';
+import { ConnectOAuthManager, type ConnectOAuthUser, type OAuthFileProbe } from './oauth.ts';
+import {
+  ConnectFilesystemError,
+  normalizeRelayKey,
+  preserveOrphanLinkBeforeIdentityRegen,
+  upsertPendingUnlink,
+  type LinkFileProbe,
+} from './pending-unlink.ts';
 import { normalizeRemoteHttpsBaseUrl, RemoteEnvironmentProxy } from './remote-proxy.ts';
 import { SettingsSyncService } from './settings-sync.ts';
 import type { ConnectSettingsSyncState } from '../../shared.ts';
@@ -87,6 +95,12 @@ export interface ConnectServiceOptions {
   store?: Store;
   getMemory?: () => Memory | null;
   skillLibrary?: SkillLibrary;
+  beforeOAuthPersist?: (user: ConnectOAuthUser) => Promise<void> | void;
+  commitOAuthPersist?: (user: ConnectOAuthUser, persistOAuth: () => void) => void;
+  preReadIdentity?: ReadEnvironmentIdentityResult;
+  preLinkProbe?: LinkFileProbe;
+  preOAuthProbe?: OAuthFileProbe;
+  initialLink?: PersistedConnectLink | null;
 }
 
 function platformOs(): 'darwin' | 'linux' | 'windows' | 'unknown' {
@@ -153,6 +167,7 @@ export class ConnectService {
   readonly oauth: ConnectOAuthManager;
   readonly sync: SettingsSyncService;
   readonly remoteProxy: RemoteEnvironmentProxy;
+  private readonly dataDir: string;
   private readonly tunnel: TunnelSupervisor;
   private readonly fetcher: typeof fetch;
   private readonly version: string;
@@ -439,9 +454,33 @@ export class ConnectService {
   }
 
   constructor(options: ConnectServiceOptions) {
-    this.identity = loadOrCreateEnvironmentIdentity(options.dataDir);
-    this.config = options.config ?? readConnectPublicConfig(process.env);
-    this.store = new ConnectStore(options.dataDir);
+    this.dataDir = options.dataDir;
+    const config = options.config ?? readConnectPublicConfig(process.env);
+    const prepared = preserveOrphanLinkBeforeIdentityRegen(options.dataDir, {
+      fallbackRelayUrl: config.relayUrl,
+      recordUnreadableAsPending: true,
+      preReadIdentity: options.preReadIdentity,
+      preLinkProbe: options.preLinkProbe,
+    });
+    if (prepared.identityIoError) {
+      throw new ConnectFilesystemError(`Could not read saved identity.json (${prepared.identityIoError}).`);
+    }
+    if (prepared.pendingWriteError) {
+      throw new ConnectFilesystemError(`Could not preserve pending Relay cleanup before regenerating identity.json (${prepared.pendingWriteError}).`);
+    }
+    if (prepared.clearError) {
+      throw new ConnectFilesystemError(`Could not clear orphaned link.json before regenerating identity.json (${prepared.clearError}).`);
+    }
+    if (prepared.unreadableLinkReason) {
+      throw new ConnectFilesystemError(`Could not read saved link.json before regenerating identity.json (${prepared.unreadableLinkReason}).`);
+    }
+    this.identity = prepared.identity ?? createAndPersistEnvironmentIdentity(options.dataDir);
+    this.config = config;
+    this.store = prepared.orphaned
+      ? new ConnectStore(options.dataDir, { initialLink: null })
+      : (options.initialLink !== undefined
+        ? new ConnectStore(options.dataDir, { initialLink: options.initialLink })
+        : new ConnectStore(options.dataDir));
     this.version = options.version;
     this.label = (options.label || options.env?.PAPILOT_CONNECT_LABEL || process.env.PAPILOT_CONNECT_LABEL || os.hostname() || 'Papilot').trim().slice(0, 64) || 'Papilot';
     this.getLocalOrigin = options.getLocalOrigin;
@@ -450,6 +489,9 @@ export class ConnectService {
     this.settingsGetMemory = options.getMemory ?? (() => null);
     this.settingsSkillLibrary = options.skillLibrary ?? null;
     this.oauth = new ConnectOAuthManager(options.dataDir, this.config, this.fetcher, {
+      ...(options.preOAuthProbe ? { preOAuthProbe: options.preOAuthProbe } : {}),
+      ...(options.beforeOAuthPersist ? { beforeAccountPersist: (user) => options.beforeOAuthPersist!(user) } : {}),
+      ...(options.commitOAuthPersist ? { commitAccountPersist: (user, persistOAuth) => options.commitOAuthPersist!(user, persistOAuth) } : {}),
       onSessionCleared: () => {
         this.accountTransitionGeneration += 1;
         this.linkGeneration += 1;
@@ -819,7 +861,59 @@ export class ConnectService {
       const committedGeneration = ++this.linkGeneration;
       this.clearBootRetryTimer();
       this.store.revokeAllSessions();
-      this.store.saveLink(persisted);
+      const previousLinkBeforeSave = this.store.getLink();
+      try {
+        this.store.saveLink(persisted);
+      } catch (saveError) {
+        // Compensate the newly provisioned Relay allocation immediately if local persistence fails
+        // so tunnel quota is never leaked without a cleanup record.
+        const deleted = await this.deleteRelayEnvironmentLink(relayUrl, clerkToken);
+        if (deleted.ok) {
+          // If compensating DELETE also removed a previously linked same-Relay environment,
+          // reconcile local link state so the deleted link is not left marked active.
+          if (
+            previousLinkBeforeSave
+            && !previousLinkBeforeSave.revoked
+            && normalizeRelayKey(previousLinkBeforeSave.relayUrl) === normalizeRelayKey(relayUrl)
+          ) {
+            try {
+              this.store.clearLink();
+            } catch {
+              try {
+                // clearLink() cleared in-memory linkCache before rmSync threw; persist revoked:true
+                // directly from previousLinkBeforeSave so disk status no longer reports linked:true.
+                this.store.saveLink({ ...previousLinkBeforeSave, revoked: true });
+              } catch {
+                // In-memory linkCache remains cleared.
+              }
+            }
+            await this.tunnel.applyConfig(null).catch(() => undefined);
+          }
+        } else {
+          this.pendingRelayUnlinks.set(cloudUserId, {
+            relayUrl,
+            cloudUserId,
+            environmentId: this.identity.environmentId,
+            error: deleted.error,
+          });
+          try {
+            upsertPendingUnlink(this.dataDir, {
+              environmentId: this.identity.environmentId,
+              relayUrl,
+              cloudUserId,
+              reason: deleted.error.message,
+              recordedAt: new Date().toISOString(),
+            });
+          } catch (pendingError) {
+            const saveMsg = saveError instanceof Error ? saveError.message : String(saveError);
+            const pendingMsg = pendingError instanceof Error ? pendingError.message : String(pendingError);
+            throw new ConnectFilesystemError(
+              `${saveMsg} Remote Relay cleanup also failed (${deleted.error.message}) and could not be recorded to pending-unlink.json (${pendingMsg}); remove environment ${this.identity.environmentId} manually in Papilot Connect.`,
+            );
+          }
+        }
+        throw saveError;
+      }
       await this.tunnel.applyConfig(persisted.endpointRuntime);
       if (!this.closed && this.linkGeneration === committedGeneration && persisted.endpointRuntime?.providerKind === 'cloudflare_tunnel' && persisted.endpointRuntime.tunnelId) {
         void this.registerManagedTunnelRecovery().catch(() => undefined);
@@ -1802,6 +1896,8 @@ export class ConnectService {
     this.accountTransitionGeneration += 1;
     this.linkGeneration += 1;
     this.clearBootRetryTimer();
+    this.oauth.invalidateInFlight();
+    this.sync.invalidateInFlight();
     for (const timer of this.signOutHolds.values()) clearTimeout(timer);
     this.signOutHolds.clear();
     this.remoteAuthFlows.clear();
