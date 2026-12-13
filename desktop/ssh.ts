@@ -187,7 +187,9 @@ function readReady(child: ChildProcessWithoutNullStreams, host: string, port: nu
 export type SshReconnectOptions = {
   signal?: AbortSignal;
   progress?: (text: string) => void;
+  whenUploading?: () => void;
   throwOnError?: boolean;
+  allowInstall?: boolean;
 };
 
 export async function startSsh(options: { host: string; assets: string; port: number; log: string; signal: AbortSignal;
@@ -206,7 +208,7 @@ export async function startSsh(options: { host: string; assets: string; port: nu
   let child: ChildProcessWithoutNullStreams | undefined;
   let target: SshTarget | undefined;
   let workspace = '';
-  async function attach(initial = false, callerSignal?: AbortSignal, progress?: (text: string) => void) {
+  async function attach(initial = false, callerSignal?: AbortSignal, progress?: (text: string) => void, whenUploading?: () => void) {
     const pipe = '/tmp/papilot-' + randomBytes(16).toString('hex');
     const port = await forwardedPort();
     const outerSignal = callerSignal ? AbortSignal.any([signal, callerSignal]) : signal;
@@ -226,9 +228,9 @@ export async function startSsh(options: { host: string; assets: string; port: nu
       const closed = new Promise<void>(resolve => tunnel!.once('close', () => resolve()));
       const pending = await readReady(tunnel, options.host, port, attemptSignal, initial ? archive.file : undefined, text => {
         if (!log.writableEnded) log.write(text);
-        if (initial) options.progress?.(text);
-        else progress?.(text);
-      }, text => { tail = text; }, options.whenUploading);
+        if (progress) progress(text);
+        else if (initial) options.progress?.(text);
+      }, text => { tail = text; }, whenUploading ?? (initial ? options.whenUploading : undefined));
       try { await verifySshTarget(pending, AbortSignal.any([outerSignal, AbortSignal.timeout(5000)])); }
       catch (error) {
         outerSignal.throwIfAborted();
@@ -259,19 +261,24 @@ export async function startSsh(options: { host: string; assets: string; port: nu
   let instance = '';
   let paused = false;
   let attaching: Promise<{ ok: true } | { ok: false; error: unknown }> | undefined;
+  let attachingAllowInstall = false;
   let activeAttempt: AbortController | undefined;
   const progressListeners = new Set<(text: string) => void>();
+  const uploadListeners = new Set<() => void>();
   let sleepAbort: AbortController | undefined;
   let wakePaused: (() => void) | undefined;
-  async function attemptAttach(): Promise<{ ok: true } | { ok: false; error: unknown }> {
+  async function attemptAttach(allowInstall = false): Promise<{ ok: true } | { ok: false; error: unknown }> {
     if (signal.aborted) return { ok: false, error: signal.reason ?? new Error(`The SSH connection to ${options.host} closed.`) };
     if (target) return { ok: true };
     if (attaching) return attaching;
     const attempt = activeAttempt = new AbortController();
+    attachingAllowInstall = allowInstall;
     attaching = (async () => {
       try {
-        const next = await attach(false, attempt.signal, text => {
+        const next = await attach(allowInstall, attempt.signal, text => {
           for (const listener of progressListeners) listener(text);
+        }, () => {
+          for (const listener of uploadListeners) listener();
         });
         connection = next;
         const replaced = next.instance !== instance;
@@ -288,6 +295,7 @@ export async function startSsh(options: { host: string; assets: string; port: nu
       } finally {
         if (activeAttempt === attempt) activeAttempt = undefined;
         attaching = undefined;
+        attachingAllowInstall = false;
       }
     })();
     return attaching;
@@ -303,16 +311,23 @@ export async function startSsh(options: { host: string; assets: string; port: nu
       if (reconnectOptions?.throwOnError) throw callerSignal.reason;
       return false;
     }
+    const allowInstall = Boolean(reconnectOptions?.allowInstall);
     const wasPaused = paused;
     const onAbort = () => activeAttempt?.abort(callerSignal!.reason);
     callerSignal?.addEventListener('abort', onAbort, { once: true });
     if (reconnectOptions?.progress) progressListeners.add(reconnectOptions.progress);
+    if (reconnectOptions?.whenUploading) uploadListeners.add(reconnectOptions.whenUploading);
     let result: { ok: true } | { ok: false; error: unknown };
     try {
-      result = await attemptAttach();
+      const coalescedWithoutInstall = allowInstall && Boolean(attaching) && !attachingAllowInstall;
+      result = await attemptAttach(allowInstall);
+      if (!result.ok && coalescedWithoutInstall && !signal.aborted && !callerSignal?.aborted && !(result.error instanceof SshAuthenticationCancelled)) {
+        result = await attemptAttach(true);
+      }
     } finally {
       callerSignal?.removeEventListener('abort', onAbort);
       if (reconnectOptions?.progress) progressListeners.delete(reconnectOptions.progress);
+      if (reconnectOptions?.whenUploading) uploadListeners.delete(reconnectOptions.whenUploading);
     }
     if (result.ok) {
       paused = false;
@@ -378,12 +393,14 @@ export async function reconnectExistingSsh(options: {
   target: Extract<Environment, { kind: 'ssh' }>;
   signal: AbortSignal;
   progress?: (text: string) => void;
+  whenUploading?: () => void;
+  allowInstall?: boolean;
 }): Promise<'not-applicable' | 'connected' | 'reconnected'> {
-  const { currentEnvironment, currentOrigin, remote, target, signal, progress } = options;
+  const { currentEnvironment, currentOrigin, remote, target, signal, progress, whenUploading, allowInstall = true } = options;
   if (!remote || currentEnvironment.kind !== 'ssh' || currentEnvironment.host !== target.host || currentOrigin !== remote.origin) {
     return 'not-applicable';
   }
   if (remote.connected()) return 'connected';
-  await remote.reconnect({ signal, progress, throwOnError: true });
+  await remote.reconnect({ signal, progress, whenUploading, throwOnError: true, allowInstall });
   return 'reconnected';
 }

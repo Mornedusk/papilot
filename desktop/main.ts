@@ -532,6 +532,8 @@ else {
           target: value,
           signal,
           progress: request?.progress,
+          whenUploading: request?.whenUploading,
+          allowInstall: true,
         });
         if (reused !== 'not-applicable') {
           openingRemote = false;

@@ -555,3 +555,205 @@ test('chooser reconnect for the same disconnected SSH host preserves the session
   assert.equal(session.connected(), true);
   assert.equal(reconnectedEvents.length, 2);
 });
+
+test('same-host chooser reconnect allows runtime reinstall while automatic and Retry reconnect do not', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'papilot-ssh-reinstall-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const assets = path.join(dir, 'assets');
+  fs.mkdirSync(assets, { recursive: true });
+  const archive = path.join(assets, 'server.tgz');
+  const archiveBody = 'fixture-reinstall-archive';
+  fs.writeFileSync(archive, archiveBody);
+  const checksum = createHash('sha256').update(archiveBody).digest('hex');
+  fs.writeFileSync(path.join(assets, 'manifest.json'), JSON.stringify({ build: 'a'.repeat(64), checksum }));
+
+  const workspace = '11111111-1111-4111-8111-111111111111';
+  const instance1 = '22222222-2222-4222-8222-222222222222';
+  const instance2 = '33333333-3333-4333-8333-333333333333';
+  const token1 = 'b'.repeat(64);
+  const token2 = 'c'.repeat(64);
+
+  const makeBackend = async (instance: string, token: string, csrf: string) => {
+    const server = http.createServer((req, res) => {
+      if (req.headers[SSH_TOKEN] !== token) { res.writeHead(403).end(); return; }
+      if (req.url === '/api/health') { res.end(JSON.stringify({ name: 'Papilot', desktopInstance: instance })); return; }
+      if (req.url === '/api/state') { res.end(JSON.stringify({ csrf, instance })); return; }
+      res.writeHead(404).end();
+    });
+    const port = await listenLoopback(server, 0);
+    t.after(() => { server.close(); server.closeAllConnections(); });
+    return port;
+  };
+  const backend1Port = await makeBackend(instance1, token1, 'csrf-1');
+  const backend2Port = await makeBackend(instance2, token2, 'csrf-2');
+
+  const fakeTunnelScript = path.join(dir, 'fake-tunnel.mjs');
+  fs.writeFileSync(fakeTunnelScript, `
+    import net from 'node:net';
+    const [forwardPort, targetPort, token, instance, workspace, mode, runtimeRemoved, expectedSize, delayFailMs] = process.argv.slice(2);
+    if (runtimeRemoved === '1') {
+      if (mode !== 'open') {
+        if (Number(delayFailMs) > 0) await new Promise(resolve => setTimeout(resolve, Number(delayFailMs)));
+        process.stderr.write('Reconnect from the environment chooser to prepare this SSH host again.\\n');
+        process.exit(1);
+      }
+      process.stdout.write('\\nPAPILOT_SSH_UPLOAD\\n');
+      const chunks = [];
+      let received = 0;
+      const needed = Number(expectedSize);
+      await new Promise((resolve, reject) => {
+        process.stdin.on('data', chunk => {
+          chunks.push(chunk);
+          received += chunk.length;
+          if (received >= needed) resolve();
+        });
+        process.stdin.once('error', reject);
+      });
+      const uploaded = Buffer.concat(chunks).subarray(0, needed).toString('utf8');
+      if (uploaded !== ${JSON.stringify(archiveBody)}) {
+        process.stderr.write('The Papilot server upload did not match its checksum. Try connecting again.\\n');
+        process.exit(1);
+      }
+      process.stderr.write('Reinstalled remote runtime.\\n');
+    }
+    const relay = net.createServer(client => {
+      const upstream = net.connect(Number(targetPort), '127.0.0.1');
+      client.pipe(upstream).pipe(client);
+      client.on('error', () => upstream.destroy());
+      upstream.on('error', () => client.destroy());
+    });
+    relay.listen(Number(forwardPort), '127.0.0.1', () => {
+      process.stdout.write('\\nPAPILOT_SSH_READY:' + JSON.stringify({
+        port: Number(targetPort), token, instance, workspace,
+      }) + '\\n');
+    });
+    process.stdin.resume();
+    process.on('SIGTERM', () => { relay.close(); process.exit(0); });
+  `);
+
+  let activeTunnel: ReturnType<typeof spawn> | undefined;
+  let runtimeRemoved = false;
+  let delayNextReconnectFailMs = 0;
+  let initialUploadCount = 0;
+  const initialProgress: string[] = [];
+  const modes: string[] = [];
+  const reconnectedEvents: Array<{ replaced: boolean }> = [];
+  const abort = new AbortController();
+
+  const session = await startSsh({
+    host: 'lab',
+    assets,
+    port: 0,
+    log: path.join(dir, 'ssh.log'),
+    signal: abort.signal,
+    reconnectDelayMs: 60,
+    progress: text => initialProgress.push(text),
+    whenUploading: () => { initialUploadCount++; },
+    reconnected: info => reconnectedEvents.push(info),
+    open: (_host, _script, args, forward) => {
+      const mode = args[2] ?? '';
+      modes.push(mode);
+      const forwardedPort = String(forward?.split(':')[1] || '0');
+      const useSecond = runtimeRemoved && mode === 'open';
+      const targetPort = String(useSecond ? backend2Port : backend1Port);
+      const token = useSecond ? token2 : token1;
+      const instance = useSecond ? instance2 : instance1;
+      const failDelay = runtimeRemoved && mode !== 'open' ? delayNextReconnectFailMs : 0;
+      delayNextReconnectFailMs = 0;
+      const child = spawn(process.execPath, [
+        fakeTunnelScript,
+        forwardedPort,
+        targetPort,
+        token,
+        instance,
+        workspace,
+        mode,
+        runtimeRemoved ? '1' : '0',
+        String(Buffer.byteLength(archiveBody)),
+        String(failDelay),
+      ], { stdio: ['pipe', 'pipe', 'pipe'] });
+      activeTunnel = child;
+      return child;
+    },
+  });
+  t.after(() => session.stop());
+
+  const headers = { [DESKTOP_TOKEN]: session.key };
+  const initialOrigin = session.origin;
+  const env = { kind: 'ssh' as const, host: 'lab' };
+  assert.deepEqual(modes, ['open']);
+  initialProgress.length = 0;
+
+  // Drop the tunnel and simulate removal of the remote runtime folder.
+  runtimeRemoved = true;
+  activeTunnel!.kill('SIGTERM');
+  const waitUntil = async (predicate: () => boolean, timeoutMs = 4000) => {
+    const deadline = Date.now() + timeoutMs;
+    while (!predicate()) {
+      if (Date.now() > deadline) throw new Error('Timed out waiting for condition.');
+      await delay(20);
+    }
+  };
+
+  // Automatic reconnect runs with allowInstall: false ('reconnect') and stays disconnected.
+  await waitUntil(() => modes.length >= 2);
+  assert.equal(modes[1], 'reconnect');
+  assert.equal(session.connected(), false);
+
+  // Manual Retry connection (session.reconnect() without allowInstall) also keeps allowInstall: false.
+  assert.equal(await session.reconnect(), false);
+  assert.ok(modes.slice(1).every(mode => mode === 'reconnect'), 'automatic and Retry reconnect must never run open/install');
+  assert.equal(session.connected(), false);
+  assert.equal(initialUploadCount, 0);
+
+  // Same-host chooser reconnect passes allowInstall: true ('open'), uploads and reinstalls in place.
+  const chooserProgress: string[] = [];
+  let chooserUploads = 0;
+  assert.equal(
+    await reconnectExistingSsh({
+      currentEnvironment: env,
+      currentOrigin: initialOrigin,
+      remote: session,
+      target: env,
+      signal: new AbortController().signal,
+      progress: text => chooserProgress.push(text),
+      whenUploading: () => { chooserUploads++; },
+      allowInstall: true,
+    }),
+    'reconnected',
+  );
+  assert.equal(modes.at(-1), 'open');
+  assert.equal(chooserUploads, 1, 'chooser reconnect must notify whenUploading for reinstall');
+  assert.equal(initialUploadCount, 0, 'chooser reconnect must not notify stale initial whenUploading');
+  assert.ok(chooserProgress.some(text => text.includes('Reinstalled remote runtime.')), 'chooser reconnect must stream progress to the chooser');
+  assert.equal(initialProgress.length, 0, 'chooser reconnect must not stream progress to stale initial progress listener');
+  assert.equal(session.origin, initialOrigin);
+  assert.equal(session.connected(), true);
+  assert.deepEqual(reconnectedEvents, [{ replaced: true }]);
+  const recovered = await fetch(initialOrigin + '/api/state', { headers });
+  assert.equal(recovered.status, 200);
+  assert.deepEqual(await recovered.json(), { csrf: 'csrf-2', instance: instance2 });
+
+  // Even when a background allowInstall: false reconnect is already in flight, chooser reconnect upgrades to allowInstall: true.
+  const countBeforeCoalesce = modes.length;
+  delayNextReconnectFailMs = 120;
+  activeTunnel!.kill('SIGTERM');
+  await waitUntil(() => modes.length > countBeforeCoalesce);
+  assert.equal(modes.at(-1), 'reconnect');
+  let coalescedUploads = 0;
+  assert.equal(
+    await reconnectExistingSsh({
+      currentEnvironment: env,
+      currentOrigin: initialOrigin,
+      remote: session,
+      target: env,
+      signal: new AbortController().signal,
+      whenUploading: () => { coalescedUploads++; },
+      allowInstall: true,
+    }),
+    'reconnected',
+  );
+  assert.equal(modes.at(-1), 'open');
+  assert.equal(coalescedUploads, 1);
+  assert.equal(session.connected(), true);
+});
