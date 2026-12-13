@@ -57,8 +57,7 @@ export function documentFiles(root: string) {
   }
   return files.sort();
 }
-export function existingDocument(root: string, file: unknown): file is string {
-  if (typeof file !== 'string' || !DOCUMENT.test(file)) return false;
+function existingRegularFile(root: string, file: string): boolean {
   try {
     safeName(file);
     let current = root;
@@ -68,6 +67,14 @@ export function existingDocument(root: string, file: unknown): file is string {
     }
     return fs.statSync(current).isFile();
   } catch { return false; }
+}
+export function existingDocument(root: string, file: unknown): file is string {
+  return typeof file === 'string' && DOCUMENT.test(file) && existingRegularFile(root, file);
+}
+/** An existing TeX, Typst or Markdown source document inside `root` (without
+ *  following symlinks). Folder auto-detection still uses `existingDocument`. */
+export function existingSourceDocument(root: string, file: unknown): file is string {
+  return typeof file === 'string' && (DOCUMENT.test(file) || MARKDOWN_FILE.test(file)) && existingRegularFile(root, file);
 }
 function sourceHead(file: string) {
   const fd = fs.openSync(file, 'r');

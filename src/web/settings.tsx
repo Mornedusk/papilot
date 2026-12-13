@@ -6,7 +6,7 @@ import { ChipSelect } from './chip-select.tsx';
 import { keepDialogFocus } from './focus.ts';
 import { LANGUAGES, browserLanguage, errorText, setLanguage, t, useLanguage, type LanguageChoice } from './i18n.ts';
 import { NotificationSettings } from './notification-settings.tsx';
-import { browserStorage } from './storage.ts';
+import { browserStorage, storageKey } from './storage.ts';
 import { loadIndirectChanges, saveIndirectChanges, useIndirectChanges } from './effect-preferences.ts';
 import { loadNoteAlternatives } from './note-option-preferences.ts';
 import { NoteOptionSettings } from './note-option-settings.tsx';
@@ -20,12 +20,11 @@ import { AppearanceSettings, type AppearanceSettingsProps } from './appearance-s
 import { ShortcutSettings } from './shortcut-settings.tsx';
 import { QuickNoteSettings } from './quick-note-settings.tsx';
 import { AboutSettings, LicenseSettings } from './about-settings.tsx';
-import info from 'virtual:papilot-info';
 import { DiagnosticsSettings, type DiagnosticsSettingsProps } from './diagnostics-settings.tsx';
 import { ToolRequirement, type RequirementsState } from './system-requirements.tsx';
 import { LatexSettings } from './latex-settings.tsx';
 import { ExperimentSettings } from './experiment-settings.tsx';
-import { UpdateSettings, versionLabel, type UpdateApi } from './update-notice.tsx';
+import { UpdateSettings, type UpdateApi } from './update-notice.tsx';
 import { SkillLibraryPanel, type SkillLibraryControls, type SkillLibraryOptions } from './skill-library.tsx';
 import { MemorySettings, type MemorySettingsOptions } from './memory-settings.tsx';
 import type { CollaborationSettingsProps } from './collaboration-settings.tsx';
@@ -34,17 +33,20 @@ import { ModelDefaultSettings, type ModelDefaultSettingsProps } from './model-de
 import { ActivitySettings, type LoadActivity } from './activity-settings.tsx';
 import { OverleafAccounts } from './overleaf.tsx';
 import { ZoteroSettings, type ZoteroApi } from './zotero-settings.tsx';
+import { ConnectSettings, type ConnectApi } from './connect/connect-settings.tsx';
+import { AccountSettingsPage } from './connect/account-panel.tsx';
+import { useConnectAuth } from './connect/provider.tsx';
 import { initialsFor } from './host-account-menu.tsx';
-import type { HostChrome, OverleafState } from '../shared.ts';
+import type { ConnectState, HostChrome, OverleafState } from '../shared.ts';
 
-type SettingsPage = 'general' | 'appearance' | 'notifications' | 'review' | 'quickNotes' | 'shortcuts' | 'statistics' | 'about' | 'licenses' | 'agents' | 'git' | 'latex' | 'skills' | 'memory' | 'updates' | 'overleaf' | 'zotero' | 'experiments';
-export type SettingsInitialPage = 'general' | 'shortcuts' | 'quickNotes' | 'statistics' | 'git' | 'git-conflicts' | 'latex' | 'agents' | 'memory' | 'updates';
+type SettingsPage = 'general' | 'connect' | 'connect-account' | 'appearance' | 'notifications' | 'review' | 'quickNotes' | 'shortcuts' | 'statistics' | 'about' | 'licenses' | 'agents' | 'git' | 'latex' | 'skills' | 'memory' | 'updates' | 'overleaf' | 'zotero' | 'experiments';
+export type SettingsInitialPage = 'general' | 'connect' | 'shortcuts' | 'quickNotes' | 'statistics' | 'git' | 'git-conflicts' | 'latex' | 'agents' | 'memory' | 'updates';
 type SettingsEntry = { page: SettingsPage; label: string; icon: string; keywords?: string };
 
 // Shared with the review page's bibliography checks.
 const REFERENCE_CHECKS = 'papilot:review:references';
 
-export function SettingsDialog({ theme, onTheme, resolved, appearance, onAppearance, onClose, diagnostics, requirements, skills, activity, updates, modelDefaults, workflow, chatgptPro, overleaf, zotero, commitWriter, conflictWriter, refreshUsage, memory, host, singleAgent = false, initialPage = 'general', initialPageSeq = 0 }: AppearanceSettingsProps & { onClose: () => void; diagnostics?: DiagnosticsSettingsProps; requirements?: { state: RequirementsState; online: boolean }; skills?: SkillLibraryOptions; activity?: LoadActivity; memory?: MemorySettingsOptions; updates?: UpdateApi; modelDefaults: ModelDefaultSettingsProps; commitWriter?: CommitMessageChoice; conflictWriter: CommitMessageChoice; refreshUsage?: RefreshUsage; workflow?: CollaborationSettingsProps; chatgptPro?: ChatgptProSettingsProps; overleaf?: { api: UpdateApi; state: OverleafState | undefined }; zotero?: ZoteroApi; host?: HostChrome; singleAgent?: boolean; initialPage?: SettingsInitialPage; initialPageSeq?: number }) {
+export function SettingsDialog({ theme, onTheme, resolved, appearance, onAppearance, onClose, diagnostics, requirements, skills, activity, updates, modelDefaults, workflow, chatgptPro, overleaf, zotero, connect, commitWriter, conflictWriter, refreshUsage, memory, host, singleAgent = false, initialPage = 'general', initialPageSeq = 0 }: AppearanceSettingsProps & { onClose: () => void; diagnostics?: DiagnosticsSettingsProps; requirements?: { state: RequirementsState; online: boolean }; skills?: SkillLibraryOptions; activity?: LoadActivity; memory?: MemorySettingsOptions; updates?: UpdateApi; modelDefaults: ModelDefaultSettingsProps; commitWriter?: CommitMessageChoice; conflictWriter: CommitMessageChoice; refreshUsage?: RefreshUsage; workflow?: CollaborationSettingsProps; chatgptPro?: ChatgptProSettingsProps; overleaf?: { api: UpdateApi; state: OverleafState | undefined }; zotero?: ZoteroApi; connect?: { state: ConnectState; api: ConnectApi; onChanged: () => Promise<void> }; host?: HostChrome; singleAgent?: boolean; initialPage?: SettingsInitialPage; initialPageSeq?: number }) {
   const hosted = Boolean(host);
   const dialog = useRef<HTMLDialogElement>(null);
   const skillControls = useRef<SkillLibraryControls>(null);
@@ -69,6 +71,14 @@ export function SettingsDialog({ theme, onTheme, resolved, appearance, onAppeara
   useEffect(() => { if (window.papilotDesktop?.platform === 'win32') void window.papilotDesktop.environment?.().then(setEnvironment); }, []);
   const [checkReferences, setCheckReferences] = useState(() => browserStorage.getItem(REFERENCE_CHECKS) !== 'off');
   useEffect(() => {
+    const syncReferences = (event: StorageEvent) => {
+      if (event.key !== null && event.key !== storageKey(REFERENCE_CHECKS)) return;
+      setCheckReferences(browserStorage.getItem(REFERENCE_CHECKS) !== 'off');
+    };
+    window.addEventListener('storage', syncReferences);
+    return () => window.removeEventListener('storage', syncReferences);
+  }, []);
+  useEffect(() => {
     const opener = document.activeElement as HTMLElement | null;
     const element = dialog.current!;
     element.showModal();
@@ -82,6 +92,8 @@ export function SettingsDialog({ theme, onTheme, resolved, appearance, onAppeara
     : undefined;
   const hostUsageTone = hostUsagePct !== undefined && hostUsagePct >= 95 ? 'danger' : hostUsagePct !== undefined && hostUsagePct >= 80 ? 'warn' : undefined;
   const showHostAccount = Boolean(host && (hasHostUser || host.accountUrl || host.billingUrl || host.logoutUrl));
+  const showConnectEntry = Boolean(connect && !hosted);
+  const connectAuth = useConnectAuth();
   const showAgentsPage = Boolean(diagnostics && !(hosted && singleAgent));
   const showLatexPage = Boolean(diagnostics && !hosted);
   const showUpdatesPage = Boolean(updates && !hosted);
@@ -116,7 +128,7 @@ export function SettingsDialog({ theme, onTheme, resolved, appearance, onAppeara
     ] },
   ];
   const allEntries = groups.flatMap(group => group.entries);
-  const resolvedPage: SettingsPage = page === 'licenses' || allEntries.some(entry => entry.page === page) ? page : 'general';
+  const resolvedPage: SettingsPage = page === 'licenses' || ((page === 'connect' || page === 'connect-account') && showConnectEntry) || allEntries.some(entry => entry.page === page) ? page : 'general';
   useEffect(() => {
     const element = dialog.current!;
     element.querySelector('.settings-content')!.scrollTop = 0;
@@ -140,8 +152,13 @@ export function SettingsDialog({ theme, onTheme, resolved, appearance, onAppeara
   }
   const browserName = LANGUAGES.find(item => item.id === browserLanguage())!.name;
   const close = () => { if (resolvedPage === 'skills') skillControls.current?.cancel(); else navigate(onClose); };
-  const title = resolvedPage === 'licenses' ? t('Third-party licenses') : allEntries.find(entry => entry.page === resolvedPage)!.label;
+  const title = resolvedPage === 'licenses' ? t('Third-party licenses') : resolvedPage === 'connect-account' ? t('Account') : resolvedPage === 'connect' ? t('Papilot Connect') : allEntries.find(entry => entry.page === resolvedPage)!.label;
   const search = query.trim().toLocaleLowerCase();
+  const connectUser = connectAuth.signedIn ? connectAuth.user : null;
+  const connectDisplayName = connectUser?.name || connectUser?.email || t('Papilot Connect');
+  const connectOnline = Boolean(connect?.state.linked && connect.state.tunnel.state === 'connected');
+  const connectSearchText = `${t('Papilot Connect')} ${t('Account')} ${t('Sign in')} ${t('Settings Sync')} ${t('Remote access')} ${connectUser?.name || ''} ${connectUser?.email || ''} Cloudflare Tunnel Clerk`.toLocaleLowerCase();
+  const showConnectNav = showConnectEntry && (!search || connectSearchText.includes(search));
   const visibleGroups = groups.map(group => ({ ...group, entries: group.entries.filter(entry => `${group.label} ${entry.label} ${entry.keywords || ''}`.toLocaleLowerCase().includes(search)) })).filter(group => group.entries.length);
   return <dialog ref={dialog} className="modal-backdrop" aria-label={resolvedPage === 'general' ? t('Settings') : title} onKeyDown={keepDialogFocus} onCancel={event => { event.preventDefault(); close(); }} onClick={event => { if (event.target === event.currentTarget) close(); }}>
     <section className={'modal settings-dialog' + (showCategories ? ' settings-browse' : '')}>
@@ -156,16 +173,34 @@ export function SettingsDialog({ theme, onTheme, resolved, appearance, onAppeara
               {entry.page === 'about' ? <PapilotMark size={18}/> : (entry.page === 'latex' || entry.page === 'git' || entry.page === 'overleaf' || entry.page === 'zotero') ? <BrandIcon name={entry.page} size={18}/> : <Icon name={entry.icon} size={18}/>}<span>{entry.label}</span>
             </button>)}
           </section>)}
-          {!visibleGroups.length && <p className="settings-search-empty">{t('No matching settings')}</p>}
+          {!showConnectNav && !visibleGroups.length && <p className="settings-search-empty">{t('No matching settings')}</p>}
         </nav>
-        {!hosted && <div className="settings-sidebar-bottom">
-          <footer className="settings-footer"><span>Papilot · v{versionLabel(info.version)}</span><a href={info.repository} target="_blank" rel="noopener noreferrer" aria-label={`GitHub · ${t('Opens in a new tab')}`}><Icon name="github" size={16}/></a></footer>
+        {showConnectNav && <div className="settings-sidebar-bottom">
+          <div className="settings-connect-wrap">
+            <button type="button" className="settings-category settings-connect-entry" data-settings-page="connect" aria-current={resolvedPage === 'connect' || resolvedPage === 'connect-account' ? 'page' : undefined} onClick={() => goTo('connect')}>
+              {connectUser ? (
+                connectUser.imageUrl
+                  ? <img className="settings-connect-avatar" src={connectUser.imageUrl} alt="" />
+                  : <span className="settings-connect-avatar" aria-hidden="true">{initialsFor(connectUser.name, connectUser.email)}</span>
+              ) : (
+                <span className="settings-connect-avatar is-signed-out" aria-hidden="true"><Icon name="cloud" size={15}/></span>
+              )}
+              <span className="settings-connect-meta">
+                <span className="settings-connect-name">{connectDisplayName}</span>
+                <span className="settings-connect-sub">
+                  {connectOnline && <span className="settings-connect-dot" aria-hidden="true"/>}
+                  <span>{connectUser ? t('Papilot Connect') : connect?.state.enabled ? t('Sign in') : t('Account')}</span>
+                </span>
+              </span>
+            </button>
+          </div>
         </div>}
       </aside>
       <div className={`settings-content settings-content-${resolvedPage}`}>
         <header className="settings-content-header">
-          <button type="button" className="settings-back settings-mobile-back" onClick={browseCategories}><Icon name="chevronLeft" size={14}/>{t('Settings')}</button>
+          {resolvedPage !== 'connect-account' && <button type="button" className="settings-back settings-mobile-back" onClick={browseCategories}><Icon name="chevronLeft" size={14}/>{t('Settings')}</button>}
           {resolvedPage === 'licenses' && <button type="button" className="settings-back" onClick={() => goTo('about')}><Icon name="chevronLeft" size={14}/>{t('About Papilot')}</button>}
+          {resolvedPage === 'connect-account' && <button type="button" className="settings-back" onClick={() => goTo('connect')}><Icon name="chevronLeft" size={14}/>{t('Papilot Connect')}</button>}
           <h2 id="settings-title" tabIndex={-1}>{(resolvedPage === 'latex' || resolvedPage === 'git' || resolvedPage === 'overleaf' || resolvedPage === 'zotero') && <BrandIcon name={resolvedPage} size={30}/>}{title}</h2>
         </header>
         {resolvedPage === 'general' && <div className="settings-page">
@@ -205,6 +240,8 @@ export function SettingsDialog({ theme, onTheme, resolved, appearance, onAppeara
             </div>}
           </section>
         </div>}
+        {resolvedPage === 'connect' && connect && !hosted && <ConnectSettings connect={connect.state} api={connect.api} onChanged={connect.onChanged} onOpenAccount={() => goTo('connect-account')}/>}
+        {resolvedPage === 'connect-account' && connect && !hosted && <AccountSettingsPage connect={connect.state} api={connect.api} onChanged={connect.onChanged} onBack={() => goTo('connect')}/>}
         {resolvedPage === 'appearance' && <AppearanceSettings theme={theme} onTheme={onTheme} resolved={resolved} appearance={appearance} onAppearance={onAppearance}/>}
         {resolvedPage === 'review' && <section className="settings-card">
           <NoteOptionSettings/>

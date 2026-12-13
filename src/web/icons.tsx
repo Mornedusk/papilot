@@ -70,6 +70,7 @@ const paths: Record<string, React.ReactNode> & Record<SkillIcon, React.ReactNode
   commit: <><circle cx="12" cy="12" r="3"/><path d="M3 12h6m6 0h6"/></>,
   // Source control, after an editor's: discard, a remote branch, fetch, pull and push.
   cloud: <path d="M17.5 19H7a5 5 0 1 1 1.1-9.9A6 6 0 0 1 19.5 11a4 4 0 0 1-2 8Z"/>,
+  laptop: <><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M2 20h20"/></>,
   fetch: <><circle cx="12" cy="19" r="2.5"/><path d="M12 3v1.5m0 3V9m0 3v1.5M8.5 10.5 12 14l3.5-3.5"/></>,
   pull: <><circle cx="12" cy="19" r="2.5"/><path d="M12 3v11m-3.5-3.5L12 14l3.5-3.5"/></>,
   push: <><circle cx="12" cy="19" r="2.5"/><path d="M12 16.5V3M8.5 6.5 12 3l3.5 3.5"/></>,

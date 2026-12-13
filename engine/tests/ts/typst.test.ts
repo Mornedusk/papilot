@@ -21,7 +21,9 @@ import { buildOutline } from "../../src/core/outline.ts";
 import { which } from "../../src/core/process.ts";
 import { typesetWords } from "../../src/render/round.ts";
 import { SynctexIndex } from "../../src/render/synctex.ts";
-import { alignWords, textMapFile, tokens } from "../../src/render/text-map.ts";
+import { alignWords, sourceTokens, textMapFile, tokens } from "../../src/render/text-map.ts";
+import { typstIncludes } from "../../src/core/markup.ts";
+import { Locator } from "../../src/render/locate.ts";
 
 const typst = Boolean(which("typst"));
 const folders: string[] = [];
@@ -700,4 +702,129 @@ it("handles Astra final verification findings: prose bibliography calls, inline 
   const oldMisc = Buffer.from("k:\n  type: misc\n  title: Old\n  date: 2020\n");
   const newMisc = Buffer.from("k:\n  type: misc\n  title: New\n  date: 2024\n");
   expect(unitsOf(["refs.yml"], { "refs.yml": oldMisc }, { "refs.yml": newMisc }, () => false)).toHaveLength(1);
+
+  // 5. UTF-8 BOM on line 1 does not break Hayagriva entry parsing or atomic grouping.
+  const oldBomYml = Buffer.from("\uFEFFk:\n  type: misc\n  title: Old\n  date: 2020\n");
+  const newBomYml = Buffer.from("\uFEFFk:\n  type: misc\n  title: New\n  date: 2024\n");
+  expect(isHayagrivaText(oldBomYml.toString("utf8"))).toBe(true);
+  expect(parseHayagriva(oldBomYml.toString("utf8"))).toHaveLength(1);
+  expect(unitsOf(["refs.yml"], { "refs.yml": oldBomYml }, { "refs.yml": newBomYml }, () => false)).toHaveLength(1);
+});
+
+it("balances nested brackets and math intervals in Typst markup content blocks and detects code-mode include statements", () => {
+  const files: Record<string, string> = {
+    "main.typ": [
+      "#figure(rect(), caption: [Accuracy [%] at https://example.com])",
+      "#figure(rect(), caption: [See #emph[fast] mode (5\" screen)])",
+      "#figure(rect(), caption: [Interval $[0, 1)$ and $(0, 1]$ stay balanced])",
+      "#let note = [",
+      "  See [1] and $x in [0, 1)$",
+      "  = Internal Heading",
+      "]",
+      "= Results <sec:results>",
+      "Confirmed by @smith2020.",
+      "#{ include \"chapters/extra.typ\" }",
+      "#if true { include(\"chapters/cond.typ\") }",
+      "We include \"chapters/prose.typ\" in our discussion.",
+      "```typ",
+      "#include \"chapters/raw.typ\"",
+      "```",
+      "#bibliography(\"refs.bib\")",
+    ].join("\n"),
+    "chapters/extra.typ": "= Extra\nMore results.\n",
+    "chapters/cond.typ": "= Conditional\nConditional results.\n",
+    "refs.bib": "@article{smith2020, title={Fast Mode}, author={Smith, A.}, year={2020}}\n",
+  };
+  const read = (f: string) => files[f] ?? null;
+
+  expect(typstIncludes(files["main.typ"])).toEqual(["chapters/extra.typ", "chapters/cond.typ"]);
+  expect(documentFiles(read, "main.typ")).toEqual({
+    files: ["main.typ", "chapters/extra.typ", "chapters/cond.typ"],
+    bibs: ["refs.bib"],
+  });
+
+  const outline = buildOutline(read, "main.typ");
+  expect(outline.nodes.map((n) => n.title)).toEqual(["Results", "Extra", "Conditional"]);
+
+  const report = bibliographyReport({ read, main: "main.typ", outline: outline.nodes });
+  expect(report.bibs).toEqual(["refs.bib"]);
+  expect(report.entries.map((e) => [e.key, e.cited.length])).toEqual([["smith2020", 1]]);
+});
+
+it("preserves Typst TextMap tokens after /* in raw code or strings, resolves /... includes via rootDir, and does not skip % lines in Typst locate", () => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), "papilot-textmap-"));
+  folders.push(base);
+  const srcRoot = path.join(base, "src");
+  const mainFile = path.join(srcRoot, "paper", "main.typ");
+  const chapterFile = path.join(srcRoot, "chapters", "method.typ");
+  fs.mkdirSync(path.dirname(mainFile), { recursive: true });
+  fs.mkdirSync(path.dirname(chapterFile), { recursive: true });
+
+  fs.writeFileSync(mainFile, [
+    "= Intro",
+    "```sh",
+    "rm -rf build/*",
+    "```",
+    "Inline `/*` glob and #let pat = \"/*\" stay balanced.",
+    "/* outer /* inner */ still commented */",
+    "Visible paragraph after comments.",
+    "#include \"/chapters/method.typ\"",
+    "Closing conclusion line.",
+  ].join("\n"));
+  fs.writeFileSync(chapterFile, "= Method\nIncluded chapter body.\n");
+
+  const toks = sourceTokens(
+    [
+      { file: mainFile, format: "typst" },
+      { file: chapterFile, format: "typst" },
+    ],
+    srcRoot,
+  );
+  const words = toks.map((t) => t.text);
+  // Commented words are stripped; words after raw `/*`, inline `/*`, string `"/*"`, and nested `/* */` remain.
+  expect(words).not.toContain("outer");
+  expect(words).not.toContain("commented");
+  const visibleIdx = words.indexOf("visible");
+  const includedIdx = words.indexOf("included");
+  const closingIdx = words.indexOf("closing");
+  expect(visibleIdx).toBeGreaterThan(-1);
+  expect(includedIdx).toBeGreaterThan(visibleIdx);
+  expect(closingIdx).toBeGreaterThan(includedIdx);
+  expect(toks[visibleIdx]).toEqual({ text: "visible", input: 0, line: 7 });
+  expect(toks[includedIdx]).toEqual({ text: "included", input: 1, line: 2 });
+
+  // Locator.locate must not skip `%`-prefixed lines in Typst (only in LaTeX), while skipping `//` comments in Typst.
+  const typFile = path.join(base, "percent.typ");
+  const texFile = path.join(base, "percent.tex");
+  fs.writeFileSync(typFile, "% gain over baseline\n// typst comment\n");
+  fs.writeFileSync(texFile, "% latex comment\nReal latex line\n");
+  const lookedUp: number[] = [];
+  const fakePage = {
+    height: 800,
+    width: 600,
+    blocks: [],
+    lineRulers: new Set(),
+    column: () => 0,
+    columnBounds: () => [50, 550] as [number, number],
+    label: "1",
+  };
+  const fakeBuild = {
+    path: (name: string) => path.join(base, name),
+    slides: false,
+    document: { length: 1, page: () => fakePage },
+    margins: { body: () => [50, 750] as [number, number] },
+  };
+  const locator = new Locator(fakeBuild as any);
+  (locator as any).lookup = (_file: string, line: number) => {
+    lookedUp.push(line);
+    return [[0, 100, 112, 60, 200]];
+  };
+
+  lookedUp.length = 0;
+  locator.locate("percent.typ", 1, 2);
+  expect(lookedUp).toEqual([1]);
+
+  lookedUp.length = 0;
+  locator.locate("percent.tex", 1, 2);
+  expect(lookedUp).toEqual([2]);
 });

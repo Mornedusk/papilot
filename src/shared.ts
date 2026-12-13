@@ -513,7 +513,60 @@ export interface HostChrome {
   logoutUrl?: string;
   user?: HostUser;
 }
-export interface Snapshot { projects: Project[]; manuscriptNoteCounts?: Record<string, number>; tasks: Task[]; pinnedTaskIds?: string[]; requests: PendingRequest[]; runtime: RuntimeStatus; runtimes?: Partial<Record<AgentId, RuntimeStatus>>; allowedAgents?: AgentId[]; singlePaper?: true; host?: HostChrome; version: string; gitAvailable?: boolean; overleaf?: OverleafState }
+export interface ConnectTunnelInfo {
+  state: 'disabled' | 'missing' | 'starting' | 'connected' | 'error';
+  pid: number | null;
+  protocol: string | null;
+  readyConnections: number;
+  tunnelId: string | null;
+  tunnelName: string | null;
+  error: string | null;
+  cloudflared:
+    | { available: true; executablePath: string; source: 'override' | 'managed' | 'path'; version: string | null }
+    | { available: false; supported: boolean; reason: string };
+}
+
+export interface ConnectSettingsSyncScopes {
+  preferences: boolean;
+  shortcuts: boolean;
+  quickNotes: boolean;
+  memory: boolean;
+  skills: boolean;
+  statistics: boolean;
+}
+
+export interface ConnectSettingsSyncState {
+  enabled: boolean;
+  scopes: ConnectSettingsSyncScopes;
+  version: number;
+  lastSyncedAt: string | null;
+  lastSyncedByDevice: string | null;
+  lastError: string | null;
+}
+
+export interface ConnectState {
+  enabled: boolean;
+  environmentId: string;
+  label: string;
+  clerkPublishableKey: string;
+  clerkJwtTemplate: string;
+  relayUrl: string;
+  hostedAppUrl: string;
+  linked: boolean;
+  linkRevoked: boolean;
+  cloudUserId: string | null;
+  linkedAt: string | null;
+  tunnelUrl: string | null;
+  tunnelHostname: string | null;
+  activeSessions: number;
+  tunnel: ConnectTunnelInfo;
+  sync?: ConnectSettingsSyncState;
+  syncRevision?: number;
+  remote?: boolean;
+  activeRemote?: { environmentId: string; label: string } | null;
+}
+
+export interface Snapshot { projects: Project[]; manuscriptNoteCounts?: Record<string, number>; tasks: Task[]; pinnedTaskIds?: string[]; requests: PendingRequest[]; runtime: RuntimeStatus; runtimes?: Partial<Record<AgentId, RuntimeStatus>>; allowedAgents?: AgentId[]; singlePaper?: true; host?: HostChrome; connect?: ConnectState; version: string; gitAvailable?: boolean; overleaf?: OverleafState }
 // Live synchronization of a paper folder with an Overleaf project. A conflict
 // is a passage (or whole file) both sides changed while Papilot was away:
 // Overleaf's version stayed, and the author's can be put back.
@@ -614,6 +667,32 @@ export const isMarkKind = (value: unknown): value is MarkKind => value === 'dele
 export interface QuickNote { id: string; label?: string; instruction?: string; icon?: string }
 export const QUICK_NOTE_LIMIT = 8;
 export const PRESET_QUICK_NOTES = ['polish', 'tighten', 'runt', 'connect', 'verify'];
+
+export function validateQuickNotes(value: unknown): QuickNote[] | null {
+  if (!Array.isArray(value) || !value.length || value.length > QUICK_NOTE_LIMIT) return null;
+  const ids = new Set<string>();
+  const out: QuickNote[] = [];
+  for (const entry of value) {
+    const { id, label, instruction, icon } = (entry && typeof entry === 'object' ? entry : {}) as Record<string, unknown>;
+    if (typeof id !== 'string' || !/^[a-z0-9-]{1,40}$/.test(id) || ids.has(id)) return null;
+    ids.add(id);
+    const readText = (field: unknown, max?: number): string | undefined | null => {
+      if (field === undefined) return undefined;
+      const clean = typeof field === 'string' ? field.trim() : '';
+      if (!clean || (max !== undefined && clean.length > max)) return null;
+      return clean;
+    };
+    const rawName = readText(label, 40);
+    const rawInstruction = readText(instruction);
+    if (rawName === null || rawInstruction === null) return null;
+    const name = rawName?.replace(/[·\s]+/g, ' ');
+    const said = rawInstruction;
+    if ((!name || !said) && !PRESET_QUICK_NOTES.includes(id)) return null;
+    if (icon !== undefined && (typeof icon !== 'string' || !/^[a-zA-Z]{1,40}$/.test(icon))) return null;
+    out.push({ id, ...(name ? { label: name } : {}), ...(said ? { instruction: said } : {}), ...(icon ? { icon } : {}) });
+  }
+  return out;
+}
 export interface Annotation { returnAction?: { taskId: string; id: string; key: string; originalId: string; undone?: boolean }; returnDecisions?: string[]; returnReplay?: string; returnReplays?: string[]; agentAnnotation?: { taskId: string; request: string }; context?: string[]; groupInstruction?: string; /** The root document whose PDF it is on; absent on notes from before a paper could compile several. */ document?: string; aiReview?: { taskId: string; agent: AgentId; sourceId?: string; copiedTo?: string }; group?: NoteGroup; kind?: MarkKind; stamp?: string; id: string; projectId: string; key: string; page: number; rect: [number, number, number, number]; rects?: [number, number, number, number][]; comment: string; quote: string; source: { file: string; lines: [number, number]; excerpt?: string } | null; createdAt: number; taskId?: string; author?: Author; deletedAt?: number; deletedBatch?: string }
 // Review findings stay with their task; only explicit copies belong to the manuscript.
 export const isTaskReviewNote = (note: Annotation) => Boolean(note.aiReview && !note.aiReview.sourceId);

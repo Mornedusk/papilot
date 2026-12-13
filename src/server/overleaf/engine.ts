@@ -122,6 +122,7 @@ export class PaperSync extends EventEmitter {
   private docs = new Map<string, Doc>();
   private entities = new Map<string, Entity>();
   private folders = new Map<string, string>();
+  private skippedFolders = new Map<string, string>();
   private rootFolder = '';
   private seen = new Map<string, LocalFile>();
   private links = new Set<string>();
@@ -366,7 +367,11 @@ export class PaperSync extends EventEmitter {
   }
 
   private flatten(root: OverleafFolder) {
-    const entries = new Map<string, { kind: 'doc' | 'file'; id: string; hash?: string }>(), folders = new Map<string, string>(), byLower = new Set<string>();
+    const entries = new Map<string, { kind: 'doc' | 'file'; id: string; hash?: string }>(), folders = new Map<string, string>(), skippedFolders = new Map<string, string>(), byLower = new Set<string>();
+    const skipFolder = (folder: OverleafFolder, prefix: string) => {
+      skippedFolders.set(folder._id, prefix);
+      for (const child of folder.folders) skipFolder(child, `${prefix}/${child.name}`);
+    };
     const walk = (folder: OverleafFolder, prefix: string) => {
       folders.set(folder._id, prefix);
       const add = (name: string, value: { kind: 'doc' | 'file'; id: string; hash?: string }) => {
@@ -379,10 +384,15 @@ export class PaperSync extends EventEmitter {
       };
       for (const doc of folder.docs) add(doc.name, { kind: 'doc', id: doc._id });
       for (const file of folder.fileRefs) add(file.name, { kind: 'file', id: file._id, hash: file.hash });
-      for (const child of folder.folders) { const name = prefix ? `${prefix}/${child.name}` : child.name; if (!unsafeName(name) && !ignored(name)) walk(child, name); else this.skipped.add(name); }
+      for (const child of folder.folders) {
+        const name = prefix ? `${prefix}/${child.name}` : child.name;
+        if (unsafeName(name) || ignored(name) || byLower.has(name.toLowerCase())) { this.skipped.add(name); skipFolder(child, name); continue; }
+        byLower.add(name.toLowerCase());
+        walk(child, name);
+      }
     };
     walk(root, '');
-    return { entries, folders };
+    return { entries, folders, skippedFolders };
   }
 
   private async joinDoc(id: string, file: string, fromVersion = -1) {
@@ -482,6 +492,7 @@ export class PaperSync extends EventEmitter {
     }
     if (this.link.name !== this.name) { this.link.name = this.name; this.store.saveLink(this.link); }
     this.skipped.clear();
+    this.skippedFolders.clear();
     const root = join.project.rootFolder[0];
     this.rootFolder = root._id;
     const tree = this.flatten(root), base = this.store.base(this.link.id);
@@ -498,7 +509,7 @@ export class PaperSync extends EventEmitter {
     this.links = local.links;
     // Files changed while reconciling are found by the next look at the folder.
     this.seen = new Map(local);
-    this.entities.clear(); this.folders = tree.folders;
+    this.entities.clear(); this.folders = tree.folders; this.skippedFolders = tree.skippedFolders;
     for (const [id, folder] of tree.folders) this.entities.set(id, { kind: 'folder', path: folder });
     for (const [file, entry] of tree.entries) {
       if (linked(local.links, file)) { this.skipped.add(file); continue; }
@@ -509,7 +520,7 @@ export class PaperSync extends EventEmitter {
     // new file with the content of a synced one that is gone is that file.
     const byPath = new Map([...this.entities].filter(([, entity]) => entity.kind !== 'folder').map(([id, entity]) => [entity.path, id]));
     const gone = Object.keys(base).filter(file => byPath.has(file) && !local.has(file) && !linked(local.links, file));
-    const unknown = [...local.keys()].filter(file => !tree.entries.has(file) && !base[file]);
+    const unknown = [...local.keys()].filter(file => !tree.entries.has(file) && !base[file] && !this.isSkipped(file));
     if (!this.readOnly) for (const file of gone) {
       const hash = base[file].hash, kind = base[file].kind;
       const target = unknown.find(candidate => { const data = read(this.root, candidate), text = data && kind === 'doc' ? decode(data) : null; return data && (kind === 'doc' ? text !== null && blobHash(normalize(text)) === hash : blobHash(data) === hash); });
@@ -547,12 +558,11 @@ export class PaperSync extends EventEmitter {
     for (const [file, entry] of tree.entries) if (entry.kind === 'file' && this.entities.has(entry.id)) await this.attempt(file, () => this.resolveFile(file, entry.id, entry.hash, base[file]?.hash, local.has(file), choice), entry.id);
     // Files only here: new ones go to Overleaf; ones Overleaf deleted go
     // unless they were edited here since.
-    const skipped = new Set([...this.skipped].map(file => file.toLowerCase()));
-    const added = [...local.keys()].filter(file => !tree.entries.has(file) && !base[file]);
+    const added = [...local.keys()].filter(file => !tree.entries.has(file) && !base[file] && !this.isSkipped(file));
     const ignoredByGit = added.length ? await this.hooks.ignored(added) : new Set<string>();
     for (const file of local.keys()) {
       this.check();
-      if (tree.entries.has(file) || skipped.has(file.toLowerCase())) continue;
+      if (tree.entries.has(file) || this.isSkipped(file)) continue;
       const entry = base[file];
       if (!entry) { if (!ignoredByGit.has(file) && !localOnly(file, sibling => local.has(sibling) || tree.entries.has(sibling))) await this.attempt(file, () => this.create(file)); continue; }
       const data = read(this.root, file);
@@ -753,10 +763,11 @@ export class PaperSync extends EventEmitter {
       const parent = this.folders.get(folder);
       if (parent === undefined) return;
       const file = parent ? `${parent}/${entity.name}` : entity.name;
-      if (unsafeName(file) || ignored(file) || linked(this.links, file)) { this.skipped.add(file); return; }
+      const kind = name === 'reciveNewDoc' ? 'doc' : 'file';
+      if (unsafeName(file) || ignored(file) || linked(this.links, file) || this.collides(file, kind, { replace: true })) { this.skip(file); return; }
       // The same path under another id was replaced.
       for (const [id, known] of this.entities) if (known.path === file) { this.entities.delete(id); this.drop(id); }
-      this.entities.set(entity._id, { kind: name === 'reciveNewDoc' ? 'doc' : 'file', path: file, hash: entity.hash });
+      this.entities.set(entity._id, { kind, path: file, hash: entity.hash });
       await this.attempt(file, async () => {
         if (name === 'reciveNewDoc') {
           const doc = this.newDoc(await this.joinDoc(entity._id, file));
@@ -773,22 +784,64 @@ export class PaperSync extends EventEmitter {
       this.baseDirty = true;
     } else if (name === 'reciveNewFolder') {
       const [folder, entity] = args as [string, { _id: string; name: string }];
+      if (this.folders.has(entity._id) || this.skippedFolders.has(entity._id)) return;
+      const skippedParent = this.skippedFolders.get(folder);
+      if (skippedParent !== undefined) {
+        this.skippedFolders.set(entity._id, `${skippedParent}/${entity.name}`);
+        return;
+      }
       const parent = this.folders.get(folder);
-      if (parent === undefined || this.folders.has(entity._id)) return;
+      if (parent === undefined) return;
       const value = parent ? `${parent}/${entity.name}` : entity.name;
+      if (unsafeName(value) || ignored(value) || linked(this.links, value) || this.collides(value, 'folder')) {
+        this.skippedFolders.set(entity._id, value);
+        this.skip(value);
+        return;
+      }
       this.folders.set(entity._id, value); this.entities.set(entity._id, { kind: 'folder', path: value });
     } else if (name === 'reciveEntityRename' || name === 'reciveEntityMove') {
       const [id, value] = args as [string, string];
       const entity = this.entities.get(id);
-      if (!entity) return;
-      const target = name === 'reciveEntityRename' ? (path.posix.dirname(entity.path) === '.' ? value : `${path.posix.dirname(entity.path)}/${value}`) : (() => { const parent = this.folders.get(value); return parent === undefined ? null : parent ? `${parent}/${path.posix.basename(entity.path)}` : path.posix.basename(entity.path); })();
-      if (target === null || target === entity.path) return;
-      if (unsafeName(target) || ignored(target) || linked(this.links, target)) this.leave(id, target);
+      if (!entity) {
+        const skipped = this.skippedFolders.get(id);
+        if (skipped !== undefined) {
+          const next = name === 'reciveEntityRename'
+            ? (path.posix.dirname(skipped) === '.' ? value : `${path.posix.dirname(skipped)}/${value}`)
+            : (() => { const parent = this.folders.get(value) ?? this.skippedFolders.get(value); return parent === undefined ? null : parent ? `${parent}/${path.posix.basename(skipped)}` : path.posix.basename(skipped); })();
+          if (next) for (const [key, current] of this.skippedFolders) if (current === skipped || current.startsWith(skipped + '/')) this.skippedFolders.set(key, current === skipped ? next : next + current.slice(skipped.length));
+        }
+        return;
+      }
+      if (!entity.path) return;
+      let target: string;
+      let intoSkipped = false;
+      if (name === 'reciveEntityRename') {
+        target = path.posix.dirname(entity.path) === '.' ? value : `${path.posix.dirname(entity.path)}/${value}`;
+      } else {
+        const parent = this.folders.get(value);
+        if (parent !== undefined) {
+          target = parent ? `${parent}/${path.posix.basename(entity.path)}` : path.posix.basename(entity.path);
+        } else {
+          const skippedParent = this.skippedFolders.get(value);
+          if (skippedParent === undefined) {
+            this.fail(new ConnectionError('Overleaf updates arrived out of order.'));
+            return;
+          }
+          intoSkipped = true;
+          target = skippedParent ? `${skippedParent}/${path.posix.basename(entity.path)}` : path.posix.basename(entity.path);
+        }
+      }
+      if (target === entity.path) return;
+      if (intoSkipped || unsafeName(target) || ignored(target) || linked(this.links, target) || this.relocationCollides(id, entity, target)) this.leave(id, target);
       else this.relocate(entity.path, target);
       this.baseDirty = true;
     } else if (name === 'removeEntity') {
       const id = args[0] as string, entity = this.entities.get(id);
-      if (!entity) return;
+      if (!entity) {
+        const skipped = this.skippedFolders.get(id);
+        if (skipped !== undefined) for (const [key, current] of this.skippedFolders) if (current === skipped || current.startsWith(skipped + '/')) this.skippedFolders.delete(key);
+        return;
+      }
       const gone = entity.kind === 'folder' ? [...this.entities].filter(([, item]) => item.kind !== 'folder' && item.path.startsWith(entity.path + '/')).map(([key]) => key) : [id];
       for (const key of gone) {
         const item = this.entities.get(key)!, doc = this.docs.get(key), data = read(this.root, item.path);
@@ -815,6 +868,48 @@ export class PaperSync extends EventEmitter {
       this.fail(new AccessError('This Overleaf account cannot open the project.'));
     }
   }
+  private skip(file: string) {
+    if (this.skipped.has(file)) return;
+    this.skipped.add(file);
+    this.hooks.status();
+  }
+  /** Whether a path (or an ancestor folder of it) was set aside, matching
+   *  case-insensitively as on a folder that ignores case. */
+  private isSkipped(file: string) {
+    const lower = file.toLowerCase();
+    for (const skipped of this.skipped) {
+      const entry = skipped.toLowerCase();
+      if (lower === entry || lower.startsWith(entry + '/')) return true;
+    }
+    return false;
+  }
+  /** Whether placing an entity at `target` would collide with another synced
+   *  path on a folder that ignores case (same path in another case, or a file
+   *  and folder sharing a path or differing in an ancestor's case). */
+  private collides(target: string, kind: Entity['kind'], options: { exclude?: Set<string>; replace?: boolean } = {}) {
+    const lower = target.toLowerCase();
+    for (const [id, known] of this.entities) {
+      if (!known.path || options.exclude?.has(id)) continue;
+      const other = known.path.toLowerCase();
+      if (lower === other) {
+        if (options.replace && kind !== 'folder' && known.kind !== 'folder' && target === known.path) continue;
+        return true;
+      }
+      if (lower.startsWith(other + '/')) {
+        if (known.kind !== 'folder' || target.slice(0, known.path.length) !== known.path) return true;
+      } else if (other.startsWith(lower + '/')) {
+        return true;
+      }
+    }
+    return false;
+  }
+  private relocationCollides(id: string, entity: Entity, target: string) {
+    const moving = entity.kind === 'folder'
+      ? [...this.entities].filter(([, item]) => item.path === entity.path || item.path.startsWith(entity.path + '/'))
+      : [[id, entity] as const];
+    const exclude = new Set(moving.map(([key]) => key));
+    return moving.some(([, item]) => this.collides(item.path === entity.path ? target : target + item.path.slice(entity.path.length), item.kind, { exclude }));
+  }
   /** A coauthor moved something to a name this folder does not sync: it
    *  stops syncing, and the files here are kept to put back. */
   private leave(id: string, target: string) {
@@ -823,9 +918,10 @@ export class PaperSync extends EventEmitter {
     for (const [key, item] of items) {
       const data = item.kind === 'folder' ? null : read(this.root, item.path);
       if (data) { this.conflict(item.path, 'file', { backup: this.store.backup(this.link.id, data) }); remove(this.root, item.path); this.seen.delete(item.path); }
+      if (item.kind === 'folder') this.skippedFolders.set(key, item.path === prefix ? target : target + item.path.slice(prefix.length));
       this.entities.delete(key); this.drop(key); this.folders.delete(key);
     }
-    this.skipped.add(target);
+    this.skip(target);
     this.notify();
   }
   /** Moves a file or folder here, with everything Papilot knows about it. */
@@ -842,6 +938,7 @@ export class PaperSync extends EventEmitter {
     const rename = (file: string) => file === from ? to : file.startsWith(from + '/') ? to + file.slice(from.length) : file;
     for (const entity of this.entities.values()) entity.path = rename(entity.path);
     for (const [id, folder] of this.folders) this.folders.set(id, rename(folder));
+    for (const [id, folder] of this.skippedFolders) this.skippedFolders.set(id, rename(folder));
     for (const doc of this.docs.values()) doc.path = rename(doc.path);
     this.seen = new Map([...this.seen].map(([file, value]) => [rename(file), value]));
     this.notify();
@@ -889,7 +986,7 @@ export class PaperSync extends EventEmitter {
     // A new file with the content of one just deleted is that file moved.
     const moves: [string, string][] = [], creations: [string, Buffer][] = [];
     for (const file of added) {
-      if (localOnly(file, sibling => files.has(sibling)) || ignoredByGit.has(file) || this.skipped.has(file)) continue;
+      if (localOnly(file, sibling => files.has(sibling)) || ignoredByGit.has(file) || this.isSkipped(file)) continue;
       const data = read(this.root, file);
       if (!data) continue;
       const hash = blobHash(data), text = decode(data), moved = missing.find(old => {
@@ -995,7 +1092,15 @@ export class PaperSync extends EventEmitter {
     if (!this.entities.size) return;
     const base: Base = {}, texts = new Map<string, string>();
     // Files set aside keep the base they had, for the next merge.
-    if (this.skipped.size) { const old = this.store.base(this.link.id); for (const file of this.skipped) if (old[file]) { base[file] = old[file]; const text = old[file].kind === 'doc' ? this.store.baseText(this.link.id, old[file].hash) : undefined; if (text !== undefined) texts.set(file, text); } }
+    if (this.skipped.size) {
+      const old = this.store.base(this.link.id);
+      for (const [file, entry] of Object.entries(old)) {
+        if (!this.isSkipped(file)) continue;
+        base[file] = entry;
+        const text = entry.kind === 'doc' ? this.store.baseText(this.link.id, entry.hash) : undefined;
+        if (text !== undefined) texts.set(file, text);
+      }
+    }
     for (const doc of this.docs.values()) { const hash = blobHash(doc.agreed); base[doc.path] = { kind: 'doc', hash }; texts.set(doc.path, doc.agreed); }
     for (const entity of this.entities.values()) if (entity.kind === 'file' && entity.agreed) base[entity.path] = { kind: 'file', hash: entity.agreed };
     // Who wrote what is kept with the text it is about; a file not open

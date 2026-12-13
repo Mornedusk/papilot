@@ -11,6 +11,7 @@ import {
   buildStops,
   changeKinds,
   commentScope,
+  stripQuote,
 } from "../../src/web/model.ts";
 import type { RenderedRound, Decision, ChangeBlock, Unit } from "../../src/types.ts";
 const change = (units: string[]): ChangeBlock => ({
@@ -128,4 +129,20 @@ it("labels a change invisible only when none of its edits shows", () => {
   expect(changeKinds([{ visual: "position" }, { visual: "identical" }])).toEqual([]);
   // An unmapped edit whose effects show elsewhere is not "Source only".
   expect(changeKinds([{ visual: "unmapped", effects: { total: 1, shown: [] } }])).toEqual([]);
+});
+
+it("quotes the words a change's crops print, line by line", () => {
+  const line = (text: string) => ({ text, chars: [] });
+  const strip = (text: string[] | undefined, src = "crop.png") => ({ src, clean: "", width: 1, height: 1, page: 0, label: "1", text: text?.map(line) });
+  expect(stripQuote([strip(["The NEW wording of", "this  sentence "]), strip(["continues here."])]))
+    .toBe("The NEW wording of this sentence continues here.");
+  // A word TeX broke at a line end reads whole where the source has it so;
+  // a hyphenated word keeps its hyphen, and a spaced dash its spaces.
+  expect(stripQuote([strip(["the algo-", "rithm keeps sub-", "typing and a dash -", "here"])], "The \\emph{algorithm} keeps sub-typing"))
+    .toBe("the algorithm keeps sub-typing and a dash - here");
+  expect(stripQuote([strip(["shown"]), strip(["blanked under a preview"], "")])).toBe("shown");
+  // A line reads as its glyphs when it has them.
+  expect(stripQuote([{ ...strip(undefined), text: [{ chars: [{ text: "G" }, { text: "o" }] } as never] }])).toBe("Go");
+  // A shown crop without a text layer leaves the quote to the source.
+  expect(stripQuote([strip(["half of it"]), strip(undefined)])).toBe("");
 });

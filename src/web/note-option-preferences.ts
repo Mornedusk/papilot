@@ -1,12 +1,13 @@
 import { useSyncExternalStore } from 'react';
 import { noteAlternativeRange, type NoteAlternativeRange } from '../shared.ts';
-import { browserStorage } from './storage.ts';
+import { browserStorage, storageKey } from './storage.ts';
 
 const key = 'papilot:note-alternatives', rangeKey = 'papilot:note-alternative-range';
 type Api = <T>(route: string, body?: unknown) => Promise<T>;
 type Preference = { enabled: boolean; range: NoteAlternativeRange };
 type Response = { noteAlternatives: boolean; noteAlternativeRange?: unknown };
-let request: Api | null = null, version = 0, pending = 0;
+let request: Api | null = null, version = 0, pending = 0, pendingRefresh = false;
+let loading: Promise<void> | null = null;
 // Alternatives are prepared only once the author turns them on.
 let snapshot: Preference = { enabled: browserStorage.getItem(key) === 'on', range: noteAlternativeRange(browserStorage.getItem(rangeKey)) };
 let writes: Promise<unknown> = Promise.resolve();
@@ -17,22 +18,39 @@ function apply(value: Preference, keep = true) {
   snapshot = value;
   listeners.forEach(listener => listener());
 }
-export function loadNoteAlternatives() {
-  if (!request || pending) return;
-  const asked = version;
-  void request<Response>('/note-alternatives').then(value => {
-    if (asked === version && !pending && typeof value.noteAlternatives === 'boolean') apply({ enabled: value.noteAlternatives, range: noteAlternativeRange(value.noteAlternativeRange ?? snapshot.range) });
-  }, () => {});
+function fetchNoteAlternatives(force: boolean): Promise<void> {
+  if (!request) return Promise.resolve();
+  if (pending > 0) {
+    if (force) pendingRefresh = true;
+    return Promise.resolve();
+  }
+  if (loading && !force) return loading;
+  const asked = force ? ++version : version;
+  const req = request<Response>('/note-alternatives')
+    .then(value => {
+      if (asked === version && !pending && typeof value.noteAlternatives === 'boolean') {
+        apply({ enabled: value.noteAlternatives, range: noteAlternativeRange(value.noteAlternativeRange ?? snapshot.range) });
+      }
+    }, () => {})
+    .finally(() => { if (loading === req) loading = null; });
+  loading = req;
+  return req;
+}
+export function loadNoteAlternatives(): void {
+  void fetchNoteAlternatives(false);
+}
+export function refreshNoteAlternatives(): Promise<void> {
+  return fetchNoteAlternatives(true);
 }
 export function connectNoteAlternatives(api: Api) { request = api; loadNoteAlternatives(); }
+export function handleNoteAlternativesStorageEvent(changedKey: string | null) {
+  if (changedKey !== null && changedKey !== storageKey(key) && changedKey !== storageKey(rangeKey)) return;
+  version++;
+  apply({ enabled: browserStorage.getItem(key) === 'on', range: noteAlternativeRange(browserStorage.getItem(rangeKey)) }, false);
+}
 if (typeof window !== 'undefined') {
   window.addEventListener('focus', loadNoteAlternatives);
-  window.addEventListener('storage', event => {
-    if (event.key === key || event.key === rangeKey || event.key === null) {
-      version++;
-      apply({ enabled: browserStorage.getItem(key) === 'on', range: noteAlternativeRange(browserStorage.getItem(rangeKey)) }, false);
-    }
-  });
+  window.addEventListener('storage', event => handleNoteAlternativesStorageEvent(event.key));
 }
 export async function saveNoteAlternatives(enabled: boolean, range = snapshot.range) {
   const before = snapshot, asked = ++version;
@@ -47,12 +65,21 @@ export async function saveNoteAlternatives(enabled: boolean, range = snapshot.ra
   try {
     const result = await write;
     if (typeof result.noteAlternatives !== 'boolean') throw new Error('Invalid preference response.');
-    if (version === asked) apply({ enabled: result.noteAlternatives, range: noteAlternativeRange(result.noteAlternativeRange ?? range) });
+    if (version === asked) {
+      apply({ enabled: result.noteAlternatives, range: noteAlternativeRange(result.noteAlternativeRange ?? range) });
+    } else {
+      pendingRefresh = true;
+    }
   } catch {
+    pendingRefresh = true;
     if (version === asked) { apply(before); version++; }
   } finally {
     pending--;
-    if (!pending) loadNoteAlternatives();
+    if (!pending) {
+      const force = pendingRefresh;
+      pendingRefresh = false;
+      void fetchNoteAlternatives(force);
+    }
   }
 }
 export function useNoteAlternatives() {

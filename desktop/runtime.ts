@@ -24,6 +24,20 @@ export function npmBinFolder(prefix: string, platform: NodeJS.Platform = process
   return platform === 'win32' ? path.win32.normalize(prefix) : path.posix.join(prefix, 'bin');
 }
 
+// Windows Portable extracts Electron into a temporary folder that is deleted on
+// exit, so app.relaunch() must point back to PORTABLE_EXECUTABLE_FILE.
+export function desktopRelaunchOptions(
+  platform: NodeJS.Platform = process.platform,
+  env: NodeJS.ProcessEnv = process.env,
+  argv: readonly string[] = process.argv,
+  exists: (file: string) => boolean = fs.existsSync,
+): { execPath: string; args: string[] } | undefined {
+  if (platform !== 'win32') return undefined;
+  const portableFile = env.PORTABLE_EXECUTABLE_FILE;
+  if (!portableFile || !path.win32.isAbsolute(portableFile) || !exists(portableFile)) return undefined;
+  return { execPath: portableFile, args: argv.slice(1) };
+}
+
 export function backendEnvironment(node: string, root: string, data: string, inherited = process.env) {
   // Windows may supply both Path and PATH. Keep every inherited directory
   // before emitting a single canonical key for the backend.

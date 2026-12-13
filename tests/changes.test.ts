@@ -176,3 +176,79 @@ test('the PDF comparison stages, reverts and restores single changes', { skip: !
     fs.rmSync(root, { recursive: true, force: true }); fs.rmSync(state, { recursive: true, force: true });
   }
 });
+
+test('staging, unstaging, reverting and undoing a UTF-8 BOM file preserves the BOM and unshifted text', async () => {
+  const { root, git, commit } = repository();
+  const state = fs.mkdtempSync(path.join(os.tmpdir(), 'papilot-changes-bom-state-'));
+  const changes = new Changes(state, 'paper.md');
+  const file = path.join(root, 'paper.md');
+  const head = '\uFEFFHello world is fast and the result is useful.\n';
+  const work = '\uFEFFGreetings world is efficient and the result is practical.\n';
+  const indexBytes = () => execFileSync('git', ['show', ':paper.md'], { cwd: root });
+  try {
+    fs.writeFileSync(file, head);
+    git('add', '.'); commit('Initial BOM');
+    fs.writeFileSync(file, work);
+
+    let page: any;
+    for (let tries = 0; tries < 240; tries++) {
+      page = await changes.state('p', root, 'token');
+      assert.notEqual(page.state, 'build_failed', JSON.stringify(page.job));
+      if (page.state !== 'building') break;
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+    assert.equal(page.state, 'reviewing', JSON.stringify(page.job));
+    const initialRound = page.latest;
+    const units = changes.detail('p', initialRound).units;
+    assert.deepEqual(units.map((u: any) => [u.old_text, u.new_text]), [
+      ['Hello', 'Greetings'],
+      ['fast', 'efficient'],
+      ['useful', 'practical'],
+    ]);
+    const [first, second, third] = units;
+
+    // Stage mid-line edit, then first word right after BOM: Git index keeps BOM and exact text.
+    page = await changes.act('p', root, 'token', 'stage', initialRound, [second.id]);
+    assert.deepEqual(indexBytes(), Buffer.from('\uFEFFHello world is efficient and the result is useful.\n'));
+    assert.deepEqual(page.decisions, { [first.id]: 'pending', [second.id]: 'accepted', [third.id]: 'pending' });
+
+    page = await changes.act('p', root, 'token', 'stage', initialRound, [first.id]);
+    assert.deepEqual(indexBytes(), Buffer.from('\uFEFFGreetings world is efficient and the result is useful.\n'));
+    assert.deepEqual(page.decisions, { [first.id]: 'accepted', [second.id]: 'accepted', [third.id]: 'pending' });
+
+    // Unstage mid-line edit: BOM stays intact in Git index.
+    page = await changes.act('p', root, 'token', 'unstage', initialRound, [second.id]);
+    assert.deepEqual(indexBytes(), Buffer.from('\uFEFFGreetings world is fast and the result is useful.\n'));
+    assert.deepEqual(page.decisions, { [first.id]: 'accepted', [second.id]: 'pending', [third.id]: 'pending' });
+
+    // Revert unstaged edit on disk: BOM and exact unshifted text survive on disk and in index.
+    page = await changes.act('p', root, 'token', 'revert', initialRound, [third.id]);
+    assert.deepEqual(fs.readFileSync(file), Buffer.from('\uFEFFGreetings world is efficient and the result is useful.\n'));
+    assert.deepEqual(indexBytes(), Buffer.from('\uFEFFGreetings world is fast and the result is useful.\n'));
+    assert.equal(page.decisions[third.id], 'rejected');
+
+    // Revert staged first-word edit: both disk and Git index revert cleanly with BOM preserved.
+    page = await changes.act('p', root, 'token', 'revert', initialRound, [first.id]);
+    assert.deepEqual(fs.readFileSync(file), Buffer.from('\uFEFFHello world is efficient and the result is useful.\n'));
+    assert.deepEqual(indexBytes(), Buffer.from(head));
+
+    // Undo restores disk and staged index with BOM intact.
+    page = await changes.undo('p', root, 'token', page.undo.id);
+    assert.deepEqual(fs.readFileSync(file), Buffer.from('\uFEFFGreetings world is efficient and the result is useful.\n'));
+    assert.deepEqual(indexBytes(), Buffer.from('\uFEFFGreetings world is fast and the result is useful.\n'));
+
+    // Unstage remaining staged edit from the updated comparison: index matches HEAD byte-for-byte including BOM.
+    for (let tries = 0; tries < 240; tries++) {
+      page = await changes.state('p', root, 'token');
+      if (page.state !== 'building' && !changes.busyForUpdate) break;
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+    const restoredFirst = changes.detail('p', page.latest).units.find((u: any) => u.old_text === 'Hello');
+    assert.ok(restoredFirst);
+    await changes.act('p', root, 'token', 'unstage', page.latest, [restoredFirst.id]);
+    assert.deepEqual(indexBytes(), Buffer.from(head));
+  } finally {
+    for (let tries = 0; changes.busyForUpdate && tries < 240; tries++) await new Promise(resolve => setTimeout(resolve, 50));
+    fs.rmSync(root, { recursive: true, force: true }); fs.rmSync(state, { recursive: true, force: true });
+  }
+});

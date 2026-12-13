@@ -3,7 +3,8 @@ import { Icon } from './icons.tsx';
 import { t } from './i18n.ts';
 import { IconPicker } from './skill-icon-picker.tsx';
 import { StampRingPreview } from './stamp-wheel.tsx';
-import { QUICK_NOTE_LIMIT, loadStamps, presetStamps, samePresets, saveStamps, slotKey, stampIcons, useStamps, type Stamp } from './stamps.ts';
+import type { QuickNote } from '../shared.ts';
+import { QUICK_NOTE_LIMIT, loadStamps, presetStamps, samePresets, saveStamps, slotKey, stampIcons, storedStamps, useStamps, type Stamp } from './stamps.ts';
 import './quick-note-settings.css';
 
 // A note being written: one already on the wheel, by its id, since the list
@@ -17,15 +18,19 @@ export function QuickNoteSettings() {
   const stamps = useStamps();
   const [order, setOrder] = useState<Stamp[] | null>(null), list = order || stamps;
   const [draft, setDraft] = useState<Draft | null>(null), [busy, setBusy] = useState(false), [error, setError] = useState('');
-  const [undo, setUndo] = useState<{ text: string; stamps: Stamp[] } | null>(null);
+  const [undo, setUndo] = useState<{ text: string; stamps: Stamp[]; base: QuickNote[] | null } | null>(null);
   const [hover, setHover] = useState<number | null>(null), [dragging, setDragging] = useState<string | null>(null);
   const rows = useRef<HTMLDivElement>(null);
   useEffect(() => { loadStamps(); }, []);
 
-  async function save(next: Stamp[], undoable?: string) {
+  async function save(next: Stamp[], undoable?: string, base: QuickNote[] | null = storedStamps(list)) {
     const previous = list;
     setBusy(true); setError(''); setUndo(null);
-    try { await saveStamps(next); if (undoable) setUndo({ text: undoable, stamps: previous }); return true; }
+    try {
+      await saveStamps(next, base);
+      if (undoable) setUndo({ text: undoable, stamps: previous, base: storedStamps(next) });
+      return true;
+    }
     catch (failure) { setError(failure instanceof Error ? failure.message : String(failure)); return false; }
     finally { setOrder(null); setBusy(false); }
   }
@@ -50,7 +55,7 @@ export function QuickNoteSettings() {
   function drag(event: ReactPointerEvent<HTMLButtonElement>, index: number) {
     if (busy || draft || event.button !== 0) return;
     event.preventDefault();
-    const id = list[index].id, start = list, pointer = event.pointerId;
+    const id = list[index].id, start = list, startBase = storedStamps(start), pointer = event.pointerId;
     setDragging(id);
     let current = start;
     const move = (step: PointerEvent) => {
@@ -64,7 +69,7 @@ export function QuickNoteSettings() {
       if (step.pointerId !== pointer) return;
       window.removeEventListener('pointermove', move); window.removeEventListener('pointerup', end); window.removeEventListener('pointercancel', end);
       setDragging(null);
-      if (current !== start) void save(current); else setOrder(null);
+      if (current !== start) void save(current, undefined, startBase); else setOrder(null);
     };
     window.addEventListener('pointermove', move); window.addEventListener('pointerup', end); window.addEventListener('pointercancel', end);
   }
@@ -115,7 +120,7 @@ export function QuickNoteSettings() {
       {adding && editor}
     </div>
     {error && <p className="inline-error" role="alert">{error}</p>}
-    {undo && <p className="quick-note-undo" role="status"><span>{undo.text}</span><button type="button" className="button ghost compact" disabled={busy} onClick={() => void save(undo.stamps)}><Icon name="undo" size={14}/>{t('Undo')}</button></p>}
+    {undo && <p className="quick-note-undo" role="status"><span>{undo.text}</span><button type="button" className="button ghost compact" disabled={busy} onClick={() => void save(undo.stamps, undefined, undo.base)}><Icon name="undo" size={14}/>{t('Undo')}</button></p>}
     <footer className="quick-note-footer">
       <button type="button" className="button secondary compact" disabled={busy || Boolean(draft) || list.length >= QUICK_NOTE_LIMIT} onClick={() => edit()}><Icon name="plus" size={15}/>{t('Add quick note')}</button>
       <span className="settings-intro">{list.length >= QUICK_NOTE_LIMIT ? t('The wheel holds up to {count} notes.', { count: QUICK_NOTE_LIMIT }) : t('{count} of {limit}', { count: list.length, limit: QUICK_NOTE_LIMIT })}</span>

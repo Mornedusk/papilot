@@ -1,0 +1,125 @@
+name: Papilot Relay Deploy
+
+# Plans and deploys infra/relay into Papilot's Cloudflare, PlanetScale, Clerk, and Axiom accounts
+# via the single-plan guarded runner (infra/relay/scripts/relay-deploy.ts). Both plan and deploy
+# are CI-only from refs/heads/main.
+on:
+  workflow_dispatch:
+    inputs:
+      operation:
+        description: Operation to run (plan previews changes without applying; deploy applies the guarded plan).
+        type: choice
+        required: true
+        default: plan
+        options:
+          - plan
+          - deploy
+      stage:
+        description: Alchemy stage to target (deploy prod once before creating staging).
+        type: choice
+        required: true
+        default: staging
+        options:
+          - staging
+          - prod
+      allow_plan_mutations:
+        description: >-
+          Optional per-run comma-separated exact LogicalId:action exceptions approved by a
+          maintainer (e.g. RelayHyperdrive:replace). Bare resource IDs and wildcards are rejected.
+        type: string
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+  id-token: none
+
+jobs:
+  refuse_non_main_ref:
+    name: Refuse non-main relay ${{ inputs.operation }} (${{ inputs.stage }})
+    if: >-
+      github.repository == 'PapilotAI/papilot' &&
+      github.ref != 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Fail closed on non-main ref
+        run: |
+          echo "::error::Papilot relay plan and deploy (both staging and prod) are allowed only from refs/heads/main (got ${GITHUB_REF}). Feature branches cannot receive cloud secrets; run offline CI checks instead."
+          exit 1
+
+  deploy_relay:
+    name: Papilot relay ${{ inputs.operation }} (${{ inputs.stage }})
+    if: >-
+      github.repository == 'PapilotAI/papilot' &&
+      github.ref == 'refs/heads/main'
+    concurrency:
+      group: papilot-relay
+      cancel-in-progress: false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment:
+      name: relay-${{ inputs.stage }}
+    env:
+      CLOUDFLARE_ACCOUNT_ID: ${{ vars.PAPILOT_RELAY_CLOUDFLARE_ACCOUNT_ID }}
+      PLANETSCALE_ORGANIZATION: ${{ vars.PAPILOT_RELAY_PLANETSCALE_ORGANIZATION }}
+      RELAY_PLANETSCALE_CLUSTER_SIZE: ${{ vars.PAPILOT_RELAY_PLANETSCALE_CLUSTER_SIZE }}
+      RELAY_PLANETSCALE_REPLICAS: ${{ vars.PAPILOT_RELAY_PLANETSCALE_REPLICAS }}
+      RELAY_PLANETSCALE_REGION: ${{ vars.PAPILOT_RELAY_PLANETSCALE_REGION }}
+      RELAY_PLANETSCALE_STAGE_BRANCH: ${{ vars.PAPILOT_RELAY_PLANETSCALE_STAGE_BRANCH }}
+      RELAY_PLANETSCALE_LOGICAL_DATABASE: ${{ vars.PAPILOT_RELAY_PLANETSCALE_LOGICAL_DATABASE }}
+      RELAY_PLANETSCALE_ISOLATE_LOGICAL_DATABASES: ${{ vars.PAPILOT_RELAY_PLANETSCALE_ISOLATE_LOGICAL_DATABASES }}
+      RELAY_PLANETSCALE_CROSS_STAGE_RUNTIME_ROLES: ${{ vars.PAPILOT_RELAY_PLANETSCALE_CROSS_STAGE_RUNTIME_ROLES }}
+      RELAY_HYPERDRIVE_ORIGIN_CONNECTION_LIMIT: ${{ vars.PAPILOT_RELAY_HYPERDRIVE_ORIGIN_CONNECTION_LIMIT }}
+      RELAY_WORKER_PLACEMENT_REGION: ${{ vars.PAPILOT_RELAY_WORKER_PLACEMENT_REGION }}
+      AXIOM_ORG_ID: ${{ vars.PAPILOT_RELAY_AXIOM_ORG_ID }}
+      RELAY_AXIOM_SHARE_PROD_DATASETS: ${{ vars.PAPILOT_RELAY_AXIOM_SHARE_PROD_DATASETS }}
+      RELAY_API_ZONE_NAME: ${{ vars.PAPILOT_RELAY_API_ZONE_NAME }}
+      RELAY_TUNNEL_ZONE_NAME: ${{ vars.PAPILOT_RELAY_TUNNEL_ZONE_NAME }}
+      RELAY_DOMAIN: ${{ vars.PAPILOT_RELAY_DOMAIN }}
+      RELAY_TUNNEL_CLEANUP_MODE: ${{ vars.PAPILOT_RELAY_TUNNEL_CLEANUP_MODE }}
+      RELAY_TUNNEL_CLEANUP_CONCURRENCY: ${{ vars.PAPILOT_RELAY_TUNNEL_CLEANUP_CONCURRENCY }}
+      RELAY_LEGACY_TUNNEL_CLEANUP_MODE: ${{ vars.PAPILOT_RELAY_LEGACY_TUNNEL_CLEANUP_MODE }}
+      RELAY_LEGACY_TUNNEL_GRACE_MINUTES: ${{ vars.PAPILOT_RELAY_LEGACY_TUNNEL_GRACE_MINUTES }}
+      RELAY_ALERT_NOTIFIER_ID: ${{ vars.PAPILOT_RELAY_ALERT_NOTIFIER_ID }}
+      RELAY_WARNING_NOTIFIER_ID: ${{ vars.PAPILOT_RELAY_WARNING_NOTIFIER_ID }}
+      CLERK_PUBLISHABLE_KEY: ${{ vars.PAPILOT_RELAY_CLERK_PUBLISHABLE_KEY }}
+      CLERK_JWT_AUDIENCE: ${{ vars.PAPILOT_RELAY_CLERK_JWT_AUDIENCE }}
+      CLERK_ALLOWED_OAUTH_CLIENT_IDS: ${{ vars.PAPILOT_RELAY_CLERK_ALLOWED_OAUTH_CLIENT_IDS }}
+      APNS_ENABLED: ${{ vars.PAPILOT_RELAY_APNS_ENABLED || 'true' }}
+      APNS_ENVIRONMENT: ${{ vars.PAPILOT_RELAY_APNS_ENVIRONMENT }}
+      APNS_TEAM_ID: ${{ vars.PAPILOT_RELAY_APNS_TEAM_ID }}
+      APNS_KEY_ID: ${{ vars.PAPILOT_RELAY_APNS_KEY_ID }}
+      APNS_BUNDLE_ID: ${{ vars.PAPILOT_RELAY_APNS_BUNDLE_ID }}
+      ALCHEMY_TELEMETRY_DISABLED: "1"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+
+      - name: Install pnpm
+        run: npm install -g pnpm@12.26.0
+
+      - name: Install relay dependencies
+        working-directory: infra/relay
+        run: pnpm install --frozen-lockfile
+
+      - name: Validate, guard single plan, and run Papilot relay
+        run: node infra/relay/scripts/relay-deploy.ts "$PAPILOT_RELAY_OPERATION" --stage "$PAPILOT_RELAY_STAGE"
+        env:
+          PAPILOT_RELAY_OPERATION: ${{ inputs.operation }}
+          PAPILOT_RELAY_STAGE: ${{ inputs.stage }}
+          PAPILOT_RELAY_CLIENT_CONFIG_ENV: ${{ runner.temp }}/relay-client-config.env
+          PAPILOT_RELAY_ALLOW_PLAN_MUTATIONS: ${{ inputs.allow_plan_mutations }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.PAPILOT_RELAY_CLOUDFLARE_API_TOKEN }}
+          PLANETSCALE_API_TOKEN_ID: ${{ secrets.PAPILOT_RELAY_PLANETSCALE_API_TOKEN_ID }}
+          PLANETSCALE_API_TOKEN: ${{ secrets.PAPILOT_RELAY_PLANETSCALE_API_TOKEN }}
+          AXIOM_TOKEN: ${{ secrets.PAPILOT_RELAY_AXIOM_TOKEN }}
+          CLERK_SECRET_KEY: ${{ secrets.PAPILOT_RELAY_CLERK_SECRET_KEY }}
+          CLERK_WEBHOOK_SIGNING_SECRET: ${{ secrets.PAPILOT_RELAY_CLERK_WEBHOOK_SIGNING_SECRET }}
+          APNS_PRIVATE_KEY: ${{ secrets.PAPILOT_RELAY_APNS_PRIVATE_KEY }}
+          FCM_SERVICE_ACCOUNT: ${{ secrets.PAPILOT_RELAY_FCM_SERVICE_ACCOUNT }}
