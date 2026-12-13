@@ -52,6 +52,7 @@ try {
     const routePath = new URL(route.request().url()).pathname;
     if (routePath === '/api/state') return route.fulfill({ json: {
       version: '0.16.0', csrf: 'fixture', projects: [{ id: 'paper', name: 'My paper', path: '/papers/example', createdAt: 1 }], tasks: [], requests: [],
+      runtime: { connected: true, authenticated: false, account: null, error: null, models: [] },
     } });
     if (routePath === '/api/runtime/requirements') return route.fulfill({ json: readyRequirements });
     if (routePath === '/api/events') return route.fulfill({ contentType: 'text/event-stream', body: ': fixture\n\n' });
