@@ -1,0 +1,13 @@
+packages:
+  - .
+  - packages/*
+
+allowBuilds:
+  drizzle-kit: false
+  esbuild: true
+  skills: false
+  workerd: false
+
+overrides:
+  alchemy: 2.0.0-beta.85
+  "@vitest/browser": 5.1.2

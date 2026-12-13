@@ -39,9 +39,15 @@ function normalizeSpans(spans: [number, number][]): [number, number][] {
   return merged;
 }
 
-/** Single-pass mode-aware Typst scanner that blanks comments and raw blocks/spans
- *  while tracking code-mode string literals, code regions, and `#let` definitions. */
-export function typstScan(text: string, initialMode: "markup" | "code" = "markup"): TypstScan {
+/** Single-pass mode-aware Typst scanner that blanks comments (and optionally
+ *  raw blocks/spans) while tracking code-mode string literals, code regions,
+ *  and `#let` definitions. */
+export function typstScan(
+  text: string,
+  initialMode: "markup" | "code" = "markup",
+  options?: { blankRaw?: boolean },
+): TypstScan {
+  const blankRaw = options?.blankRaw ?? true;
   const out = text.split("");
   const codeStrings: [number, number][] = [];
   const codeRegions: [number, number][] = [];
@@ -51,8 +57,8 @@ export function typstScan(text: string, initialMode: "markup" | "code" = "markup
       if (out[k] !== "\n" && out[k] !== "\r") out[k] = " ";
   };
   type Frame = {
-    mode: "markup" | "code";
-    close: ")" | "}" | "]" | "eol";
+    mode: "markup" | "code" | "math";
+    close: ")" | "}" | "]" | "$" | "eol";
     control?: "cond" | "body";
     controlBody?: boolean;
     letStart?: number;
@@ -97,10 +103,12 @@ export function typstScan(text: string, initialMode: "markup" | "code" = "markup
   let i = 0;
   while (i < text.length) {
     const ch = text[i];
-    const inCode = mode() === "code";
+    const currentMode = mode();
+    const inCode = currentMode === "code";
+    const inMath = currentMode === "math";
 
-    // Code-mode string literals: never start comments or markup citations inside them.
-    if (inCode && ch === '"') {
+    // Code-mode and math-mode string literals: never start comments or close math inside them.
+    if ((inCode || inMath) && ch === '"') {
       const top = stack.at(-1)!;
       if (top.control === "cond") top.control = "body";
       const start = i++;
@@ -127,7 +135,7 @@ export function typstScan(text: string, initialMode: "markup" | "code" = "markup
         i++;
       }
       if (ticks === 2) {
-        blank(start, i);
+        if (blankRaw) blank(start, i);
         continue;
       }
       const fence = "`".repeat(ticks);
@@ -138,13 +146,13 @@ export function typstScan(text: string, initialMode: "markup" | "code" = "markup
       } else {
         i = text.length;
       }
-      blank(start, i);
+      if (blankRaw) blank(start, i);
       continue;
     }
 
     if (ch === "/" && text[i + 1] === "/") {
       // URL schemes like https:// in markup are auto-links, not comments.
-      if (!inCode && i > 0 && text[i - 1] === ":") {
+      if (!inCode && !inMath && i > 0 && text[i - 1] === ":") {
         i += 2;
         continue;
       }
@@ -241,12 +249,34 @@ export function typstScan(text: string, initialMode: "markup" | "code" = "markup
       continue;
     }
 
-    // Markup mode: close content block if nested inside code.
-    if (stack.length > 1 && ch === "]" && stack.at(-1)!.close === "]") {
-      i++;
-      const popped = popFrame(i);
-      finishControlBlock(i, Boolean(popped?.controlBody));
-      continue;
+    // Math mode: close on unescaped `$`; ignore bare `[` / `]` so half-open
+    // intervals like `$[0, 1)$` or `$(0, 1]$` never disturb enclosing content blocks.
+    if (inMath) {
+      if (ch === "$") {
+        i++;
+        popFrame(i);
+        continue;
+      }
+    } else {
+      // Markup mode: enter math mode on unescaped `$`.
+      if (ch === "$") {
+        stack.push({ mode: "math", close: "$" });
+        i++;
+        continue;
+      }
+      // Markup mode: balance nested `[` inside a `[...]` content block (e.g. `[%]`, `[1]`, `#emph[fast]`).
+      if (stack.length > 1 && ch === "[" && stack.at(-1)!.close === "]") {
+        stack.push({ mode: "markup", close: "]" });
+        i++;
+        continue;
+      }
+      // Markup mode: close content block if nested inside code.
+      if (stack.length > 1 && ch === "]" && stack.at(-1)!.close === "]") {
+        i++;
+        const popped = popFrame(i);
+        finishControlBlock(i, Boolean(popped?.controlBody));
+        continue;
+      }
     }
 
     // Markup -> code transitions starting with `#`.
@@ -456,13 +486,19 @@ export function typstCallLabelTarget(
   return null;
 }
 
+/** Executable `#include "..."` (and code-mode `include "..."`) paths with their character offsets. */
+export function typstIncludeMatches(
+  text: string,
+  scan?: Pick<TypstScan, "source" | "codeStrings" | "codeRegions">,
+): { target: string; index: number }[] {
+  const { source, codeStrings, codeRegions } = scan ?? typstScan(text);
+  return [...source.matchAll(/(?<![A-Za-z0-9_.\\-])(#?)include(?:\s*\(\s*|\s+)"([^"]+)"/g)]
+    .filter((match) => !insideSpan(codeStrings, match.index) && (match[1] === "#" || insideSpan(codeRegions, match.index)))
+    .map((match) => ({ target: match[2], index: match.index }));
+}
+
 /** The files a Typst file `#include`s (relative to its folder, or `/...` from the Typst root). */
-export const typstIncludes = (text: string) => {
-  const { source, codeStrings } = typstScan(text);
-  return [...source.matchAll(/(?<![A-Za-z0-9_.\\-])#include(?:\s*\(\s*|\s+)"([^"]+)"/g)]
-    .filter((match) => !insideSpan(codeStrings, match.index))
-    .map((match) => match[1]);
-};
+export const typstIncludes = (text: string) => typstIncludeMatches(text).map((match) => match.target);
 
 /** Local `#import "file.typ"` paths (excluding `@preview/...` / `@local/...` packages).
  *  Typst files always begin in markup mode, so bare `import` is recognized only inside code regions. */

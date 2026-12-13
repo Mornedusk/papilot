@@ -1,0 +1,19 @@
+{
+  "name": "@papilot/branding",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "default": "./src/index.ts"
+    },
+    "./register": {
+      "types": "./src/register.ts",
+      "default": "./src/register.ts"
+    }
+  },
+  "dependencies": {
+    "@t3tools/shared": "workspace:*"
+  }
+}

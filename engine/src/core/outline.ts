@@ -6,6 +6,7 @@ import {
   resolveTypstTarget,
   splitTypstArgs,
   typstBalanced,
+  typstIncludeMatches,
   typstLocalImports,
   typstMathSpans,
   typstScan,
@@ -241,7 +242,8 @@ function buildTypstOutline(
       return;
     }
     const localImports = importedFilesOf(file, text);
-    const { source: cleaned, codeStrings, codeRegions, letRegions } = typstScan(text),
+    const scan = typstScan(text);
+    const { source: cleaned, codeStrings, codeRegions, letRegions } = scan,
       mathSpans = typstMathSpans(cleaned, codeStrings),
       lines = sourceLines(cleaned),
       lineStarts: number[] = [];
@@ -251,6 +253,19 @@ function buildTypstOutline(
     }
     const isInactive = (offset: number) =>
       Boolean(insideSpan(codeStrings, offset) || insideSpan(letRegions, offset));
+    const includeByLine = new Map<number, string[]>();
+    const rawIncludes = typstIncludeMatches(text, scan);
+    if (rawIncludes.length) {
+      let lineNo = 0, cursor = 0;
+      for (const match of rawIncludes) {
+        for (let k = cursor; k < match.index; k++) if (text[k] === "\n") lineNo++;
+        cursor = match.index;
+        if (isInactive(match.index)) continue;
+        const list = includeByLine.get(lineNo);
+        if (list) list.push(match.target);
+        else includeByLine.set(lineNo, [match.target]);
+      }
+    }
     const first = lines.findIndex((line) => line.trim()),
       opening = first >= 0 && !isInactive(lineStarts[first]) && !insideSpan(mathSpans, lineStarts[first]) && !insideSpan(codeRegions, lineStarts[first])
         ? /^\s*(=+)[ \t]+\S/.exec(lines[first])
@@ -292,16 +307,18 @@ function buildTypstOutline(
           }
         }
       }
-      const includeMatch = !inactive ? /^\s*#include(?:\s*\(\s*|\s+)"([^"]+)"/.exec(line) : null;
-      if (includeMatch) {
+      const lineIncludes = includeByLine.get(i);
+      if (lineIncludes) {
         if (file !== main) record(file, i + 1);
-        const child = resolveTypstTarget(read, file, includeMatch[1], main, sourceDir);
-        if (child) {
-          // `#set` rules inside an `#include`d file are scoped to that file in Typst.
-          const savedNumbering = numberingEnabled;
-          walk(child, [...active, file]);
-          numberingEnabled = savedNumbering;
-        } else warnings.push(`Dynamic input needs manual review: ${file}:${i + 1}`);
+        for (const target of lineIncludes) {
+          const child = resolveTypstTarget(read, file, target, main, sourceDir);
+          if (child) {
+            // `#set` rules inside an `#include`d file are scoped to that file in Typst.
+            const savedNumbering = numberingEnabled;
+            walk(child, [...active, file]);
+            numberingEnabled = savedNumbering;
+          } else warnings.push(`Dynamic input needs manual review: ${file}:${i + 1}`);
+        }
         i++;
         continue;
       }

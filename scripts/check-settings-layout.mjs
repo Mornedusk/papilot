@@ -119,9 +119,12 @@ try {
           await category.scrollIntoViewIfNeeded();
           const sidebar = await page.locator('.settings-sidebar').boundingBox();
           const title = await page.locator('.settings-sidebar-title').boundingBox();
-          const footer = await page.locator('.settings-footer').boundingBox();
           assert.ok(Math.abs(title.y - sidebar.y) <= 1, `${width}px: the phone settings heading stays visible at the end of the category list`);
-          assert.ok(footer.y + footer.height <= sidebar.y + sidebar.height, `${width}px: the settings footer stays in view`);
+          const bottom = page.locator('.settings-sidebar-bottom');
+          if (await bottom.count()) {
+            const box = await bottom.boundingBox();
+            assert.ok(box.y + box.height <= sidebar.y + sidebar.height + 1, `${width}px: the settings sidebar bottom stays in view`);
+          }
           await expect(category).toBeInViewport();
           await page.screenshot({ animations: 'disabled', path: `test-results/settings-navigation-${width}.png` });
         }

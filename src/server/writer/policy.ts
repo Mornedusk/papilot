@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { pathIdentity, realPath } from '../real-path.ts';
 
 // Which of Papilot Writer's actions run without asking. Reading files anywhere
 // on this computer (the paper, attachments, experiment folders or other papers)
@@ -33,26 +34,114 @@ export interface Inside { abs: string; rel: string }
 /** Any readable path on the host: worktree-relative when inside, else absolute. */
 export interface ReadablePath { abs: string; rel: string; inside: boolean }
 
-// The nearest existing ancestor's real path, so a symlink cannot lead out.
-function realAncestor(target: string) {
-  let current = target;
-  for (;;) {
-    try { return path.join(fs.realpathSync(current), path.relative(current, target)); }
-    catch { const parent = path.dirname(current); if (parent === current) return target; current = parent; }
+const MAX_SYMLINK_HOPS = 40;
+const SEP_RE = process.platform === 'win32' ? /[\\/]+/ : /\/+/;
+
+function stripWinPrefix(value: string): string {
+  if (process.platform !== 'win32') return value;
+  if (/^(?:\\\\\?\\|\\\?\?\\)UNC\\/i.test(value)) return '\\\\' + value.slice(8);
+  if (/^(?:\\\\\?\\|\\\?\?\\)[A-Za-z]:/.test(value)) return value.slice(4);
+  return value;
+}
+
+function splitPath(baseDir: string, target: string): { base: string; parts: string[] } {
+  const cleaned = stripWinPrefix(target);
+  if (path.isAbsolute(cleaned)) {
+    const parsedRoot = path.parse(cleaned).root;
+    const rest = cleaned.slice(parsedRoot.length);
+    const base = path.normalize(
+      process.platform === 'win32' && (parsedRoot === '\\' || parsedRoot === '/')
+        ? path.parse(baseDir).root
+        : parsedRoot,
+    );
+    return { base, parts: rest ? rest.split(SEP_RE).filter(Boolean) : [] };
   }
+  if (process.platform === 'win32' && /^[A-Za-z]:/.test(cleaned)) {
+    const driveBase = path.resolve(baseDir, cleaned.slice(0, 2));
+    const driveRoot = path.parse(driveBase).root;
+    const prefixParts = driveBase.slice(driveRoot.length).split(SEP_RE).filter(Boolean);
+    const restParts = cleaned.slice(2).split(SEP_RE).filter(Boolean);
+    return { base: path.normalize(driveRoot), parts: [...prefixParts, ...restParts] };
+  }
+  return { base: baseDir, parts: cleaned ? cleaned.split(SEP_RE).filter(Boolean) : [] };
+}
+
+// Resolves symlinks component by component, including dangling leaf and intermediate
+// symlinks, so a broken link cannot hide an escape outside the worktree or into `.git/`.
+function resolveSymlinks(base: string, target: string, display: string): { path: string; accessError?: NodeJS.ErrnoException } {
+  const initial = splitPath(base, target);
+  let current = initial.base;
+  const queue = [...initial.parts];
+  let hops = 0;
+  let accessError: NodeJS.ErrnoException | undefined;
+
+  while (queue.length > 0) {
+    const part = queue.shift()!;
+    if (part === '.') continue;
+    if (part === '..') {
+      current = path.dirname(current);
+      continue;
+    }
+    const next = path.join(current, part);
+    let stat: fs.Stats;
+    try {
+      stat = fs.lstatSync(next);
+    } catch (error) {
+      const err = error as NodeJS.ErrnoException;
+      if (err.code === 'ENOENT' || err.code === 'ENOTDIR') {
+        current = next;
+        continue;
+      }
+      if (err.code === 'ELOOP') {
+        throw toolError(`${display} could not be resolved because it contains too many symbolic links.`);
+      }
+      accessError ??= err;
+      current = next;
+      continue;
+    }
+    if (stat.isSymbolicLink()) {
+      hops += 1;
+      if (hops > MAX_SYMLINK_HOPS) {
+        throw toolError(`${display} could not be resolved because it contains too many symbolic links.`);
+      }
+      let linkTarget: string;
+      try {
+        linkTarget = fs.readlinkSync(next);
+      } catch (error) {
+        const err = error as NodeJS.ErrnoException;
+        accessError ??= err;
+        current = next;
+        continue;
+      }
+      const expanded = splitPath(current, linkTarget);
+      current = expanded.base;
+      queue.unshift(...expanded.parts);
+      continue;
+    }
+    current = next;
+  }
+
+  return { path: pathIdentity(current), accessError };
+}
+
+const isOutside = (rel: string) => rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel);
+
+function isGitSegment(part: string): boolean {
+  const base = process.platform === 'win32' ? part.split(':')[0] : part;
+  return base.replace(/[. ]+$/, '').toLowerCase() === '.git';
 }
 
 /** Resolves any readable path: worktree-relative, `~/...`, or absolute anywhere on the machine. */
 export function resolveReadPath(cwd: string, file: string): ReadablePath {
   if (typeof file !== 'string' || !file.trim()) throw toolError('Give a file or folder path.');
   if (file.includes('\0')) throw toolError('The path contains a NUL character.');
-  const root = fs.realpathSync(cwd);
+  const root = realPath(cwd);
   const raw = file.trim().replace(/^@/, '');
   const expanded = raw === '~' ? os.homedir() : /^~[\\/]/.test(raw) ? path.join(os.homedir(), raw.slice(2)) : raw;
   const abs = path.resolve(root, expanded);
-  const real = realAncestor(abs);
+  const real = resolveSymlinks(root, abs, file).path;
   const rel = path.relative(root, real);
-  const inside = !rel.startsWith('..') && !path.isAbsolute(rel);
+  const inside = !isOutside(rel);
   return { abs, rel: inside ? (rel ? rel.split(path.sep).join('/') : '.') : abs, inside };
 }
 
@@ -60,17 +149,22 @@ export function resolveReadPath(cwd: string, file: string): ReadablePath {
 export function resolveInside(cwd: string, file: string): Inside {
   if (typeof file !== 'string' || !file.trim()) throw toolError('Give a file path relative to the task worktree.');
   if (file.includes('\0')) throw toolError('The path contains a NUL character.');
-  const root = fs.realpathSync(cwd);
-  const lexical = path.resolve(root, file.trim().replace(/^@/, ''));
-  const abs = realAncestor(lexical);
+  const root = realPath(cwd);
+  const raw = file.trim().replace(/^@/, '');
+  const { path: abs, accessError } = resolveSymlinks(root, raw, file);
   const rel = path.relative(root, abs);
-  if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) {
-    if (!rel && abs === root) return { abs, rel: '.' };
+  if (isOutside(rel)) {
     throw toolError(`${file} is outside the task worktree. Papilot Writer only works inside the paper's task worktree.`);
   }
-  const parts = rel.split(path.sep).map(part => part.toLowerCase());
-  if (parts.includes('.git')) throw toolError(`${file} is inside Git's own folder, which Papilot Writer never touches.`);
-  return { abs, rel: rel.split(path.sep).join('/') };
+  if (!rel) {
+    if (abs !== root) throw toolError(`${file} is outside the task worktree. Papilot Writer only works inside the paper's task worktree.`);
+    if (accessError) throw toolError(`${file} could not be accessed: ${accessError.message}`);
+    return { abs, rel: '.' };
+  }
+  const parts = rel.split(path.sep);
+  if (parts.some(isGitSegment)) throw toolError(`${file} is inside Git's own folder, which Papilot Writer never touches.`);
+  if (accessError) throw toolError(`${file} could not be accessed: ${accessError.message}`);
+  return { abs, rel: parts.join('/') };
 }
 
 /** Whether an action on a worktree path runs, asks or is refused. */

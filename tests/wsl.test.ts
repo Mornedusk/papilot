@@ -6,7 +6,7 @@ import os from 'node:os';
 import { spawn } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 import http from 'node:http';
-import { decodeWsl, linuxArgs, linuxPath, readEnvironment, saveEnvironment, validEnvironment, reachableWsl } from '../desktop/wsl.ts';
+import { decodeWsl, linuxArgs, linuxPath, prepareWsl, readEnvironment, saveEnvironment, startWsl, validEnvironment, reachableWsl, wslCommand } from '../desktop/wsl.ts';
 
 test('WSL readiness rejects another Papilot and unrelated services on the Windows port', async () => {
   let health: any = { name: 'Papilot', desktopInstance: 'different-instance' };
@@ -360,5 +360,72 @@ for (const { updating, active, health } of [
     if (child.exitCode === null && child.signalCode === null) { const ended = new Promise(resolve => child.once('exit', resolve)); child.kill('SIGKILL'); await ended; }
     for (const pid of launches()) if (alive(pid)) process.kill(pid, 'SIGKILL');
     fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('wslCommand waits for close so trailing stdout is preserved and startWsl/prepareWsl survive stdin EPIPE', { skip: process.platform === 'win32' }, async () => {
+  // 1. wslCommand waits for stdio 'close' rather than 'exit'.
+  const out = await wslCommand(['-c', '(sleep 0.03; printf "PAPILOT_NODE:ok\\n") &'], 5000, '/bin/sh');
+  assert.equal(out, 'PAPILOT_NODE:ok');
+
+  // 2. startWsl & prepareWsl handle stdin EPIPE without throwing uncaught stream errors,
+  //    and prepareWsl waits for stdio 'close' so trailing progress lines are preserved.
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'papilot-wsl-epipe-'));
+  try {
+    const log = path.join(dir, 'backend.log');
+    const bridge = await startWsl({
+      distribution: 'Ubuntu',
+      assets: dir,
+      fingerprint: '',
+      nodeMajor: '22',
+      port: 0,
+      log,
+      spawnChild: async () => spawn(
+        process.execPath,
+        ['--input-type=module', '-e', 'import fs from "node:fs"; fs.closeSync(0); console.log("STDIN_CLOSED"); setTimeout(() => process.exit(0), 5000);'],
+        { stdio: ['pipe', 'pipe', 'pipe'] },
+      ),
+    });
+    // Avoid unhandled rejection on ready since this dummy child exits without papilot:ready.
+    bridge.ready.catch(() => {});
+    const deadline = performance.now() + 5000;
+    while (performance.now() < deadline && (!fs.existsSync(log) || !fs.readFileSync(log, 'utf8').includes('STDIN_CLOSED'))) {
+      await new Promise(resolve => setTimeout(resolve, 15));
+    }
+    assert.match(fs.readFileSync(log, 'utf8'), /STDIN_CLOSED/);
+    bridge.send({ type: 'papilot:ping' });
+    await assert.rejects(bridge.idle());
+    await bridge.stop();
+
+    // prepareWsl preserves trailing progress output written by a background child after exit.
+    const progress: string[] = [];
+    await prepareWsl(
+      'Ubuntu',
+      dir,
+      step => progress.push(step),
+      undefined,
+      async () => spawn('/bin/sh', ['-c', '(sleep 0.03; printf "PROGRESS:done\\n") &'], { stdio: ['pipe', 'pipe', 'pipe'] }),
+    );
+    assert.match(progress.join(''), /PROGRESS:done/);
+
+    // prepareWsl aborting after the child closed stdin does not emit uncaught EPIPE.
+    const ac = new AbortController();
+    await assert.rejects(prepareWsl(
+      'Ubuntu',
+      dir,
+      () => {},
+      ac.signal,
+      async () => {
+        const c = spawn(
+          process.execPath,
+          ['--input-type=module', '-e', 'import fs from "node:fs"; fs.closeSync(0); console.log("PROGRESS:closed"); setTimeout(() => process.exit(1), 150);'],
+          { stdio: ['pipe', 'pipe', 'pipe'] },
+        );
+        c.stdout.on('data', chunk => { if (String(chunk).includes('PROGRESS:closed')) ac.abort(); });
+        return c;
+      },
+    ), /WSL setup/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });

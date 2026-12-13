@@ -18,14 +18,25 @@ export function saveEnvironment(data: string, value: Environment) {
 }
 export const decodeWsl = (buffer: Buffer) => (buffer.includes(0) ? buffer.toString('utf16le') : buffer.toString('utf8')).replace(/^\uFEFF/, '').trim();
 const wsl = () => path.join(process.env.SystemRoot || 'C:\\Windows', 'System32/wsl.exe');
-export async function wslCommand(args: string[], timeout = 30000) {
+export async function wslCommand(args: string[], timeout = 30000, executable = wsl()) {
   return new Promise<string>((resolve, reject) => {
-    const child = spawn(wsl(), args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn(executable, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
     const out: Buffer[] = [], err: Buffer[] = [];
-    const timer = setTimeout(() => { terminateTree(child, 'SIGKILL'); reject(new Error('WSL did not respond. Open the distribution in Windows Terminal and try again.')); }, timeout);
+    let settled = false;
+    const finish = (error?: Error, output?: string) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (error) reject(error); else resolve(output ?? '');
+    };
+    const timer = setTimeout(() => { terminateTree(child, 'SIGKILL'); finish(new Error('WSL did not respond. Open the distribution in Windows Terminal and try again.')); }, timeout);
     child.stdout.on('data', data => out.push(data)); child.stderr.on('data', data => err.push(data));
-    child.once('error', error => { clearTimeout(timer); reject(error); });
-    child.once('exit', code => { clearTimeout(timer); code === 0 ? resolve(decodeWsl(Buffer.concat(out))) : reject(new Error(decodeWsl(Buffer.concat(err.length ? err : out)) || 'WSL command failed.')); });
+    child.once('error', error => finish(error));
+    // Wait for 'close' so buffered stdout/stderr chunks finish draining after the child exits.
+    child.once('close', code => {
+      if (code === 0) finish(undefined, decodeWsl(Buffer.concat(out)));
+      else finish(new Error(decodeWsl(Buffer.concat(err.length ? err : out)) || 'WSL command failed.'));
+    });
   });
 }
 export async function distributions() {
@@ -69,17 +80,59 @@ async function launchWsl(distribution: string, assets: string, action: 'install'
   const config = Buffer.from(JSON.stringify({ ...extra, id: archive.id, archive: source })).toString('base64');
   return spawn(wsl(), linuxArgs(distribution, 'exec "$1" "$2" "$3" "$4"', [info.node, script, action, config]), { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
 }
-export async function prepareWsl(distribution: string, assets: string, progress: (text: string) => void, signal?: AbortSignal) {
-  const child = await launchWsl(distribution, assets, 'install', {});
+function safeEndStdin(child: ChildProcess, payload?: string) {
+  const stdin = child.stdin;
+  if (!stdin || stdin.destroyed || stdin.writableEnded) return;
+  try {
+    if (payload === undefined) stdin.end();
+    else stdin.end(payload);
+  } catch { /* pipe already closed */ }
+}
+
+function safeWriteStdin(child: ChildProcess, payload: string, callback?: (error?: Error | null) => void) {
+  const stdin = child.stdin;
+  if (child.exitCode !== null || child.signalCode !== null || !stdin || stdin.destroyed || stdin.writableEnded) {
+    callback?.(new Error('The WSL backend closed its connection.'));
+    return false;
+  }
+  try {
+    stdin.write(payload, error => { callback?.(error); });
+    return true;
+  } catch (error) {
+    callback?.(error instanceof Error ? error : new Error(String(error)));
+    return false;
+  }
+}
+
+export async function prepareWsl(
+  distribution: string,
+  assets: string,
+  progress: (text: string) => void,
+  signal?: AbortSignal,
+  spawnChild?: () => Promise<ChildProcess>,
+) {
+  const child = spawnChild ? await spawnChild() : await launchWsl(distribution, assets, 'install', {});
+  child.stdin?.on('error', () => {});
   return new Promise<void>((resolve, reject) => {
-    const cancel = () => { child.stdin.end(); };
+    let settled = false;
+    const finish = (error?: Error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', cancel);
+      if (error) reject(error); else resolve();
+    };
+    const cancel = () => { safeEndStdin(child); };
     signal?.addEventListener('abort', cancel, { once: true });
     if (signal?.aborted) cancel();
-    const timer = setTimeout(() => { child.stdin.end(); terminateTree(child); reject(new Error('WSL setup timed out. Check the npm connection inside WSL and retry.')); }, 15 * 60000);
+    const timer = setTimeout(() => { safeEndStdin(child); terminateTree(child); finish(new Error('WSL setup timed out. Check the npm connection inside WSL and retry.')); }, 15 * 60000);
     const output = (data: Buffer) => progress(data.toString('utf8').replace(/PAPILOT_CONTROL:.*\n/g, ''));
-    child.stdout.on('data', output); child.stderr.on('data', output);
-    child.once('error', error => { clearTimeout(timer); reject(error); });
-    child.once('exit', code => { clearTimeout(timer); signal?.removeEventListener('abort', cancel); code === 0 && !signal?.aborted ? resolve() : reject(new Error(signal?.aborted ? 'WSL setup canceled.' : 'WSL setup failed. Check the setup output, install Node.js 22.22+ and npm in this distribution, then retry.')); });
+    child.stdout?.on('data', output); child.stderr?.on('data', output);
+    child.once('error', error => finish(error));
+    child.once('close', code => {
+      if (code === 0 && !signal?.aborted) finish();
+      else finish(new Error(signal?.aborted ? 'WSL setup canceled.' : 'WSL setup failed. Check the setup output, install Node.js 22.22+ and npm in this distribution, then retry.'));
+    });
   });
 }
 // The same localhost port can belong to different servers on Windows and in
@@ -99,21 +152,26 @@ export async function startWsl(options: {
   distribution: string; assets: string; fingerprint: string; nodeMajor: string; port: number; log: string;
   installerMode?: string; assetKey?: string | null; directAssetKey?: string | null;
   installerResult?: { phase: 'updated' | 'failed'; version?: string | null; error?: string | null };
+  spawnChild?: () => Promise<ChildProcess>;
 }) {
-  const child = await launchWsl(options.distribution, options.assets, 'serve', {
-    fingerprint: options.fingerprint,
-    nodeMajor: options.nodeMajor,
-    port: options.port,
-    probe: Boolean(process.env.PAPILOT_UPDATE_PROBE),
-    data: process.env.PAPILOT_WSL_DATA,
-    installerMode: options.installerMode,
-    assetKey: options.assetKey || undefined,
-    directAssetKey: options.directAssetKey || undefined,
-    installerResult: options.installerResult || undefined,
-  });
+  const child = options.spawnChild
+    ? await options.spawnChild()
+    : await launchWsl(options.distribution, options.assets, 'serve', {
+      fingerprint: options.fingerprint,
+      nodeMajor: options.nodeMajor,
+      port: options.port,
+      probe: Boolean(process.env.PAPILOT_UPDATE_PROBE),
+      data: process.env.PAPILOT_WSL_DATA,
+      installerMode: options.installerMode,
+      assetKey: options.assetKey || undefined,
+      directAssetKey: options.directAssetKey || undefined,
+      installerResult: options.installerResult || undefined,
+    });
+  // Prevent async EPIPE errors on a closing WSL bridge pipe from crashing the Electron main process.
+  child.stdin?.on('error', () => {});
   fs.mkdirSync(path.dirname(options.log), { recursive: true });
   const log = fs.createWriteStream(options.log, { flags: 'a' });
-  child.stderr.pipe(log, { end: false });
+  child.stderr?.pipe(log, { end: false });
   const controller = new AbortController();
   let rebinds = 0, generation = 0, rejectReady: (error: Error) => void;
   const verifyReady = async (value: any) => {
@@ -124,12 +182,12 @@ export async function startWsl(options: {
       const reachable = await reachableWsl(url.origin, value.instance, controller.signal);
       if (controller.signal.aborted || cycle !== generation) return;
       if (reachable) { rebinds = 0; child.emit('message', value); return; }
-      if (++rebinds <= 2) { child.stdin.write(JSON.stringify({ type: 'papilot:rebind', instance: value.instance }) + '\n'); return; }
+      if (++rebinds <= 2 && safeWriteStdin(child, JSON.stringify({ type: 'papilot:rebind', instance: value.instance }) + '\n')) return;
       throw new Error('Windows could not reach this Papilot instance in WSL. Check localhost forwarding and reopen Papilot.');
     } catch (error) { rejectReady(error instanceof Error ? error : new Error(String(error))); void stop(); }
   };
   let pending = '';
-  child.stdout.on('data', data => {
+  child.stdout?.on('data', data => {
     pending += data.toString('utf8');
     let at;
     while ((at = pending.indexOf('\n')) >= 0) {
@@ -138,7 +196,7 @@ export async function startWsl(options: {
       else log.write(line + '\n');
     }
   });
-  child.once('exit', () => { controller.abort(); log.end(); });
+  child.once('close', () => { controller.abort(); log.end(); });
   const ready = new Promise<string>((resolve, reject) => {
     rejectReady = error => { clearTimeout(timer); reject(error); };
     const timer = setTimeout(() => reject(new Error('The WSL backend did not start. See the backend log.')), 90000);
@@ -159,12 +217,10 @@ export async function startWsl(options: {
     // Allow the bridge to wait for the backend's graceful stop and forced exit.
     const timer = setTimeout(() => { terminateTree(child); resolve(); }, 18000);
     child.once('exit', () => { clearTimeout(timer); resolve(); });
-    child.stdin.end(JSON.stringify({ type: 'papilot:shutdown' }) + '\n');
+    safeEndStdin(child, JSON.stringify({ type: 'papilot:shutdown' }) + '\n');
   });
-  const send = (message: Record<string, unknown>) => {
-    if (child.exitCode !== null || child.signalCode !== null || child.stdin.destroyed || child.stdin.writableEnded) return false;
-    try { child.stdin.write(JSON.stringify(message) + '\n'); return true; }
-    catch { return false; }
-  };
-  return { child: child as ChildProcess, ready, stop, send, idle: () => idleCheck(child, message => { child.stdin.write(JSON.stringify(message) + '\n'); }) };
+  const send = (message: Record<string, unknown>) => safeWriteStdin(child, JSON.stringify(message) + '\n');
+  return { child: child as ChildProcess, ready, stop, send, idle: () => idleCheck(child, message => new Promise<void>((resolve, reject) => {
+    safeWriteStdin(child, JSON.stringify(message) + '\n', error => { if (error) reject(error); else resolve(); });
+  })) };
 }

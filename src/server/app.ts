@@ -40,9 +40,10 @@ import { gitOverview } from './git-overview.ts';
 import { findSkill, listedSkill, loadSkills } from './skills.ts';
 import { documentFormat } from './paper-format.ts';
 import { registerSkillRoutes } from './skill-routes.ts';
+import { SkillLibrary } from './skill-library.ts';
 import { registerMemoryRoutes } from './memory-routes.ts';
-import { type Listener, equals, guard } from './access.ts';
-import { isTaskReviewNote, isAgentId, isMarkKind, PRESET_QUICK_NOTES, QUICK_NOTE_LIMIT, type AgentId, type Annotation, type EvidenceMark, type LibraryReport, type AnnotationBatch, type AnnotationBatchResult, type NoteReturnState, type NoteSummary, type QuickNote, type SourceFile, type Task } from '../shared.ts';
+import { type Listener, equals, getTunnelSession, guard } from './access.ts';
+import { isTaskReviewNote, isAgentId, isMarkKind, PRESET_QUICK_NOTES, QUICK_NOTE_LIMIT, validateQuickNotes, type AgentId, type Annotation, type EvidenceMark, type LibraryReport, type AnnotationBatch, type AnnotationBatchResult, type NoteReturnState, type NoteSummary, type QuickNote, type SourceFile, type Task } from '../shared.ts';
 import type { SourceFileRead } from '../../engine/src/types.ts';
 import { parseGroupInstructions } from '../note-groups.ts';
 import { noteOptionContext, noteOptionsKey, replacesProposal } from './note-options.ts';
@@ -66,6 +67,9 @@ import { findExecutable } from '../../bin/agent-paths.mjs';
 import { OverleafService } from './overleaf/service.ts';
 import { registerOverleafRoutes } from './overleaf/routes.ts';
 import { resolveHostChrome, type HostChromeConfig } from './host-chrome.ts';
+import type { ConnectService } from './connect/service.ts';
+import { isRemoteProxiedRequest, registerConnectRoutes } from './connect/routes.ts';
+import { isConnectTunnelRequest } from './security.ts';
 
 const importsByWorkspace = new WeakMap<Workspace, PaperImports>();
 const overleafByWorkspace = new WeakMap<Workspace, OverleafService>();
@@ -128,24 +132,69 @@ function notePaper(value: unknown, rounds: number): NonNullable<NoteSummary['pap
   return { page: paper.page as number, rects, ...(paper.round ? { round: paper.round as number } : paper.key ? { key: paper.key as string } : paper.build ? { build: paper.build as string } : {}) };
 }
 function readQuickNotes(value: unknown): QuickNote[] {
-  const invalid = () => new Error('Invalid quick notes.');
-  if (!Array.isArray(value) || !value.length || value.length > QUICK_NOTE_LIMIT) throw invalid();
-  const ids = new Set<string>();
-  return value.map(entry => {
-    const { id, label, instruction, icon } = (entry && typeof entry === 'object' ? entry : {}) as Record<string, unknown>;
-    if (typeof id !== 'string' || !/^[a-z0-9-]{1,40}$/.test(id) || ids.has(id)) throw invalid();
-    ids.add(id);
-    const text = (field: unknown, max?: number) => {
-      if (field === undefined) return undefined;
-      const clean = typeof field === 'string' ? field.trim() : '';
-      if (!clean || (max !== undefined && clean.length > max)) throw invalid();
-      return clean;
-    };
-    const name = text(label, 40)?.replace(/[·\s]+/g, ' '), said = text(instruction);
-    if ((!name || !said) && !PRESET_QUICK_NOTES.includes(id)) throw invalid();
-    if (icon !== undefined && (typeof icon !== 'string' || !/^[a-zA-Z]{1,40}$/.test(icon))) throw invalid();
-    return { id, ...(name ? { label: name } : {}), ...(said ? { instruction: said } : {}), ...(icon ? { icon } : {}) };
-  });
+  const valid = validateQuickNotes(value);
+  if (!valid) throw new Error('Invalid quick notes.');
+  return valid;
+}
+
+const DEFAULT_PRESET_QUICK_NOTES: QuickNote[] = PRESET_QUICK_NOTES.map(id => ({ id }));
+function isDefaultPresetQuickNotes(notes: QuickNote[]): boolean {
+  return notes.length === DEFAULT_PRESET_QUICK_NOTES.length
+    && notes.every((note, index) => note.id === DEFAULT_PRESET_QUICK_NOTES[index]!.id && !note.label && !note.instruction && !note.icon);
+}
+
+function mergeConcurrentQuickNotes(
+  base: QuickNote[] | undefined,
+  local: QuickNote[] | undefined,
+  current: QuickNote[] | undefined,
+): { ok: true; value: QuickNote[] | undefined } | { ok: false; error: string } {
+  const bList = base ?? DEFAULT_PRESET_QUICK_NOTES;
+  const lList = local ?? DEFAULT_PRESET_QUICK_NOTES;
+  const rList = current ?? DEFAULT_PRESET_QUICK_NOTES;
+  const baseMap = new Map(bList.map(item => [item.id, item]));
+  const localMap = new Map(lList.map(item => [item.id, item]));
+  const remoteMap = new Map(rList.map(item => [item.id, item]));
+  const sameOrder = (a: string[], b: string[]) => a.length === b.length && a.every((id, idx) => id === b[idx]);
+  const bIds = bList.map(item => item.id);
+  const lIds = lList.map(item => item.id);
+  const rIds = rList.map(item => item.id);
+  const localReordered = !sameOrder(lIds.filter(id => baseMap.has(id)), bIds.filter(id => localMap.has(id)));
+  const remoteReordered = !sameOrder(rIds.filter(id => baseMap.has(id)), bIds.filter(id => remoteMap.has(id)));
+  const localChanged = JSON.stringify(lList) !== JSON.stringify(bList);
+  const remoteChanged = JSON.stringify(rList) !== JSON.stringify(bList);
+  const orderedIds: string[] = [];
+  const seen = new Set<string>();
+  const sources = (localChanged && !remoteChanged) || (localReordered && !remoteReordered)
+    ? [lList, rList, bList]
+    : [rList, lList, bList];
+  for (const list of sources) {
+    for (const item of list) {
+      if (!seen.has(item.id)) {
+        seen.add(item.id);
+        orderedIds.push(item.id);
+      }
+    }
+  }
+  const out: QuickNote[] = [];
+  for (const id of orderedIds) {
+    const b = baseMap.get(id);
+    const l = localMap.get(id);
+    const r = remoteMap.get(id);
+    const sameLB = JSON.stringify(l ?? null) === JSON.stringify(b ?? null);
+    const sameRB = JSON.stringify(r ?? null) === JSON.stringify(b ?? null);
+    if (!sameLB) {
+      if (l !== undefined) out.push(l);
+    } else if (!sameRB) {
+      if (r !== undefined) out.push(r);
+    } else if (l !== undefined) {
+      out.push(l);
+    }
+  }
+  if (out.length > QUICK_NOTE_LIMIT) {
+    return { ok: false, error: 'Quick notes exceed the sync limit.' };
+  }
+  const finalList = out.length > 0 ? out : (lList.length > 0 ? lList : rList);
+  return { ok: true, value: isDefaultPresetQuickNotes(finalList) ? undefined : finalList };
 }
 
 export interface AppOptions {
@@ -164,6 +213,7 @@ export interface AppOptions {
   library?: Library;
   singlePaper?: boolean;
   hostChrome?: HostChromeConfig | null;
+  connect?: ConnectService;
 }
 
 // Serve the local workspace, including authenticated personal Tailscale access.
@@ -232,13 +282,15 @@ export async function buildApp(options: AppOptions) {
     if (['annotation_create', 'annotation_update', 'annotation_delete', 'annotation_restore'].includes(args[1])) manuscripts.emit('change');
     return result;
   };
-  const app = Fastify({ logger: false, bodyLimit: Number.MAX_SAFE_INTEGER });
+  // Default 4 MiB cap protects buffered JSON routes from unbounded RAM growth;
+  // larger JSON endpoints set explicit per-route limits and file uploads stream.
+  const app = Fastify({ logger: false, bodyLimit: 4 * 1024 * 1024 });
   if (!options.library) app.addHook('onClose', async () => { await stopLibrary(); });
   if (ownsOverleaf) app.addHook('onClose', async () => { await overleaf.stop(); });
   const buildSettingsChanged = (projectId: string) => changes.buildSettingsChanged(projectId);
   manuscripts.on('build-settings', buildSettingsChanged);
   app.addHook('onClose', async () => { manuscripts.off('build-settings', buildSettingsChanged); });
-  guard(app, { listener, csrf: options.csrf });
+  guard(app, { listener, csrf: options.csrf, connect: options.connect });
   const updateRequests = new WeakMap<object, () => void>();
   app.addHook('onRequest', async (request, reply) => {
     if (!options.updates || !/^\/(api|review)\//.test(request.url) || /^\/api\/(?:updates(?:\/|$)|health(?:\?|$)|events(?:\?|$)|state(?:\?|$))/.test(request.url)) return;
@@ -266,12 +318,20 @@ export async function buildApp(options: AppOptions) {
   const documentSync = new DocumentSync(refreshManuscript, id => serialGit.busyFor(id) || workspace.writingPaper(id));
   for (const paper of store.projects()) documentSync.watch(paper);
   app.addHook('onClose', async () => documentSync.stop());
+  const withDocumentSync = async <T>(projectId: string, work: () => Promise<T>, options?: { abortOnExternal?: boolean }): Promise<T> => {
+    if (documentSync.syncNow(projectId) && options?.abortOnExternal) {
+      throw Object.assign(new Error('The current version changed. Refresh the history and try again.'), { statusCode: 409 });
+    }
+    try { return await work(); }
+    finally { documentSync.syncNow(projectId); }
+  };
   // Refresh when a Git action or a decision on the paper's own uncommitted
   // changes can have changed its files. A task changes them when it is
   // applied, or, for one that writes accepted changes directly, once its
   // last pending change is decided ('decided' below).
   const WRITES = /^\/api\/projects\/:id\/git\/(?!history\/)|^\/review\/:projectId\/api\/changes\/(?:decide|undo)$/;
   app.addHook('onResponse', async (request, reply) => {
+    if (isRemoteProxiedRequest(request)) return;
     if (request.method !== 'POST' || reply.statusCode >= 400 || !WRITES.test(request.routeOptions.url || '')) return;
     const params = (request.params || {}) as Record<string, string>;
     refreshManuscript(params.projectId ?? params.id);
@@ -282,14 +342,22 @@ export async function buildApp(options: AppOptions) {
     const { message, statusCode, errorValues } = error as Error & { statusCode?: number; errorValues?: Record<string, string | number> };
     reply.code(statusCode || 400).send({ error: message, ...(errorValues && { errorValues }) });
   });
-  registerSkillRoutes(app, store);
+  const skillLibrary = new SkillLibrary();
+  registerSkillRoutes(app, store, skillLibrary);
   registerMemoryRoutes(app, store, () => workspace.memory, refreshManuscript);
   registerAiReviewRoutes(app, store, manuscripts);
   const project = (param = 'id') => ({ config: { resource: { project: param } } }), task = { config: { resource: { task: 'id' } } };
   registerOverleafRoutes(app, overleaf, () => project(), request => isLocalRequest(request.headers, listener.port));
-  app.addContentTypeParser('application/octet-stream', { parseAs: 'buffer' }, (_request, body, done) => done(null, body));
+  if (options.connect) {
+    options.connect.bindSettingsSources({
+      store,
+      getMemory: () => workspace.memory,
+      skillLibrary,
+      onServerPreferencesChanged: () => workspace.syncPreferenceRuntimes(),
+    });
+    await registerConnectRoutes(app, options.connect, options.csrf, () => listener.port);
+  }
   app.register(async uploads => {
-    uploads.removeContentTypeParser('application/octet-stream');
     uploads.addContentTypeParser('application/octet-stream', (_request, payload, done) => done(null, payload));
     uploads.post<{ Params: { id: string } }>('/api/projects/:id/attachments', project(), async (request, reply) => {
       if (!request.body || typeof (request.body as NodeJS.ReadableStream).pipe !== 'function') throw new Error('Upload a file as binary data.');
@@ -302,6 +370,7 @@ export async function buildApp(options: AppOptions) {
       const closed = () => { if (!reply.raw.writableFinished) aborted(); };
       request.raw.on('aborted', aborted);
       reply.raw.on('close', closed);
+      if (request.raw.aborted || request.raw.destroyed || (reply.raw.destroyed && !reply.raw.writableFinished)) aborted();
       try { return await workspace.attachments.uploadStream(request.params.id, name, request.body as NodeJS.ReadableStream, controller.signal); }
       finally { request.raw.off('aborted', aborted); reply.raw.off('close', closed); }
     });
@@ -441,10 +510,15 @@ export async function buildApp(options: AppOptions) {
     // Check the backend environment (Linux when using WSL), again on each poll
     // so installing Git unlocks version management without a page reload.
     const host = resolveHostChrome(options.hostChrome, request.headers, request.raw.socket.remoteAddress);
+    const connectState = options.connect && !host ? {
+      ...options.connect.status(),
+      remote: isConnectTunnelRequest(request.headers, request.raw.socket.remoteAddress, options.connect.tunnelHostname()),
+    } : undefined;
     const body = JSON.stringify({
       ...workspace.snapshot(),
       ...(options.singlePaper ? { singlePaper: true as const } : {}),
       ...(host ? { host } : {}),
+      ...(connectState ? { connect: connectState } : {}),
       gitAvailable: Boolean(findExecutable('git')),
       overleaf: overleaf.state(),
       csrf: options.csrf,
@@ -458,9 +532,20 @@ export async function buildApp(options: AppOptions) {
   });
   // Quick notes for the magic pen. None saved means the presets.
   app.get('/api/quick-notes', () => ({ quickNotes: store.preference<QuickNote[]>('quick-notes') || null }));
-  app.post('/api/quick-notes', request => {
-    const value = (request.body as any)?.quickNotes;
-    const quickNotes = value === null ? undefined : readQuickNotes(value);
+  app.post('/api/quick-notes', (request, reply) => {
+    const body = (request.body as Record<string, unknown> | undefined) || {};
+    const value = body.quickNotes;
+    let quickNotes = value === null ? undefined : readQuickNotes(value);
+    if (Object.prototype.hasOwnProperty.call(body, 'baseQuickNotes')) {
+      const base = body.baseQuickNotes === null ? undefined : readQuickNotes(body.baseQuickNotes);
+      const storedCurrent = store.preference<QuickNote[]>('quick-notes');
+      const current = storedCurrent ? (validateQuickNotes(storedCurrent) ?? storedCurrent) : undefined;
+      if (JSON.stringify(current ?? null) !== JSON.stringify(base ?? null)) {
+        const merged = mergeConcurrentQuickNotes(base, quickNotes, current);
+        if (!merged.ok) return reply.code(409).send({ error: merged.error });
+        quickNotes = merged.value;
+      }
+    }
     store.savePreference('quick-notes', quickNotes);
     return { quickNotes: quickNotes || null };
   });
@@ -562,7 +647,28 @@ export async function buildApp(options: AppOptions) {
   });
   const eventStreams = new Set<ServerResponse>();
   app.addHook('preClose', async () => { for (const stream of eventStreams) stream.end(); });
+  const SYNCED_SERVER_WRITES = /^\/api\/(?:quick-notes|quick-model|agent-settings|note-alternatives|indirect-changes|preferences\/|memory|skills|agents\/|collaboration|chatgpt-pro|tasks\/:id\/memory\/:suggestion)/;
+  const notifySettingsSyncDirty = () => {
+    options.connect?.bumpSyncRevision();
+    for (const stream of eventStreams) {
+      try { stream.write('event: settings-sync\ndata: {}\n\n'); } catch { /* Closed stream. */ }
+    }
+  };
+  if (options.connect) {
+    store.on('activity-change', notifySettingsSyncDirty);
+    app.addHook('preClose', async () => { store.off('activity-change', notifySettingsSyncDirty); });
+  }
+  app.addHook('onResponse', async (request, reply) => {
+    if (isRemoteProxiedRequest(request)) return;
+    if (!options.connect || !['POST', 'PUT', 'PATCH', 'DELETE'].includes(request.method) || reply.statusCode >= 400) return;
+    if (!SYNCED_SERVER_WRITES.test(request.routeOptions.url || '')) return;
+    notifySettingsSyncDirty();
+  });
   app.get('/api/events', (request, reply) => {
+    const tunnelSession = getTunnelSession(request);
+    if (tunnelSession && tunnelSession.expiresAtMs <= Date.now()) {
+      return reply.code(401).send({ error: 'Sign in with Papilot Connect to access this workspace.', connectAuthRequired: true });
+    }
     reply.hijack();
     eventStreams.add(reply.raw);
     reply.raw.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache, no-transform', Connection: 'keep-alive', 'X-Accel-Buffering': 'no' });
@@ -583,8 +689,23 @@ export async function buildApp(options: AppOptions) {
     overleaf.on('presence', presence);
     manuscripts.on('change', paper);
     const heartbeat = setInterval(() => reply.raw.write(': heartbeat\n\n'), 15000);
+    let sessionExpiryTimer: NodeJS.Timeout | undefined;
+    let offSessionRevoked: (() => void) | undefined;
+    if (tunnelSession && options.connect) {
+      const endForRevocation = () => {
+        if (!reply.raw.destroyed) reply.raw.end();
+      };
+      offSessionRevoked = options.connect.onSessionRevoked(revokedId => {
+        if (revokedId === null || revokedId === tunnelSession.id) endForRevocation();
+      });
+      const remainingMs = Math.max(0, tunnelSession.expiresAtMs - Date.now());
+      sessionExpiryTimer = setTimeout(endForRevocation, remainingMs);
+      sessionExpiryTimer.unref();
+    }
     reply.raw.once('close', () => {
       eventStreams.delete(reply.raw);
+      offSessionRevoked?.();
+      if (sessionExpiryTimer) clearTimeout(sessionExpiryTimer);
       clearInterval(heartbeat); if (timer) clearTimeout(timer); if (paperTimer) clearTimeout(paperTimer); if (presenceTimer) clearTimeout(presenceTimer); workspace.off('change', change); overleaf.off('change', change); overleaf.off('presence', presence); manuscripts.off('change', paper);
     });
   });
@@ -687,7 +808,7 @@ export async function buildApp(options: AppOptions) {
   // A waiting picker request would otherwise hold shutdown open.
   app.addHook('preClose', async () => closeFolderPicker());
   // Legacy base64 clients still buffer JSON; browser file uploads use the streaming route above.
-  app.post('/api/imports', request => { requireMultiPaper(); return imports!.create((request.body || {}) as any); });
+  app.post('/api/imports', { bodyLimit: 90 * 1024 * 1024 }, request => { requireMultiPaper(); return imports!.create((request.body || {}) as any); });
   app.get<{ Params: { id: string } }>('/api/imports/:id', request => { requireMultiPaper(); return imports!.get(request.params.id); });
   app.post<{ Params: { id: string } }>('/api/imports/:id/build', request => { requireMultiPaper(); return imports!.build(request.params.id, (request.body || {}) as any); });
   app.post<{ Params: { id: string } }>('/api/imports/:id/repair', request => { requireMultiPaper(); return imports!.build(request.params.id, (request.body || {}) as any, (root, error) => workspace.repairImport(root, error, { agent: agent((request.body as any)?.agent) })); });
@@ -717,7 +838,7 @@ export async function buildApp(options: AppOptions) {
     // AI review writes its notes on the PDF, which a Markdown document does not have.
     return { skills: loadSkills(root).filter(skill => (!skill.formats || skill.formats.includes(format)) && !(format === 'markdown' && skill.output === 'annotations')).map(listedSkill) };
   });
-  app.post('/api/tasks', { config: { resource: { project: 'projectId', from: 'body' } } }, async request => {
+  app.post('/api/tasks', { config: { resource: { project: 'projectId', from: 'body' } }, bodyLimit: 64 * 1024 * 1024 }, async request => {
     const b = request.body as any, skill = skillName(b.skill), attachments = attachmentIds(b.attachments);
     if (b.annotations !== undefined && (!Array.isArray(b.annotations) || b.annotations.some((id: unknown) => typeof id !== 'string' || !id || id.length > 64))) throw new Error('Select valid PDF notes for this task.');
     const annotations: string[] | undefined = b.annotations, groupInstructions = parseGroupInstructions(b.groupInstructions);
@@ -849,7 +970,7 @@ export async function buildApp(options: AppOptions) {
     return retryReviewRead(connectReview, store.project(current.projectId).path, async client =>
       taskSource(await client.get<SourceFileRead>(`${taskRoute(current.name)}/source/file?file=${encodeURIComponent(file)}`)));
   });
-  app.post<{ Params: { id: string } }>('/api/tasks/:id/source', task, async request => {
+  app.post<{ Params: { id: string } }>('/api/tasks/:id/source', { ...task, bodyLimit: 64 * 1024 * 1024 }, async request => {
     const current = store.task(request.params.id), project = store.project(current.projectId), b = (request.body || {}) as any;
     const client = await connectReview(project.path), route = `${taskRoute(current.name)}/source/file`;
     const input = { id: string(b.id, 'Source edit ID', 80), round: b.round, file: string(b.file, 'Source file', 1024), revision: b.revision, text: b.text };
@@ -977,7 +1098,7 @@ export async function buildApp(options: AppOptions) {
     const filename = `papilot-${task.name}-r${round}-${side}.pdf`;
     return reply.type('application/pdf').header('Content-Disposition', `${request.query.download === '1' ? 'attachment' : 'inline'}; filename="${filename}"`).sendFile(path.basename(pdf), path.dirname(pdf), { cacheControl: false });
   });
-  app.post<{ Params: { id: string } }>('/api/tasks/:id/messages', task, async request => {
+  app.post<{ Params: { id: string } }>('/api/tasks/:id/messages', { ...task, bodyLimit: 64 * 1024 * 1024 }, async request => {
     const b = request.body as any, task = store.task(request.params.id), feedback = b.feedback === true, name = skillName(b.skill);
     const attachments = attachmentIds(b.attachments);
     if (feedback && attachments.length) throw new Error('Send attachments with a message, separately from review feedback.');
@@ -1071,7 +1192,7 @@ export async function buildApp(options: AppOptions) {
     const conflict = b.conflictAgent;
     if (conflict !== undefined && (!conflict || typeof conflict !== 'object' || !isAgentId(conflict.agent) || isManualAgent(conflict.agent))) throw new Error('Choose a supported agent.');
     const mergeAgent = conflict ? { agent: agent(conflict.agent), ...helperModelSettings(conflict) } : undefined;
-    const result = await serialGit(task.projectId, () => workspace.applyTask(task.id, b.keepCurrent === true, b.mode === 'commit' ? { message: retryCommit ? undefined : string(b.message, 'Commit message', 5000), ...(b.confirmation ? { confirmation: string(b.confirmation, 'Commit confirmation', 100) } : {}) } : undefined, mergeAgent));
+    const result = await serialGit(task.projectId, () => workspace.applyTask(task.id, b.keepCurrent === true, b.mode === 'commit' ? { message: retryCommit ? undefined : string(b.message, 'Commit message', 5000), ...(b.confirmation ? { confirmation: string(b.confirmation, 'Commit confirmation', 100) } : {}) } : undefined, mergeAgent, () => documentSync.syncNow(task.projectId)));
     if (delivered(result.delivery)) refreshManuscript(task.projectId);
     // Applied without a commit message, the task still offers what Papilot noticed.
     workspace.learnOnSave(task.id);
@@ -1259,10 +1380,25 @@ export async function buildApp(options: AppOptions) {
   });
   // A PDF the author adds, to the entry it is dropped on or to the one its
   // first pages name.
-  app.post<{ Params: { id: string }; Querystring: { entry?: string } }>('/api/projects/:id/library/pdf', project(), async request => {
-    if (!Buffer.isBuffer(request.body)) throw new Error('Upload the PDF as binary data.');
-    const { entries } = await libraryInputs(store.project(request.params.id).path, false);
-    return papers().add(request.body, entries, request.query.entry || undefined);
+  app.register(async uploads => {
+    uploads.addContentTypeParser('application/octet-stream', (_request, payload, done) => done(null, payload));
+    uploads.post<{ Params: { id: string }; Querystring: { entry?: string } }>('/api/projects/:id/library/pdf', project(), async (request, reply) => {
+      if (!request.body || typeof (request.body as NodeJS.ReadableStream).pipe !== 'function') throw new Error('Upload the PDF as binary data.');
+      const controller = new AbortController();
+      const aborted = () => controller.abort();
+      const closed = () => { if (!reply.raw.writableFinished) aborted(); };
+      request.raw.on('aborted', aborted);
+      reply.raw.on('close', closed);
+      if (request.raw.aborted || request.raw.destroyed || (reply.raw.destroyed && !reply.raw.writableFinished)) aborted();
+      try {
+        const { entries } = await libraryInputs(store.project(request.params.id).path, false);
+        controller.signal.throwIfAborted();
+        return await papers().addStream(request.body as NodeJS.ReadableStream, entries, request.query.entry || undefined, controller.signal);
+      } finally {
+        request.raw.off('aborted', aborted);
+        reply.raw.off('close', closed);
+      }
+    });
   });
   app.post<{ Params: { id: string } }>('/api/projects/:id/library/remove', project(), async request => {
     const b = request.body as any;
@@ -1328,7 +1464,7 @@ export async function buildApp(options: AppOptions) {
   app.post<{ Params: { id: string } }>('/api/projects/:id/git/restore', project(), request => {
     const project = store.project(request.params.id), b = request.body as any;
     const hash = string(b?.hash, 'Version', 64), head = string(b?.head, 'Current version', 64);
-    return serialGit(project.id, () => workspace.exclusiveCommit(project.id, () => gitRestoreVersion(project.path, hash, head)));
+    return serialGit(project.id, () => workspace.exclusiveCommit(project.id, () => withDocumentSync(project.id, () => gitRestoreVersion(project.path, hash, head))));
   });
   app.get<{ Params: { id: string }; Querystring: { path?: string; scope?: string } }>('/api/projects/:id/git/diff', project(), request => gitDiff(store.project(request.params.id).path, string(request.query.path, 'File path', 4096), request.query.scope === 'staged' ? 'staged' : request.query.scope === 'unstaged' ? 'unstaged' : 'all'));
   const paths = (value: unknown): string[] => Array.isArray(value) ? value.filter((p: unknown): p is string => typeof p === 'string') : [];
@@ -1358,7 +1494,7 @@ export async function buildApp(options: AppOptions) {
   // The Git panel confirms before discarding; this cannot be undone.
   app.post<{ Params: { id: string } }>('/api/projects/:id/git/discard', project(), request => {
     const project = store.project(request.params.id), b = request.body as any;
-    return serialGit(project.id, async () => ({ git: await gitDiscard(project.path, paths(b.paths)) }));
+    return serialGit(project.id, () => workspace.exclusiveCommit(project.id, () => withDocumentSync(project.id, async () => ({ git: await gitDiscard(project.path, paths(b.paths)) }), { abortOnExternal: true })));
   });
   // An agent writes a commit message for the chosen files, or a fresh one
   // instead of the message it already wrote for them; nothing is written.
@@ -1418,7 +1554,7 @@ export async function buildApp(options: AppOptions) {
   };
   app.get<{ Params: { id: string } }>('/api/projects/:id/files', project(), async request => listProjectFiles(request.params.id));
   app.register(async uploads => {
-    await uploads.register(multipart, { preservePath: true, limits: { fileSize: Infinity, files: Infinity, parts: Infinity, fields: Infinity } });
+    await uploads.register(multipart, { preservePath: true, limits: { fileSize: Infinity, files: Infinity, parts: Infinity, fields: 0 } });
     uploads.post<{ Params: { id: string }; Querystring: { dir?: string } }>('/api/projects/:id/files/upload', project(), async (request, reply) => {
       const current = store.project(request.params.id);
       const controller = new AbortController();
@@ -1426,9 +1562,10 @@ export async function buildApp(options: AppOptions) {
       const closed = () => { if (!reply.raw.writableFinished) aborted(); };
       request.raw.on('aborted', aborted);
       reply.raw.on('close', closed);
+      if (request.raw.aborted || request.raw.destroyed || (reply.raw.destroyed && !reply.raw.writableFinished)) aborted();
       try {
-        const uploaded = await serialGit(current.id, () => workspace.exclusiveCommit(current.id, () =>
-          uploadRepositoryFiles(current.path, request.files(), request.query.dir, controller.signal)));
+        const uploaded = await serialGit(current.id, () => workspace.exclusiveCommit(current.id, () => withDocumentSync(current.id, () =>
+          uploadRepositoryFiles(current.path, request.files(), request.query.dir, controller.signal))));
         refreshManuscript(current.id);
         return { uploaded, ...(await listProjectFiles(current.id)) };
       } catch (error) {
@@ -1535,13 +1672,13 @@ export async function buildApp(options: AppOptions) {
   });
   app.get<{ Params: { id: string }; Querystring: { file?: string } }>('/api/projects/:id/manuscript/source', project(), async request =>
     authored(request.params.id, await readFile(store.project(request.params.id).path, request.query.file)));
-  app.post<{ Params: { id: string } }>('/api/projects/:id/manuscript/source', project(), request => {
+  app.post<{ Params: { id: string } }>('/api/projects/:id/manuscript/source', { ...project(), bodyLimit: 64 * 1024 * 1024 }, request => {
     const project = store.project(request.params.id);
     // Like reverting a change: one Git write at a time, never during a commit.
-    return serialGit(project.id, () => workspace.exclusiveCommit(project.id, async () => {
+    return serialGit(project.id, () => workspace.exclusiveCommit(project.id, () => withDocumentSync(project.id, async () => {
       const saved = await saveSource(project.id, project.path, request.body), at = Date.now();
       return { ...saved, source: authored(project.id, saved.source), tree: await manuscripts.written(project.id, project.path), at };
-    }));
+    })));
   });
   app.get<{ Params: { id: string }; Querystring: { key?: string; file?: string; start?: string; end?: string; near?: string } }>('/api/projects/:id/manuscript/source/place', project(), request => {
     const project = store.project(request.params.id), q = request.query;
@@ -1744,7 +1881,7 @@ export async function buildApp(options: AppOptions) {
   });
   // Live Typst preview from an unsaved editor buffer: compiles directly to PDF
   // bytes without writing to the repository or waiting for a full build + map.
-  app.post<{ Params: { id: string }; Body: { file?: unknown; text?: unknown; document?: unknown } }>('/api/projects/:id/manuscript/typst-preview', { ...project(), bodyLimit: 4 * 1024 * 1024 }, async (request, reply) => {
+  app.post<{ Params: { id: string }; Body: { file?: unknown; text?: unknown; document?: unknown } }>('/api/projects/:id/manuscript/typst-preview', { ...project(), bodyLimit: 8 * 1024 * 1024 }, async (request, reply) => {
     const paper = store.project(request.params.id), body = (request.body || {}) as { file?: unknown; text?: unknown; document?: unknown };
     const file = typeof body.file === 'string' ? body.file : '';
     const text = typeof body.text === 'string' ? body.text : null;
@@ -1869,12 +2006,12 @@ export async function buildApp(options: AppOptions) {
       }
       return result;
     };
-    return serialGit(project.id, () => action === 'revert' ? workspace.exclusiveCommit(project.id, act) : act());
+    return serialGit(project.id, () => action === 'revert' ? workspace.exclusiveCommit(project.id, () => withDocumentSync(project.id, act)) : act());
   });
   app.post<{ Params: { projectId: string } }>('/review/:projectId/api/changes/undo', changesAccess, async request => {
     changesToken(request);
     const project = store.project(request.params.projectId), id = string((request.body as any)?.id, 'Revert ID', 80);
-    return serialGit(project.id, () => workspace.exclusiveCommit(project.id, async () => {
+    return serialGit(project.id, () => workspace.exclusiveCommit(project.id, () => withDocumentSync(project.id, async () => {
       const result = await (await requestedChanges(request)).undo(project.id, project.path, options.csrf, id);
       const key = `decision:changes:${project.id}:${id}`, revert = store.activityEvent(key);
       store.undoActivity(key);
@@ -1883,7 +2020,7 @@ export async function buildApp(options: AppOptions) {
         store.recordActivity({ key: event.key, at: event.at, kind: event.kind, projectId: event.projectId, taskId: event.taskId, agent: event.agent, model: event.model, data: event.data }, true);
       }
       return result;
-    }));
+    })));
   });
 
   // The complete PDF of a round's new version, for the review's full paper.

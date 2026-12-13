@@ -1,3 +1,4 @@
+import { formatOf } from "../core/config.ts";
 import { isMarkup, markupBodyFiles } from "../core/markup.ts";
 import fs from "node:fs";
 import path from "node:path";
@@ -371,12 +372,17 @@ export class Locator {
     if (this.build.slides)
       return this.slidePages(file, lines, changed ?? [[start - 1, end]], whole, new Set(), false, exact);
     [start, end] = sourceRange(lines, start, end, whole);
+    const format = formatOf(name);
     let wanted = Array.from(
       { length: Math.max(0, end - start + 1) },
       (_, i) => i + start,
-    ).filter(
-      (n) => lines[n - 1].trim() && !lines[n - 1].trimStart().startsWith("%"),
-    );
+    ).filter((n) => {
+      const trimmed = lines[n - 1].trim();
+      if (!trimmed) return false;
+      if (format === "latex") return !trimmed.startsWith("%");
+      if (format === "typst") return !trimmed.startsWith("//");
+      return true;
+    });
     if (wanted.length > MAX_LOOKUPS) {
       const step = wanted.length / MAX_LOOKUPS;
       wanted = [
