@@ -29,19 +29,19 @@ const papers = new Map<string, Paper>();
 // The same revision can be published with different engines, source roots,
 // or fixed dates, and compile another root document of the repository. Each
 // round's build keeps its PDF and passes independent.
-const paperKey = (root: string, revision: string, buildKey?: string, document?: string) => JSON.stringify([root, revision, buildKey, document]);
+const paperKey = (root: string, revision: string, buildKey?: string, document?: string, buildInputs?: string) => JSON.stringify([root, revision, buildKey, document, buildInputs]);
 // Compiled papers are remembered for the passes they showed, a few at a time.
 const REMEMBERED = 32;
 
 // A task compiles the root document it was started on (`document`).
-async function builder(root: string, document?: string) {
+async function builder(root: string, document?: string, buildInputs?: string) {
   const [{ Builder }, { Repo }, { projectFor }] = await Promise.all([
     import(pathToFileURL(path.join(ENGINE, 'src/core/build.ts')).href),
     import(pathToFileURL(path.join(ENGINE, 'src/core/git.ts')).href),
     import(pathToFileURL(path.join(ENGINE, 'src/core/config.ts')).href),
   ]);
   // A main file renamed since compiles as the current document, as the engine does.
-  return new Builder(projectFor(root, document), new Repo(root));
+  return new Builder(projectFor(root, document), new Repo(root), buildInputs);
 }
 
 const notFound = () => Object.assign(new Error('Review resource not found.'), { statusCode: 404 });
@@ -52,10 +52,10 @@ const available = (paper: Paper) => paper.pdf ? fs.promises.access(paper.pdf).th
 
 /** Starts compiling the complete PDF of `revision`, or has the build already
  *  under way run at `priority` and, with `follow`, show its passes. */
-export function preparePaper(root: string, revision: string, priority: Priority = 'normal', follow = false, buildKey?: string, document?: string): Paper {
-  const key = paperKey(root, revision, buildKey, document);
+export function preparePaper(root: string, revision: string, priority: Priority = 'normal', follow = false, buildKey?: string, document?: string, buildInputs?: string): Paper {
+  const key = paperKey(root, revision, buildKey, document, buildInputs);
   let paper = papers.get(key);
-  const compile = (target: Paper, wanted: Priority, watch: boolean) => builder(root, document).then(b => b.build(revision, ['full'], null, {
+  const compile = (target: Paper, wanted: Priority, watch: boolean) => builder(root, document, buildInputs).then(b => b.build(revision, ['full'], null, {
     priority: wanted,
     ...(watch ? {
       pass: (preview: { pass: number; pdf: string }) => {
@@ -94,7 +94,7 @@ export function preparePaper(root: string, revision: string, priority: Priority 
 
 // Remember completed rounds; a pending round gains its build keys later.
 // Only the versions and builds: a round's detail also carries every change.
-interface RoundInfo { before: string; after: string; build?: { key: string; targets: string[] }; builds?: string[]; document?: string }
+interface RoundInfo { before: string; after: string; build?: { key: string; targets: string[] }; builds?: string[]; document?: string; buildInputs?: string }
 const rounds = new Map<string, Promise<RoundInfo>>();
 function roundInfo(connect: Connect, root: string, name: string, round: number) {
   const key = JSON.stringify([root, name, round]);
@@ -103,10 +103,11 @@ function roundInfo(connect: Connect, root: string, name: string, round: number) 
     found = connect(root)
       .then(client => client.get<RoundInfo & { rendering?: string }>(`${taskRoute(name)}/rounds/${round}`))
       .then((detail): RoundInfo => {
-        const { before, after, build, builds, document, rendering } = detail ?? {};
+        const { before, after, build, builds, document, rendering, buildInputs } = detail ?? {};
         if (typeof before !== 'string' || typeof after !== 'string') throw notFound();
         if (rendering) rounds.delete(key);
-        return { before, after, build, builds, ...(typeof document === 'string' ? { document } : {}) };
+        return { before, after, build, builds, ...(typeof document === 'string' ? { document } : {}),
+          ...(typeof buildInputs === 'string' && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(buildInputs) ? { buildInputs } : {}) };
       });
     rounds.set(key, found);
     found.catch(() => rounds.delete(key));
@@ -137,13 +138,13 @@ function adopt(root: string, revision: string, info: RoundInfo, side: 'before' |
   const keyForSide = side === 'before' ? info.builds?.at(-2) : info.build?.key;
   const build = info.build && keyForSide ? { ...info.build, key: keyForSide } : undefined;
   if (!build || JSON.stringify(build.targets) !== '["full"]' || !/^[0-9a-f]{32}$/.test(build.key)) return Promise.resolve();
-  const key = paperKey(root, revision, build.key, info.document);
+  const key = paperKey(root, revision, build.key, info.document, info.buildInputs);
   if (papers.has(key)) return Promise.resolve();
   let found = adopting.get(key);
   if (!found) {
     found = (async () => {
-      const b = await builder(root, info.document);
-      const [published, tree] = await Promise.all([b.completed(build.key), b.repo.treeIdAsync(revision, b.project.source_dir)]);
+      const b = await builder(root, info.document, info.buildInputs);
+      const [published, tree] = await Promise.all([b.completed(build.key), b.sourceRevision(revision).then((source: string) => b.repo.treeIdAsync(source, b.project.source_dir))]);
       // Only that very version: a round's build of another tree, such as an
       // empty round's baseline, is not this revision's PDF.
       if (!published || published.tree !== tree || JSON.stringify(published.targets) !== '["full"]') return;
@@ -155,10 +156,10 @@ function adopt(root: string, revision: string, info: RoundInfo, side: 'before' |
   return found;
 }
 
-async function ready(root: string, revision: string, follow = false, priority: Priority = 'foreground', buildKey?: string, document?: string) {
-  const key = paperKey(root, revision, buildKey, document);
+async function ready(root: string, revision: string, follow = false, priority: Priority = 'foreground', buildKey?: string, document?: string, buildInputs?: string) {
+  const key = paperKey(root, revision, buildKey, document, buildInputs);
   for (let attempt = 0; ; attempt++) {
-    const paper = preparePaper(root, revision, priority, follow, buildKey, document);
+    const paper = preparePaper(root, revision, priority, follow, buildKey, document, buildInputs);
     await paper.done;
     if (paper.failure) throw paper.failure;
     // The build cache may have removed an old PDF meanwhile.
@@ -173,7 +174,7 @@ async function fullPaperBuild(connect: Connect, root: string, name: string, roun
   const info = await roundInfo(connect, root, name, round);
   await adopt(root, info[side], info, side);
   const buildKey = side === 'before' ? info.builds?.at(-2) ?? info.build?.key : info.build?.key;
-  return { ...await ready(root, info[side], false, 'foreground', buildKey, info.document), document: info.document };
+  return { ...await ready(root, info[side], false, 'foreground', buildKey, info.document, info.buildInputs), document: info.document };
 }
 export const fullPaperPdf = async (connect: Connect, root: string, name: string, round: number, side: 'before' | 'after') =>
   (await fullPaperBuild(connect, root, name, round, side)).pdf;
@@ -191,19 +192,19 @@ export async function fullPaperSource(connect: Connect, root: string, name: stri
 export async function retainedPaperBuild(connect: Connect, root: string, name: string, round: number): Promise<PaperBuild> {
   const info = await roundInfo(connect, root, name, round);
   await adopt(root, info.after, info);
-  const existing = papers.get(paperKey(root, info.after, info.build?.key, info.document));
+  const existing = papers.get(paperKey(root, info.after, info.build?.key, info.document, info.buildInputs));
   if (existing && await available(existing)) return resultOf(existing);
   const chapters = await chaptersBuild(root, info);
   if (chapters) return chapters;
-  return ready(root, info.after, false, 'background', info.build?.key, info.document);
+  return ready(root, info.after, false, 'background', info.build?.key, info.document, info.buildInputs);
 }
 export const retainedPaperPdf = async (connect: Connect, root: string, name: string, round: number) => (await retainedPaperBuild(connect, root, name, round)).pdf;
 
 /** An immutable build identified by a reader's metadata, never a replacement
  *  compiled after that metadata was sent. */
 export async function paperBuildPdf(connect: Connect, root: string, name: string, round: number, key: string, side: 'before' | 'after' = 'after'): Promise<string> {
-  const info = await roundInfo(connect, root, name, round), b = await builder(root, info.document),
-    [built, tree] = await Promise.all([b.completed(key), b.repo.treeIdAsync(info[side], b.project.source_dir)]),
+  const info = await roundInfo(connect, root, name, round), b = await builder(root, info.document, info.buildInputs),
+    [built, tree] = await Promise.all([b.completed(key), b.sourceRevision(info[side]).then((source: string) => b.repo.treeIdAsync(source, b.project.source_dir))]),
     roundKey = side === 'before' ? info.builds?.at(-2) : info.build?.key;
   if (!built || built.tree !== tree || (JSON.stringify(built.targets) !== '["full"]' && key !== roundKey)) throw notFound();
   return built.pdf;
@@ -221,28 +222,28 @@ export async function nextPaperPass(connect: Connect, root: string, name: string
   await adopt(root, info.after, info);
   if (chapters && after < 1) {
     // A complete PDF that is already there, or nearly, comes first.
-    const paper = preparePaper(root, info.after, 'foreground', true, info.build?.key, info.document);
+    const paper = preparePaper(root, info.after, 'foreground', true, info.build?.key, info.document, info.buildInputs);
     await Promise.race([paper.done, new Promise(resolve => setTimeout(resolve, 300))]);
     if (await available(paper)) return complete(paper);
     if (paper.pdf) {
-      const key = paperKey(root, info.after, info.build?.key, info.document);
+      const key = paperKey(root, info.after, info.build?.key, info.document, info.buildInputs);
       if (papers.get(key) === paper) papers.delete(key);
-      preparePaper(root, info.after, 'foreground', true, info.build?.key, info.document);
+      preparePaper(root, info.after, 'foreground', true, info.build?.key, info.document, info.buildInputs);
     }
     return { pass: 1, key: chapters.key, ...(chapters.errors?.length ? { errors: chapters.errors } : {}) };
   }
-  const next = await nextPass(root, info.after, Math.max(0, after - offset), wait, info.build?.key, info.document);
+  const next = await nextPass(root, info.after, Math.max(0, after - offset), wait, info.build?.key, info.document, info.buildInputs);
   return typeof next.pass === 'number' ? { pass: next.pass + offset } : next;
 }
-export async function nextPass(root: string, revision: string, after: number, wait = 20000, buildKey?: string, document?: string): Promise<PaperPass> {
-  let paper = preparePaper(root, revision, 'foreground', true, buildKey, document);
-  const key = paperKey(root, revision, buildKey, document), deadline = Date.now() + wait;
+export async function nextPass(root: string, revision: string, after: number, wait = 20000, buildKey?: string, document?: string, buildInputs?: string): Promise<PaperPass> {
+  let paper = preparePaper(root, revision, 'foreground', true, buildKey, document, buildInputs);
+  const key = paperKey(root, revision, buildKey, document, buildInputs), deadline = Date.now() + wait;
   for (;;) {
     if (paper.failure) throw paper.failure;
     if (paper.pdf) {
       if (await available(paper)) return complete(paper);
       if (papers.get(key) === paper) papers.delete(key);
-      paper = preparePaper(root, revision, 'foreground', true, buildKey, document);
+      paper = preparePaper(root, revision, 'foreground', true, buildKey, document, buildInputs);
     }
     const newest = Math.max(0, ...paper.passes.keys());
     if (newest > after) return { pass: newest };
@@ -260,10 +261,10 @@ export async function nextPass(root: string, revision: string, after: number, wa
 export async function paperPassPdf(connect: Connect, root: string, name: string, round: number, pass: number) {
   const info = await roundInfo(connect, root, name, round), chapters = await chaptersPdf(root, info);
   if (chapters && pass === 1) return chapters;
-  return passPdf(root, info.after, pass - (chapters ? 1 : 0), info.build?.key, info.document);
+  return passPdf(root, info.after, pass - (chapters ? 1 : 0), info.build?.key, info.document, info.buildInputs);
 }
-export function passPdf(root: string, revision: string, pass: number, buildKey?: string, document?: string) {
-  const pdf = papers.get(paperKey(root, revision, buildKey, document))?.passes.get(pass);
+export function passPdf(root: string, revision: string, pass: number, buildKey?: string, document?: string, buildInputs?: string) {
+  const pdf = papers.get(paperKey(root, revision, buildKey, document, buildInputs))?.passes.get(pass);
   if (!pdf) throw notFound();
   return pdf;
 }

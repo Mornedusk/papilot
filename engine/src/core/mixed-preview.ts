@@ -149,7 +149,7 @@ export async function previewMixedBlock(
         "Preview mixed decision",
       );
 
-      const builder = new Builder(project, app.repo),
+      const builder = new Builder(project, app.repo, round.summary.buildInputs),
         keys = round.summary.builds;
       let seed = targets.includes("full")
         ? null

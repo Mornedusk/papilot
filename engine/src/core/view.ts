@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { randomBytes } from "node:crypto";
-import { Builder, BuildError, auxiliaryBuildError, auxiliaryDiagnostics } from "./build.ts";
+import { Builder, BuildError, auxiliaryBuildError, auxiliaryDiagnostics, freezeBuildInputs } from "./build.ts";
 import { cleanPath, within } from "./git.ts";
 import { SynctexIndex } from "../render/synctex.ts";
 import { mupdf } from "../render/pdf.ts";
@@ -116,7 +116,7 @@ export async function view(
     throw new Error("Ask for at least one source location or page number.");
   const after = await app.tasks.snapshotAsync(task),
     before = task.accepted,
-    builder = new Builder(project, app.repo);
+    builder = new Builder(project, app.repo, await freezeBuildInputs(project, app.repo, [task.base, before, after]));
   let targets = request.full ? ["full"] : await builder.planAsync(before, after, [
       ...new Set([
         ...(await app.repo.changedFilesAsync(before, after)),

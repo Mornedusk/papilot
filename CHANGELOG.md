@@ -30,6 +30,7 @@ Notable changes to Papilot, newest first. The format follows [Keep a Changelog](
 
 ### Fixed
 
+- Include referenced generated figures and data in LaTeX snapshots when Git ignores them. Working previews follow updated inputs, and task comparisons freeze a shared copy for both sides.
 - Keep the New document dialog open when a text selection ends outside it, and update the folder browser as the author types a path.
 - Restart an idle Codex process when refreshing **Settings → Agents → Codex** (or reconnecting) so newly upgraded Codex CLIs and updated model catalogs appear without restarting Papilot, while leaving active turns and helpers uninterrupted; stop `papilot service install` from freezing an auto-detected `PAPILOT_CODEX_BIN` and keep checkout `node_modules/.bin` behind host `PATH` and Homebrew in background services.
 - Let **Comment** in the side-by-side review add an overall comment on the selected change to the chat draft, with the change's place and text, instead of doing nothing.

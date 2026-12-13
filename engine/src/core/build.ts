@@ -14,6 +14,8 @@ import { Lease } from "./pool.ts";
 import { progressReader, writtenPages } from "./progress.ts";
 import { unwrapLog } from "./tex-log.ts";
 import { sourceInputKey, sourceInputs, structuralSource } from "./tex-source.ts";
+import { buildInputTree } from "./build-inputs.ts";
+export { buildInputTree, freezeBuildInputs } from "./build-inputs.ts";
 import { windowsEncoding, windowsSynctex } from "../render/synctex.ts";
 import type { BuildInfo, BuildProgress } from "../types.ts";
 
@@ -545,6 +547,7 @@ export class Builder {
   constructor(
     public project: Project,
     public repo: Repo,
+    private localInputs: boolean | string = false,
   ) {
     this.cache = path.join(project.state, "cache/builds");
   }
@@ -665,6 +668,9 @@ export class Builder {
     }
     return this.build(rev, ["full"], null, options);
   }
+  sourceRevision(rev: string) {
+    return this.localInputs ? buildInputTree(this.project, this.repo, rev, typeof this.localInputs === "string" ? this.localInputs : undefined) : Promise.resolve(rev);
+  }
   /** What identifies the build of `rev`: its cache key, and the tree and
    *  date that it compiles. */
   async resolve(rev: string, targets: string[], seed: BuildInfo | null, options: { date?: ReturnType<typeof buildDate>; pastErrors?: boolean } = {}) {
@@ -687,7 +693,8 @@ export class Builder {
           : p.compiler === "phitex" ? PHITEX_MISSING : `${p.engine} was not found. Install TeX Live (or MacTeX) with latexmk.`,
       );
     }
-    const tree = await this.repo.treeIdAsync(rev, p.source_dir),
+    const sourceRevision = await this.sourceRevision(rev),
+      tree = await this.repo.treeIdAsync(sourceRevision, p.source_dir),
       date = options.date ?? buildDate(),
       // Ordinary previews do not expire each day. Comparisons need one date
       // for both sides, including a previously cached chapter baseline.
@@ -712,7 +719,7 @@ export class Builder {
           ...(options.pastErrors ? ["past errors"] : []),
         ]),
       ).slice(0, 32);
-    return { partial, tree, date, dated, context, cacheKey, perlEnv };
+    return { partial, tree, date, dated, context, cacheKey, perlEnv, sourceRevision };
   }
   /** The completed build of `rev`, if there is one, without compiling. */
   async cached(rev: string, targets: string[], seed: BuildInfo | null, options: { date?: ReturnType<typeof buildDate>; pastErrors?: boolean } = {}) {
@@ -748,7 +755,7 @@ export class Builder {
   ): Promise<BuildInfo> {
     const p = this.project,
       priority = options.priority ?? "normal",
-      { partial, tree, date, dated, context, cacheKey, perlEnv } = await this.resolve(rev, targets, seed, options),
+      { partial, tree, date, dated, context, cacheKey, perlEnv, sourceRevision } = await this.resolve(rev, targets, seed, options),
       compileOptions = { ...options, perlEnv },
       // Manual recompilation gets a fresh output directory. Other previews
       // and review rounds may still be reading the previous cached PDF.
@@ -831,13 +838,13 @@ export class Builder {
                   if (recovered) return recovered;
                   const recovery = hash(JSON.stringify([cacheKey, randomUUID()])).slice(0, 32);
                   return withLock(path.join(this.cache, recovery + ".lock"), () =>
-                    this.compileOnce(rev, tree, recovery, cacheKey, context, targets, seed, date, dated, partial, { ...compileOptions, force: true }, scopeKey, stop.signal));
+                    this.compileOnce(sourceRevision, tree, recovery, cacheKey, context, targets, seed, date, dated, partial, { ...compileOptions, force: true }, scopeKey, stop.signal));
                 });
               }
             }
             return (await this.finished(folder)) ??
               await withLock(path.join(this.cache, key + ".lock"), async () =>
-                (await this.finished(folder)) ?? this.compileOnce(rev, tree, key, cacheKey, context, targets, seed, date, dated, partial, compileOptions, scopeKey, stop.signal),
+                (await this.finished(folder)) ?? this.compileOnce(sourceRevision, tree, key, cacheKey, context, targets, seed, date, dated, partial, compileOptions, scopeKey, stop.signal),
               );
           } finally {
             cleanup();
@@ -1087,11 +1094,32 @@ export class Builder {
     // wrote, not one left over that latexmk stopped before replacing.
     const reused = !pastErrors && base !== null && JSON.stringify(base.targets) === JSON.stringify(targets)
       && (!dated || (start !== "author" && start?.date === date.SOURCE_DATE_EPOCH));
+    const outRel = relativeInside(source, out)?.split(path.sep).join("/") ?? "";
+    const existsInOut = (target: string) => fs.promises.lstat(target).then(() => true, () => false);
     if (base) {
       const previous = path.dirname(base.pdf);
+      const ignoreCase = process.platform === "darwin" || process.platform === "win32";
+      const baseInputs = new Set<string>();
+      if (outRel) {
+        const prefix = (ignoreCase ? outRel.toLowerCase() : outRel) + "/";
+        const entries = await this.repo.entriesAsync(base.tree, ignoreCase ? "" : outRel);
+        for (const entry of entries) {
+          const file = ignoreCase ? entry.file.toLowerCase() : entry.file;
+          if (file.startsWith(prefix)) baseInputs.add(file.slice(prefix.length));
+        }
+      }
       await Promise.all((await filesIn(previous))
         .filter((file) => !/\.fls$/i.test(file) && (reused || !OUTPUT.test(file)))
-        .map((file) => clone(file, path.join(out, path.relative(previous, file)))));
+        .map(async (file) => {
+          const relative = path.relative(previous, file);
+          const relPosix = relative.split(path.sep).join("/");
+          // Snapshot inputs under build/ come from the exported revision, never
+          // from an earlier build's output directory.
+          if (baseInputs.has(ignoreCase ? relPosix.toLowerCase() : relPosix)) return;
+          const target = path.join(out, relative);
+          if (await existsInOut(target)) return;
+          await clone(file, target);
+        }));
       // latexmk names files below this folder relative to it; one it named
       // absolutely must be checked here, not in the build this continues.
       await relocate(path.join(out, job + ".fdb_latexmk"), path.dirname(base.root), folder);
@@ -1107,8 +1135,9 @@ export class Builder {
           }),
         ].map(async (name) => {
           try {
-            if ((await fs.promises.stat(path.join(own, name))).isDirectory()) await fs.promises.cp(path.join(own, name), path.join(out, name), { recursive: true });
-            else await clone(path.join(own, name), path.join(out, name));
+            const target = path.join(out, name);
+            if ((await fs.promises.stat(path.join(own, name))).isDirectory()) await fs.promises.cp(path.join(own, name), target, { recursive: true, force: false });
+            else if (!(await existsInOut(target))) await clone(path.join(own, name), target);
           } catch {
             /* A missing file is regenerated. */
           }
