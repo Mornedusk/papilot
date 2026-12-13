@@ -1098,14 +1098,24 @@ export class Builder {
     const existsInOut = (target: string) => fs.promises.lstat(target).then(() => true, () => false);
     if (base) {
       const previous = path.dirname(base.pdf);
-      const baseInputs = new Set(outRel ? (await this.repo.entriesAsync(base.tree, outRel)).map(entry => path.posix.relative(outRel, entry.file)) : []);
+      const ignoreCase = process.platform === "darwin" || process.platform === "win32";
+      const baseInputs = new Set<string>();
+      if (outRel) {
+        const prefix = (ignoreCase ? outRel.toLowerCase() : outRel) + "/";
+        const entries = await this.repo.entriesAsync(base.tree, ignoreCase ? "" : outRel);
+        for (const entry of entries) {
+          const file = ignoreCase ? entry.file.toLowerCase() : entry.file;
+          if (file.startsWith(prefix)) baseInputs.add(file.slice(prefix.length));
+        }
+      }
       await Promise.all((await filesIn(previous))
         .filter((file) => !/\.fls$/i.test(file) && (reused || !OUTPUT.test(file)))
         .map(async (file) => {
           const relative = path.relative(previous, file);
+          const relPosix = relative.split(path.sep).join("/");
           // Snapshot inputs under build/ come from the exported revision, never
           // from an earlier build's output directory.
-          if (baseInputs.has(relative.split(path.sep).join("/"))) return;
+          if (baseInputs.has(ignoreCase ? relPosix.toLowerCase() : relPosix)) return;
           const target = path.join(out, relative);
           if (await existsInOut(target)) return;
           await clone(file, target);

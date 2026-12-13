@@ -157,6 +157,43 @@ test('tracked non-inferred formats such as svg do not suppress ignored generated
   assert.equal(f.repo.blob(tree, 'papers/draft/diagram.png'), null);
 });
 
+test('inferred graphics search extensions across graphicspath before lower-precedence tracked formats, including xelatex', async t => {
+  const f = fixture(t, String.raw`\documentclass{article}
+\graphicspath{{figures/}}
+\begin{document}
+\includegraphics{plot}
+\includegraphics{chart}
+\includegraphics{photo}
+\end{document}`, {
+    '.gitignore': [
+      '/output/',
+      '/papers/draft/figures/plot.pdf',
+      '/papers/draft/figures/plot.png',
+      '/papers/draft/plot.jpg',
+      '/papers/draft/chart.png',
+      '/papers/draft/photo.eps',
+    ].join('\n') + '\n',
+    'papers/draft/plot.png': 'tracked png',
+    'papers/draft/chart.eps': 'tracked eps',
+    'papers/draft/photo.png': 'tracked photo png',
+  });
+  f.write('papers/draft/figures/plot.pdf', 'ignored pdf in graphicspath');
+  f.write('papers/draft/figures/plot.png', 'ignored png in graphicspath');
+  f.write('papers/draft/plot.jpg', 'ignored jpg');
+  f.write('papers/draft/chart.png', 'ignored png');
+  f.write('papers/draft/photo.eps', 'ignored eps');
+
+  const pdflatexTree = await buildInputTree(f.project, f.repo, f.tree);
+  assert.equal(f.repo.blob(pdflatexTree, 'papers/draft/figures/plot.pdf')?.toString(), 'ignored pdf in graphicspath');
+  assert.equal(f.repo.blob(pdflatexTree, 'papers/draft/figures/plot.png'), null);
+  assert.equal(f.repo.blob(pdflatexTree, 'papers/draft/plot.jpg'), null);
+
+  const xelatexTree = await buildInputTree({ ...f.project, engine: 'xelatex' }, f.repo, f.tree);
+  assert.equal(f.repo.blob(xelatexTree, 'papers/draft/figures/plot.pdf')?.toString(), 'ignored pdf in graphicspath');
+  assert.equal(f.repo.blob(xelatexTree, 'papers/draft/chart.png')?.toString(), 'ignored png');
+  assert.equal(f.repo.blob(xelatexTree, 'papers/draft/photo.eps'), null);
+});
+
 test('case-insensitive discovery handles mixed-case spellings, reverse freeze order, and mismatched input casing', async t => {
   const f = fixture(t, String.raw`\begin{document}
 \includegraphics{../../output/Fig.pdf}
@@ -168,8 +205,13 @@ test('case-insensitive discovery handles mixed-case spellings, reverse freeze or
   f.repo.run(['config', 'core.ignorecase', 'true']);
   f.write('output/Fig.pdf', 'same');
   f.write('output/from-section.pdf', 'section figure');
-  // In-tree symlink must still be rejected under core.ignorecase=true.
-  fs.symlinkSync(path.join(f.root, 'output/Fig.pdf'), path.join(f.root, 'output/alias.pdf'));
+  // In-tree junctions (all platforms) and leaf-file symlinks (POSIX) must still
+  // be rejected under core.ignorecase=true.
+  f.write('output/real/inside.pdf', 'inside');
+  fs.symlinkSync(path.join(f.root, 'output/real'), path.join(f.root, 'output/linked'), 'junction');
+  if (process.platform !== 'win32') {
+    fs.symlinkSync(path.join(f.root, 'output/Fig.pdf'), path.join(f.root, 'output/alias.pdf'));
+  }
 
   // Fig.pdf then fig.pdf, plus case-mismatched \input{section} -> Section.tex.
   const bothForward = await buildInputTree(f.project, f.repo, f.tree);
@@ -180,6 +222,7 @@ test('case-insensitive discovery handles mixed-case spellings, reverse freeze or
     [main]: Buffer.from(String.raw`\begin{document}
 \includegraphics{../../output/fig.pdf}
 \includegraphics{../../output/Fig.pdf}
+\includegraphics{../../output/linked/inside.pdf}
 \includegraphics{../../output/alias.pdf}
 \end{document}`),
   });
@@ -441,9 +484,9 @@ test('incremental builds preserve regenerated ignored inputs under build/ and do
 \usepackage{graphicx}
 \begin{document}
 \includegraphics[width=20mm]{build/plot.pdf}
-Data: \input{build/series.csv}
+Data: \input{build/series.csv} \input{Build/extra.csv}
 \end{document}`, {
-    '.gitignore': 'build/\n',
+    '.gitignore': 'build/\nBuild/\n',
   });
   const { PDFDocument, Document } = await import('mupdf');
   const makePlot = (color: string) => {
@@ -464,23 +507,28 @@ Data: \input{build/series.csv}
   const plotV1 = makePlot('1 0 0'), plotV2 = makePlot('0 0 1');
   f.write('papers/draft/build/plot.pdf', plotV1);
   f.write('papers/draft/build/series.csv', 'SeriesOne\n');
+  f.write('papers/draft/Build/extra.csv', 'ExtraOne\n');
 
   const first = await builder.build(f.tree);
   assert.match(pdfText(first.pdf), /SeriesOne/);
+  assert.match(pdfText(first.pdf), /ExtraOne/);
   assert.deepEqual(fs.readFileSync(path.join(first.cwd, 'build/plot.pdf')), plotV1);
 
   // Regenerate both build/plot.pdf and build/series.csv; incremental build must NOT overwrite them with stale bytes from first.
   f.write('papers/draft/build/plot.pdf', plotV2);
   f.write('papers/draft/build/series.csv', 'SeriesTwo\n');
+  f.write('papers/draft/Build/extra.csv', 'ExtraTwo\n');
   const second = await builder.build(f.tree);
   assert.notEqual(second.key, first.key);
   assert.deepEqual(fs.readFileSync(path.join(second.cwd, 'build/plot.pdf')), plotV2, 'regenerated build/plot.pdf must not be overwritten by previous build');
   assert.equal(fs.readFileSync(path.join(second.cwd, 'build/series.csv'), 'utf8'), 'SeriesTwo\n', 'regenerated build/series.csv must not be overwritten by previous build');
   assert.match(pdfText(second.pdf), /SeriesTwo/);
+  assert.match(pdfText(second.pdf), /ExtraTwo/);
   assert.notDeepEqual(fs.readFileSync(second.pdf), fs.readFileSync(first.pdf));
 
-  // Removing build/series.csv must not resurrect it from the previous build's output directory.
+  // Removing build/series.csv and Build/extra.csv must not resurrect them from the previous build's output directory.
   fs.rmSync(path.join(f.root, 'papers/draft/build/series.csv'));
+  fs.rmSync(path.join(f.root, 'papers/draft/Build/extra.csv'));
   const withoutCsv = await f.repo.treeWithAsync(f.tree, {
     [main]: Buffer.from(String.raw`\documentclass{article}
 \usepackage{graphicx}
@@ -491,5 +539,7 @@ No data.
   });
   const third = await builder.build(withoutCsv);
   assert.equal(fs.existsSync(path.join(third.cwd, 'build/series.csv')), false, 'removed input under build/ must not be resurrected');
+  assert.equal(fs.existsSync(path.join(third.cwd, 'Build/extra.csv')), false, 'removed input under Build/ must not be resurrected');
+  assert.equal(fs.existsSync(path.join(third.cwd, 'build/extra.csv')), false, 'removed input under Build/ must not be resurrected in build/');
   assert.match(pdfText(third.pdf), /No data/);
 });

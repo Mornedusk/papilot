@@ -4,9 +4,9 @@ import { type Project } from "./config.ts";
 import { type Repo } from "./git.ts";
 import { sourceInputKey, sourceInputs, structuralSource } from "./tex-source.ts";
 
-const pdflatexFigures = [".pdf", ".png", ".jpg", ".jpeg", ".mps", ".eps"];
-const xelatexFigures = [".pdf", ".eps", ".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff", ".gif"];
-const figures = [".pdf", ".png", ".jpg", ".jpeg", ".eps", ".svg", ".webp", ".tif", ".tiff", ".bmp", ".gif", ".mps"];
+const pdflatexFigures = [".pdf", ".png", ".jpg", ".mps", ".jpeg", ".eps"];
+const xelatexFigures = [".pdf", ".png", ".jpg", ".jpeg", ".bmp", ".ps", ".eps", ".mps"];
+const figures = [".pdf", ".png", ".jpg", ".jpeg", ".eps", ".ps", ".svg", ".webp", ".tif", ".tiff", ".bmp", ".gif", ".mps"];
 const assetSuffixes = new Set([...figures, ".bib", ".csv", ".tsv", ".dat"]);
 const inferredFigures = (engine: Project["engine"]) => engine === "xelatex" ? xelatexFigures : pdflatexFigures;
 // Bound borrowed ignored inputs so accidental multi-hundred-MB datasets are not
@@ -137,13 +137,14 @@ async function candidates(repo: Repo, rev: string, project: Project) {
     const searchDirs = [...new Set([...dirs, ...extraDirs])];
     if (inferFigure) {
       let tracked = false;
-      for (const dir of searchDirs) {
-        const base = localName(dir, name);
-        if (!base || (scope && !base.startsWith(scope + "/"))) continue;
-        // Stop once a tracked extension that graphicx can actually include is
-        // found; higher-precedence extensions before it may still be borrowed,
-        // and non-inferred formats such as tracked .svg never suppress .pdf.
-        for (const suffix of inferred) {
+      // Match graphicx (\Ginclude@graphics): check each driver extension across
+      // all search directories before trying lower-precedence extensions, and
+      // stop once a tracked candidate would win. Non-inferred formats such as
+      // tracked .svg never suppress .pdf.
+      for (const suffix of inferred) {
+        for (const dir of searchDirs) {
+          const base = localName(dir, name);
+          if (!base || (scope && !base.startsWith(scope + "/"))) continue;
           const file = base + suffix;
           if (names.has(pathKey(file))) { tracked = true; break; }
           if (canAdd(file)) seenAssets.add(file);
