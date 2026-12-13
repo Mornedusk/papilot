@@ -184,14 +184,19 @@ function readReady(child: ChildProcessWithoutNullStreams, host: string, port: nu
   });
 }
 
-export async function startSsh(options: { host: string; assets: string; port: number; log: string; signal: AbortSignal; replaced?: () => void;
-  auth?: { directory: string; node: string; ask: AskSsh }; progress?: (text: string) => void; whenUploading?: () => void }) {
+export async function startSsh(options: { host: string; assets: string; port: number; log: string; signal: AbortSignal;
+  reconnected?: (info: { replaced: boolean }) => void;
+  auth?: { directory: string; node: string; ask: AskSsh }; progress?: (text: string) => void; whenUploading?: () => void;
+  reconnectDelayMs?: number; open?: typeof openSsh }) {
   const archive = sshArchive(options.assets);
   fs.mkdirSync(path.dirname(options.log), { recursive: true });
   const log = fs.createWriteStream(options.log, { flags: 'a' });
   log.on('error', error => console.warn('Could not write SSH log:', error.message));
   const controller = new AbortController();
   const signal = AbortSignal.any([controller.signal, options.signal]);
+  const spawnSsh = options.open ?? openSsh;
+  const retryDelayMs = options.reconnectDelayMs ?? 3000;
+  const failureBackoffMs = options.reconnectDelayMs ?? 7000;
   let child: ChildProcessWithoutNullStreams | undefined;
   let target: SshTarget | undefined;
   let workspace = '';
@@ -206,7 +211,7 @@ export async function startSsh(options: { host: string; assets: string; port: nu
     let tunnel: ChildProcessWithoutNullStreams | undefined;
     try {
       attemptSignal.throwIfAborted();
-      tunnel = child = openSsh(options.host, sshBootstrap, [archive.id, pipe, initial ? 'open' : 'reconnect', archive.checksum, String(archive.size)],
+      tunnel = child = spawnSsh(options.host, sshBootstrap, [archive.id, pipe, initial ? 'open' : 'reconnect', archive.checksum, String(archive.size)],
         `127.0.0.1:${port}:${pipe}/http.sock`, auth?.env);
       const closed = new Promise<void>(resolve => tunnel!.once('close', () => resolve()));
       const pending = await readReady(tunnel, options.host, port, attemptSignal, initial ? archive.file : undefined, text => {
@@ -236,22 +241,75 @@ export async function startSsh(options: { host: string; assets: string; port: nu
     log.end();
   };
   signal.addEventListener('abort', () => void stop(), { once: true });
+  let connection: Awaited<ReturnType<typeof attach>> | undefined;
+  let instance = '';
+  let paused = false;
+  let attaching: Promise<boolean> | undefined;
+  let sleepAbort: AbortController | undefined;
+  let wakePaused: (() => void) | undefined;
+  async function attemptAttach(): Promise<boolean> {
+    if (signal.aborted) return false;
+    if (target) return true;
+    if (attaching) return attaching;
+    attaching = (async () => {
+      try {
+        const next = await attach();
+        connection = next;
+        const replaced = next.instance !== instance;
+        if (replaced) instance = next.instance;
+        options.reconnected?.({ replaced });
+        return true;
+      } catch (error) {
+        if (error instanceof SshAuthenticationCancelled) {
+          paused = true;
+          return false;
+        }
+        if (!signal.aborted && !log.writableEnded) log.write(`SSH reconnect: ${error instanceof Error ? error.message : error}\n`);
+        return false;
+      } finally {
+        attaching = undefined;
+      }
+    })();
+    return attaching;
+  }
+  async function reconnect(): Promise<boolean> {
+    if (signal.aborted) return false;
+    if (target) return true;
+    paused = false;
+    const ok = await attemptAttach();
+    wakePaused?.();
+    sleepAbort?.abort();
+    return ok;
+  }
   try {
-    let connection: Awaited<ReturnType<typeof attach>> | undefined = await attach(true);
-    let instance = connection.instance;
+    connection = await attach(true);
+    instance = connection.instance;
     void (async () => {
       while (!signal.aborted) {
         if (connection) { await connection.closed; target = undefined; connection = undefined; }
-        try {
-          await delay(3000, undefined, { signal }); connection = await attach();
-          if (connection.instance !== instance) { instance = connection.instance; options.replaced?.(); }
+        if (paused) {
+          await new Promise<void>(resolve => {
+            if (signal.aborted || !paused) { resolve(); return; }
+            const done = () => { wakePaused = undefined; signal.removeEventListener('abort', done); resolve(); };
+            wakePaused = done;
+            signal.addEventListener('abort', done, { once: true });
+          });
+          continue;
         }
-        catch (error) {
-          if (error instanceof SshAuthenticationCancelled) return;
-          if (!signal.aborted) { log.write(`SSH reconnect: ${error instanceof Error ? error.message : error}\n`); await delay(7000, undefined, { signal }).catch(() => {}); }
+        sleepAbort = new AbortController();
+        try { await delay(retryDelayMs, undefined, { signal: AbortSignal.any([signal, sleepAbort.signal]) }); }
+        catch { if (signal.aborted) return; }
+        finally { sleepAbort = undefined; }
+        if (signal.aborted || target || paused) continue;
+        const ok = await attemptAttach();
+        if (!ok && !paused && !signal.aborted) {
+          sleepAbort = new AbortController();
+          try { await delay(failureBackoffMs, undefined, { signal: AbortSignal.any([signal, sleepAbort.signal]) }); }
+          catch { /* aborted by stop() or manual reconnect() */ }
+          finally { sleepAbort = undefined; }
         }
       }
     })();
   } catch (error) { await stop(); throw error; }
-  return { origin: proxy.origin, workspace, key: proxy.key, connected: () => Boolean(target) && !signal.aborted, stop };
+  return { origin: proxy.origin, workspace, key: proxy.key, connected: () => Boolean(target) && !signal.aborted, reconnect, stop };
 }

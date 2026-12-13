@@ -1,17 +1,20 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { readEnvironment, saveEnvironment, validSshHost } from '../desktop/environment.ts';
 import { environmentError } from '../desktop/environment-text.ts';
 import { sshHosts } from '../desktop/ssh-config.ts';
-import { sshArgs, sshBootstrap } from '../desktop/ssh.ts';
+import { sshArgs, sshBootstrap, startSsh } from '../desktop/ssh.ts';
 import { sshAskpass, SshAuthenticationCancelled } from '../desktop/ssh-auth.ts';
 import { pruneSshRuntimes } from '../bin/desktop-ssh-runtime.mjs';
 import { DESKTOP_TOKEN, listenLoopback, sshProxy, SSH_TOKEN, verifySshTarget, type SshTarget } from '../desktop/ssh-proxy.ts';
+import { cleanupSshDescriptor, finishRuntimeShutdown } from '../src/server/runtime.ts';
 
 test('papilot translates its SSH summary and preserves the OpenSSH diagnostic verbatim', () => {
   const diagnostic = 'ssh: connect to host lab port 22: Connection reset\nConnection cancelled by remote server';
@@ -173,4 +176,175 @@ test('SSH askpass authenticates its helper, accepts successive prompts, and abor
   assert.equal((await request('Cancel')).status, 409);
   assert.ok(abort.signal.reason instanceof SshAuthenticationCancelled);
   assert.deepEqual(prompts, ['confirm:Fingerprint SHA256:f/oo', 'notice:Touch your security key.', 'secret:Password:', 'secret:Verification code:', 'secret:Cancel']);
+});
+
+test('SSH auth cancellation pauses auto-reconnect, manual reconnect recovers, and instance replacement notifies in place', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'papilot-ssh-recover-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const assets = path.join(dir, 'assets');
+  const helperDir = path.join(dir, 'helper');
+  fs.mkdirSync(assets, { recursive: true });
+  fs.mkdirSync(helperDir, { recursive: true });
+  const archive = path.join(assets, 'server.tgz');
+  fs.writeFileSync(archive, 'fixture-archive');
+  const checksum = createHash('sha256').update(fs.readFileSync(archive)).digest('hex');
+  fs.writeFileSync(path.join(assets, 'manifest.json'), JSON.stringify({ build: 'a'.repeat(64), checksum }));
+  fs.writeFileSync(path.join(helperDir, process.platform === 'win32' ? 'ssh-askpass.exe' : 'ssh-askpass.sh'), 'fixture');
+
+  const workspace = '11111111-1111-4111-8111-111111111111';
+  const instance1 = '22222222-2222-4222-8222-222222222222';
+  const instance2 = '33333333-3333-4333-8333-333333333333';
+  const token1 = 'b'.repeat(64);
+  const token2 = 'c'.repeat(64);
+
+  const makeBackend = async (instance: string, token: string, csrf: string) => {
+    const server = http.createServer((req, res) => {
+      if (req.headers[SSH_TOKEN] !== token) { res.writeHead(403).end(); return; }
+      if (req.url === '/api/health') { res.end(JSON.stringify({ name: 'Papilot', desktopInstance: instance })); return; }
+      if (req.url === '/api/state') { res.end(JSON.stringify({ csrf, instance })); return; }
+      res.writeHead(404).end();
+    });
+    const port = await listenLoopback(server, 0);
+    t.after(() => { server.close(); server.closeAllConnections(); });
+    return port;
+  };
+  const backend1Port = await makeBackend(instance1, token1, 'csrf-1');
+  const backend2Port = await makeBackend(instance2, token2, 'csrf-2');
+
+  const fakeTunnelScript = path.join(dir, 'fake-tunnel.mjs');
+  fs.writeFileSync(fakeTunnelScript, `
+    import http from 'node:http';
+    import net from 'node:net';
+    const [forwardPort, targetPort, token, instance, workspace, promptAuth] = process.argv.slice(2);
+    if (promptAuth === '1') {
+      const response = await fetch('http://127.0.0.1:' + process.env.PAPILOT_SSH_ASKPASS_PORT + '/prompt', {
+        method: 'POST',
+        headers: { 'X-Papilot-Askpass-Key': process.env.PAPILOT_SSH_ASKPASS_KEY },
+        body: 'Password:',
+      });
+      if (!response.ok) process.exit(1);
+    }
+    const relay = net.createServer(client => {
+      const upstream = net.connect(Number(targetPort), '127.0.0.1');
+      client.pipe(upstream).pipe(client);
+      client.on('error', () => upstream.destroy());
+      upstream.on('error', () => client.destroy());
+    });
+    relay.listen(Number(forwardPort), '127.0.0.1', () => {
+      process.stdout.write('\\nPAPILOT_SSH_READY:' + JSON.stringify({
+        port: Number(targetPort), token, instance, workspace,
+      }) + '\\n');
+    });
+    process.stdin.resume();
+    process.on('SIGTERM', () => { relay.close(); process.exit(0); });
+  `);
+
+  let attempts = 0;
+  let activeTunnel: ReturnType<typeof spawn> | undefined;
+  let askCount = 0;
+  let allowAuth = false;
+  const reconnectedEvents: Array<{ replaced: boolean }> = [];
+  const abort = new AbortController();
+
+  const session = await startSsh({
+    host: 'lab',
+    assets,
+    port: 0,
+    log: path.join(dir, 'ssh.log'),
+    signal: abort.signal,
+    reconnectDelayMs: 40,
+    reconnected: info => reconnectedEvents.push(info),
+    auth: {
+      directory: helperDir,
+      node: process.execPath,
+      ask: async () => {
+        askCount++;
+        return allowAuth ? 'secret-passphrase' : null;
+      },
+    },
+    open: (_host, _script, _args, forward, askpass) => {
+      attempts++;
+      const forwardedPort = String(forward?.split(':')[1] || '0');
+      const useSecond = attempts >= 3;
+      const targetPort = String(useSecond ? backend2Port : backend1Port);
+      const token = useSecond ? token2 : token1;
+      const instance = useSecond ? instance2 : instance1;
+      const promptAuth = attempts >= 2 ? '1' : '0';
+      const child = spawn(process.execPath, [fakeTunnelScript, forwardedPort, targetPort, token, instance, workspace, promptAuth], {
+        stdio: ['pipe', 'pipe', 'pipe'],
+        env: { ...process.env, ...askpass },
+      });
+      activeTunnel = child;
+      return child;
+    },
+  });
+  t.after(() => session.stop());
+
+  const headers = { [DESKTOP_TOKEN]: session.key };
+  const initial = await fetch(session.origin + '/api/state', { headers });
+  assert.equal(initial.status, 200);
+  assert.deepEqual(await initial.json(), { csrf: 'csrf-1', instance: instance1 });
+
+  // Drop the first tunnel so automatic reconnect prompts for authentication and gets cancelled.
+  activeTunnel!.kill('SIGTERM');
+  const waitUntil = async (predicate: () => boolean, timeoutMs = 4000) => {
+    const deadline = Date.now() + timeoutMs;
+    while (!predicate()) {
+      if (Date.now() > deadline) throw new Error('Timed out waiting for condition.');
+      await delay(20);
+    }
+  };
+  await waitUntil(() => askCount === 1);
+  // Wait several retry intervals to verify automatic retries stay paused after cancellation.
+  await delay(220);
+  assert.equal(askCount, 1, 'cancelling reconnect auth must suppress further automatic prompts');
+  assert.equal(session.connected(), false);
+  const whilePaused = await fetch(session.origin + '/api/state', { headers });
+  assert.equal(whilePaused.status, 503);
+
+  // Explicit manual recovery (Retry connection) restarts attachment and picks up the replacement instance.
+  allowAuth = true;
+  assert.equal(await session.reconnect(), true);
+  assert.equal(askCount, 2);
+  assert.equal(session.connected(), true);
+  assert.deepEqual(reconnectedEvents, [{ replaced: true }]);
+
+  const recovered = await fetch(session.origin + '/api/state', { headers });
+  assert.equal(recovered.status, 200);
+  assert.deepEqual(await recovered.json(), { csrf: 'csrf-2', instance: instance2 });
+});
+
+test('forced shutdown cleans up owned connection.json and preserves a replacement descriptor', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'papilot-ssh-shutdown-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const descriptor = path.join(dir, 'connection.json');
+  const ownedToken = 'd'.repeat(64);
+  const replacementToken = 'e'.repeat(64);
+
+  // Forced-exit deadline path removes owned descriptor and releases lock once.
+  fs.writeFileSync(descriptor, JSON.stringify({ token: ownedToken, port: 12345 }));
+  let releases = 0;
+  let closedCalls = 0;
+  const exits: number[] = [];
+  await new Promise<void>(resolve => {
+    finishRuntimeShutdown({
+      close: new Promise(() => {}),
+      onClosed: () => { closedCalls++; },
+      cleanup: () => cleanupSshDescriptor(descriptor, ownedToken, () => { releases++; }),
+      exit: code => { exits.push(code); resolve(); },
+      timeoutMs: 30,
+    });
+  });
+  assert.equal(fs.existsSync(descriptor), false, 'forced shutdown must remove owned connection.json');
+  assert.equal(releases, 1);
+  assert.equal(closedCalls, 0);
+  assert.deepEqual(exits, [0]);
+
+  // Ownership check preserves a replacement server's descriptor while still releasing the old lease.
+  fs.writeFileSync(descriptor, JSON.stringify({ token: replacementToken, port: 23456 }));
+  let secondReleases = 0;
+  cleanupSshDescriptor(descriptor, ownedToken, () => { secondReleases++; });
+  assert.equal(fs.existsSync(descriptor), true, 'must not remove a replacement server descriptor');
+  assert.equal(JSON.parse(fs.readFileSync(descriptor, 'utf8')).token, replacementToken);
+  assert.equal(secondReleases, 1);
 });

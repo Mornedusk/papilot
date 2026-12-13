@@ -39,7 +39,7 @@ function gitRepo(dir: string) {
   execFileSync('git', ['commit', '-qm', 'init'], { cwd: dir });
 }
 
-async function setup() {
+async function setup(options: { sshToken?: string } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'papilot-repo-files-'));
   const repo = path.join(dir, 'paper'), dist = path.join(dir, 'dist');
   fs.mkdirSync(repo, { recursive: true });
@@ -55,7 +55,13 @@ async function setup() {
   const updates = new Updates({ root: process.cwd(), data: dist, version: '9.9.9', port: 0, supported: false, busy: () => false, shutdown() {}, latest: async () => '9.9.9', install: async () => '' });
   const diagnostics = new Diagnostics(async () => ({ version: '9.9.9', ok: true, checks: [] }));
   const manuscripts = new Manuscripts();
-  const listener = { kind: 'local' as const, port: 0, publicOrigin: 'https://remote.example.ts.net', owner: 'owner@example' };
+  const listener = {
+    kind: 'local' as const,
+    port: 0,
+    publicOrigin: 'https://remote.example.ts.net',
+    owner: 'owner@example',
+    ...(options.sshToken ? { ssh: { token: options.sshToken, touched: () => {} } } : {}),
+  };
   const app = await buildApp({
     store, workspace, updates, diagnostics,
     systemRequirements: async () => ({ platform: 'linux', checks: [] }),
@@ -71,8 +77,9 @@ async function setup() {
   });
   const url = await app.listen({ host: '127.0.0.1', port: 0 });
   listener.port = Number(new URL(url).port);
-  const state = await (await fetch(url + '/api/state')).json() as { csrf: string };
-  const headers = { origin: url, 'x-papilot-token': state.csrf };
+  const sshHeaders = options.sshToken ? { 'x-papilot-ssh-token': options.sshToken } : {};
+  const state = await (await fetch(url + '/api/state', { headers: sshHeaders })).json() as { csrf: string };
+  const headers = { origin: url, 'x-papilot-token': state.csrf, ...sshHeaders };
   return {
     dir, repo, app, url, headers,
     async close() {
@@ -323,6 +330,19 @@ test('project files support folder creation, rename, delete, raw preview/downloa
     assert.equal(remoteReveal.statusCode, 200);
     assert.deepEqual(remoteReveal.json(), { unavailable: true });
   } finally { await f.close(); }
+
+  // Remote SSH loopback requests must also return unavailable instead of invoking the remote host's file manager.
+  const sshToken = 'f'.repeat(64);
+  const sshFixture = await setup({ sshToken });
+  try {
+    const sshReveal = await fetch(`${sshFixture.url}/api/projects/paper/files/reveal`, {
+      method: 'POST',
+      headers: { ...sshFixture.headers, 'x-papilot-ssh-token': sshToken, 'content-type': 'application/json' },
+      body: JSON.stringify({ path: 'main.tex' }),
+    });
+    assert.equal(sshReveal.status, 200);
+    assert.deepEqual(await sshReveal.json(), { unavailable: true });
+  } finally { await sshFixture.close(); }
 });
 
 async function* uploadParts(items: Array<{ filename: string; content: string }>) {

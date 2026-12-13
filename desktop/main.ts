@@ -227,6 +227,7 @@ else {
     });
     ipcMain.handle('papilot:take-new-paper', event => { if (!appPage(event)) return null; const choice = pendingTemplate; pendingTemplate = null; return choice; });
     ipcMain.handle('papilot:current-environment', event => appPage(event) ? environmentName(environment) : '');
+    ipcMain.handle('papilot:ssh-reconnect', event => appPage(event) && environment.kind === 'ssh' && remote ? remote.reconnect() : false);
     const saved = readEnvironment(data);
     if (saved) environment = saved;
     ipcMain.handle('papilot:notify', (event, alert: unknown) => {
@@ -532,7 +533,7 @@ else {
             const parent = request?.parent;
             return promptSsh(value.host, prompt, promptSignal, environmentAppearance(), parent && !parent.isDestroyed() ? parent : window ?? undefined);
           } },
-          replaced: () => { if (remote === next && window && !window.isDestroyed()) window.webContents.reload(); } });
+          reconnected: () => { if (remote === next && window && !window.isDestroyed()) window.webContents.send('papilot:ssh-reconnected'); } });
         signal.throwIfAborted();
         const partition = session.fromPartition(`persist:papilot-ssh-${profile}-${next.workspace}`);
         fs.writeFileSync(remotePort, JSON.stringify(Number(new URL(next.origin).port)), { mode: 0o600 });

@@ -19,6 +19,7 @@ try {
   app = await launch();
   const chooser = await app.firstWindow();
   await expect(chooser.locator('h1')).toHaveText(/Choose a workspace environment|选择工作环境/);
+  await expect(chooser.locator('#wsl-option .badge')).toBeVisible();
   await expect(chooser.locator('input[value=wsl]')).toBeChecked();
   await chooser.locator('input[value=wsl]').check();
   await expect(chooser.locator('#wsl')).toBeVisible();
@@ -39,6 +40,9 @@ try {
   await expect(chooser.locator('#ssh-host')).toHaveAttribute('aria-invalid', 'true');
   await chooser.screenshot({ path: 'test-results/desktop-environments-ssh.png' });
   await chooser.locator('input[value=native]').check();
+  await expect(chooser.locator('#checks')).toHaveAttribute('aria-busy', 'false', { timeout: 60000 });
+  await expect(chooser.locator('[data-check=node]')).toHaveCount(0);
+  await expect(chooser.locator('#checks')).not.toContainText('bundled');
   // Relaunch explicitly below so the replacement stays under the test driver.
   await app.evaluate(({ app }) => { app.relaunch = () => {}; });
   const closed = app.waitForEvent('close');

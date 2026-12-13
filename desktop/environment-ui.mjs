@@ -73,7 +73,8 @@ function render() {
 }
 function showChecks() {
   $('checks').replaceChildren();
-  const linux = choice() === 'wsl' || platform === 'linux';
+  const wsl = choice() === 'wsl';
+  const linux = wsl || platform === 'linux';
   const mac = !linux && platform === 'darwin';
   const system = linux ? 'Linux' : mac ? 'Mac' : 'Windows';
   const labels = { node: text('Node.js & npm', 'Node.js 与 npm'), git: 'Git', tex: 'LaTeX' };
@@ -83,8 +84,8 @@ function showChecks() {
     tex: mac ? text('Install MacTeX, including latexmk and SyncTeX.', '安装 MacTeX，并包含 latexmk 与 SyncTeX。') : linux ? text('Install TeX Live, including latexmk and SyncTeX.', '安装 TeX Live，并包含 latexmk 与 SyncTeX。') : text('Recommended: TeX Live for Windows, including latexmk.', '推荐 TeX Live Windows 版，包含 latexmk。'),
   };
   const visibleChecks = report?.checks
-    ? report.checks.filter(check => linux || !(check.id === 'node' && check.detail === 'bundled'))
-    : (linux ? ['node', 'git', 'tex'] : ['git', 'tex']).map(id => ({ id, ready: false }));
+    ? report.checks.filter(check => wsl || !(check.id === 'node' && check.detail === 'bundled'))
+    : (wsl ? ['node', 'git', 'tex'] : ['git', 'tex']).map(id => ({ id, ready: false }));
   for (const check of visibleChecks) {
     const row = document.createElement('div'); row.className = 'check ' + (!report ? 'loading' : check.ready ? 'ready' : 'missing'); row.dataset.check = check.id;
     const symbol = document.createElement('span'); symbol.className = 'check-symbol'; symbol.setAttribute('aria-hidden', 'true'); symbol.textContent = !report ? '·' : check.ready ? '✓' : '↓';

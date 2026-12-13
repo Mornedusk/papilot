@@ -38,7 +38,7 @@ import { ActionMenu } from './action-menu.tsx';
 import { Icon } from './icons.tsx';
 import { BrandIcon } from './brand-icon.tsx';
 import { UpdateNotice, versionLabel } from './update-notice.tsx';
-import { chooseDirectory, DesktopEnvironmentProvider, DesktopEnvironmentStatus, DesktopWindowChrome, nativeFolders, useDesktopEnvironment } from './desktop-chrome.tsx';
+import { chooseDirectory, DesktopEnvironmentProvider, DesktopEnvironmentStatus, DesktopWindowChrome, nativeFolders, sshDesktop, useDesktopEnvironment } from './desktop-chrome.tsx';
 import { MainFileDialog } from './main-file-dialog.tsx';
 import { PaperDialog } from './paper-dialog.tsx';
 import { HostAccountMenu } from './host-account-menu.tsx';
@@ -1450,6 +1450,10 @@ function App() {
       setOnline(false); setConnectionError(e instanceof Error ? e.message : String(e));
     }
   }, [snapshotRequest, refreshTimeline, savedTask]);
+  const retryConnection = useCallback(async () => {
+    try { await window.papilotDesktop?.reconnectSsh?.(); } catch { /* refresh surfaces the current connection status */ }
+    await refresh(true);
+  }, [refresh]);
   const connectGated = Boolean(connectGate && !connectGate.authenticated);
   useEffect(() => {
     if (isPlayground) {
@@ -1492,12 +1496,14 @@ function App() {
     }
     start();
     const onEnvironmentMismatch = () => { void refresh(); };
+    const onSshReconnected = () => { snapshotText.current = ''; start(); };
     document.addEventListener('visibilitychange', start); document.addEventListener(POPOUT_VISIBILITY, start);
     window.addEventListener('online', start);
     window.addEventListener('offline', start);
     window.addEventListener('papilot:environment-mismatch', onEnvironmentMismatch);
     const unsubscribe = subscribeNotifications(start);
-    return () => { generation++; clearTimeout(timer); events?.close(); snapshotRequest.cancel(); timelineRequest.cancel(); unsubscribe(); document.removeEventListener('visibilitychange', start); document.removeEventListener(POPOUT_VISIBILITY, start); window.removeEventListener('online', start); window.removeEventListener('offline', start); window.removeEventListener('papilot:environment-mismatch', onEnvironmentMismatch); };
+    const unsubscribeSsh = window.papilotDesktop?.onSshReconnected?.(onSshReconnected);
+    return () => { generation++; clearTimeout(timer); events?.close(); snapshotRequest.cancel(); timelineRequest.cancel(); unsubscribe(); unsubscribeSsh?.(); document.removeEventListener('visibilitychange', start); document.removeEventListener(POPOUT_VISIBILITY, start); window.removeEventListener('online', start); window.removeEventListener('offline', start); window.removeEventListener('papilot:environment-mismatch', onEnvironmentMismatch); };
   }, [refresh, snapshotRequest, timelineRequest, connectGated]);
   useEffect(() => {
     browserStorage.setItem('papilot:task', selected);
@@ -2841,7 +2847,7 @@ function App() {
       </div>}
       <div className="sidebar-actions">
         {project && <>
-          <div className="manuscript-row"><button data-notes-home="manuscript" aria-label={t('Manuscript')} aria-description={countDescription} className={'nav-link manuscript-link' + (manuscriptOpen ? ' active' : '')} aria-current={manuscriptOpen ? 'page' : undefined} title={t('Switch tasks and manuscript') + ' (' + workspaceShortcutLabel + ')'} aria-keyshortcuts={workspaceModifier + '+`'} onClick={() => void switchWorkspace('')}><Icon name={project.origin ? 'paper' : 'pdf'} size={16}/><span className="nav-label">{t('Manuscript')}</span>{manuscriptCount}</button>{!isPlayground && gitAvailable && !project.origin && <RepositoryFilesMenu key={project.id} api={api} projectId={project.id} version={`${manuscriptData.data?.build?.tree}:${manuscriptData.data?.build?.document}`} shownDocument={manuscriptData.data?.build?.document} editing={manuscriptOpen ? editingFile : null} canReveal={nativeFolders || ['localhost', '127.0.0.1', '::1', '[::1]'].includes(location.hostname)} onOpen={openRepositoryFile} onCompile={compileDocument} onChanged={() => window.dispatchEvent(new Event('papilot:manuscript'))}/>}</div>
+          <div className="manuscript-row"><button data-notes-home="manuscript" aria-label={t('Manuscript')} aria-description={countDescription} className={'nav-link manuscript-link' + (manuscriptOpen ? ' active' : '')} aria-current={manuscriptOpen ? 'page' : undefined} title={t('Switch tasks and manuscript') + ' (' + workspaceShortcutLabel + ')'} aria-keyshortcuts={workspaceModifier + '+`'} onClick={() => void switchWorkspace('')}><Icon name={project.origin ? 'paper' : 'pdf'} size={16}/><span className="nav-label">{t('Manuscript')}</span>{manuscriptCount}</button>{!isPlayground && gitAvailable && !project.origin && <RepositoryFilesMenu key={project.id} api={api} projectId={project.id} version={`${manuscriptData.data?.build?.tree}:${manuscriptData.data?.build?.document}`} shownDocument={manuscriptData.data?.build?.document} editing={manuscriptOpen ? editingFile : null} canReveal={!sshDesktop && remoteEnvironment !== 'ssh' && (nativeFolders || ['localhost', '127.0.0.1', '::1', '[::1]'].includes(location.hostname))} onOpen={openRepositoryFile} onCompile={compileDocument} onChanged={() => window.dispatchEvent(new Event('papilot:manuscript'))}/>}</div>
           {/* A Markdown document is one file whose history Papilot keeps itself. */}
           {!project.origin && <>
           <button className={'nav-link git-link' + (gitOpen ? ' active' : '')} disabled={!gitAvailable} aria-describedby={!gitAvailable ? 'git-install-hint' : undefined} aria-label={gitAvailable && projectGit?.files?.length ? t('Version Management, {n} changed', { n: projectGit.files.length }) : t('Version Management')} aria-current={gitOpen ? 'page' : undefined} title={gitAvailable ? t('Version management of the document') + '\n' + gitSummary(projectGit) : t('Install Git in this environment to use version management.')} onClick={openGit}><Icon name="restore" size={16}/><span className="nav-label">{t('Version Management')}</span><span className="nav-meta">{gitAvailable && projectGit?.files?.length ? <span className="count">{projectGit.files.length}</span> : null}</span></button>
@@ -2920,7 +2926,7 @@ function App() {
         {sidebarToggle}{taskControls}{manuscriptNavigation}{environmentNavigation && environmentBadge}
       </div>}
       {state && !state.host && <RequirementsBanner state={requirements} onOpen={setSettings}/>}
-      {state && !online && <div className="connection-banner" role="status"><Icon name="alert" size={15}/><span>{remoteOffline ? (remoteOffline.label ? t('Could not reach {label}.', { label: remoteOffline.label }) : t('Could not reach this computer.')) : t('Connection lost. Showing the last update; your draft is kept.')}</span>{remoteOffline && <button onClick={() => void switchToLocalComputer()}>{t('Back to this computer')}</button>}<button onClick={() => void refresh(true)}>{t('Retry connection')}</button></div>}
+      {state && !online && <div className="connection-banner" role="status"><Icon name="alert" size={15}/><span>{remoteOffline ? (remoteOffline.label ? t('Could not reach {label}.', { label: remoteOffline.label }) : t('Could not reach this computer.')) : t('Connection lost. Showing the last update; your draft is kept.')}</span>{remoteOffline && <button onClick={() => void switchToLocalComputer()}>{t('Back to this computer')}</button>}<button onClick={() => void retryConnection()}>{t('Retry connection')}</button></div>}
       {task?.mode === 'citations' ? <CitationCheckView key={task.id} task={task} load={api} agents={readOnlyAgents.map(id => ({ value: id, label: agentLabel(id), runtime: runtimes[id] }))} reconnect={async () => { await api('/reconnect', {}); await refresh(true); }} lead={!mobile ? <>{sidebarToggle}{environmentBadge}</> : null} onOpen={(target, evidence) => evidenceActions.open?.(target, evidence)} onCite={suggestion => draftInvestigation(citeRequest(suggestion))}/>
       : panelsShown && project ? <PanelGroups panels={panels} tabs={panelTabs} enabled={!narrow} title="Papilot" label={t('Side panels')} lead={task ? <>{sidebarToggle}{manuscriptShortcut}{taskStateActions}</> : sidebarToggle}
           middle={task ? <section id="review-panel" className="review-panel" aria-label={t('PDF review')}>
@@ -2940,7 +2946,7 @@ function App() {
           <header className="library-page-head"><h2>{t('Library')}</h2><span>{project.name}</span>{!mobile && environmentBadge}</header>
           <LibraryPanel key={project.id} projectId={project.id} place={'library:' + project.id} data={library} onInvestigate={draftInvestigation} onCheck={isPlayground ? undefined : () => void startCheck()} focus={libraryFocus} onFocused={() => setLibraryFocus(null)} onShowInPaper={use => { setEvidenceFocus({ id: use.sentenceId, at: Date.now() }); setSelected(''); setPage('manuscript'); }}/>
         </section>
-      : !state ? <div className="home"><div className="home-inner"><div className="home-mark"><span className="spinner"/></div><h1>{t('Opening your workspace')}</h1><p className="home-copy" role="status">{remoteOffline ? (remoteOffline.label ? t('Could not reach {label}.', { label: remoteOffline.label }) : t('Could not reach this computer.')) : (connectionError || t('Connecting to your documents and tasks…'))}</p>{(connectionError || remoteOffline) && <div className="home-paper-actions">{remoteOffline && <button className="button primary" onClick={() => void switchToLocalComputer()}>{t('Back to this computer')}</button>}<button className="button secondary" onClick={() => void refresh(true)}>{t('Retry connection')}</button></div>}</div></div>
+      : !state ? <div className="home"><div className="home-inner"><div className="home-mark"><span className="spinner"/></div><h1>{t('Opening your workspace')}</h1><p className="home-copy" role="status">{remoteOffline ? (remoteOffline.label ? t('Could not reach {label}.', { label: remoteOffline.label }) : t('Could not reach this computer.')) : (connectionError || t('Connecting to your documents and tasks…'))}</p>{(connectionError || remoteOffline) && <div className="home-paper-actions">{remoteOffline && <button className="button primary" onClick={() => void switchToLocalComputer()}>{t('Back to this computer')}</button>}<button className="button secondary" onClick={() => void retryConnection()}>{t('Retry connection')}</button></div>}</div></div>
       : <div className="home"><div className="home-inner"><PapilotMark size={52} className="home-logo"/><h1>{t('Add your first document')}</h1><div className="home-paper-actions"><button className="button primary" onClick={createProject}><Icon name="plus" size={16}/>{t('New document')}</button><button className="button secondary" onClick={importProject}><Icon name="download" size={16}/>{t('Import or open')}</button></div>{overleafEntry && <div className="home-integrations">{overleafEntry}</div>}</div></div>}
     </main>
     {error && !modal && <div role="alert" className="toast"><Icon name="alert" size={16}/><span>{error}</span><button className="icon-button" aria-label={t('Dismiss error')} onClick={() => setError('')}><Icon name="close" size={14}/></button></div>}

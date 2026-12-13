@@ -14,6 +14,8 @@ declare global {
       typelessShortcut?(inputId: string): Promise<TypelessStatus>;
       chooseDirectory?(): Promise<string | null>;
       overleafSignIn?(origin: string): Promise<string | null>;
+      reconnectSsh?(): Promise<boolean>;
+      onSshReconnected?(listener: () => void): () => void;
       openEnvironment?(appearance?: { locale: string; dark: boolean }): Promise<void>;
       setEnvironmentAppearance?(appearance: { locale: string; dark: boolean }): void;
       environment?(): Promise<string>;
@@ -49,6 +51,7 @@ if (layout) {
 // The desktop app opens papers in place, as folders from the system picker.
 // Nothing is typed, uploaded or copied.
 export const nativeFolders = Boolean(window.papilotDesktop?.chooseDirectory);
+export const sshDesktop = Boolean(window.papilotDesktop?.reconnectSsh);
 export const chooseDirectory = () => window.papilotDesktop!.chooseDirectory!();
 export const openDesktopEnvironment = () => window.papilotDesktop?.openEnvironment?.({
   locale: language(), dark: document.documentElement.dataset.theme === 'dark',

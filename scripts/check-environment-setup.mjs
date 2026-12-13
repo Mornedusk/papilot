@@ -41,7 +41,7 @@ async function open(options = {}) {
     const state = window.setupTest;
     window.papilotEnvironment = {
       info: async () => ({ platform: options.platform || 'win32', windows: !options.platform, nativeName: options.nativeName,
-        appearance: options.appearance, current: options.current || null, distributions: options.empty ? [] : ['Ubuntu', 'Debian'], startupError: options.startupError || '', discoveryError: options.discoveryError || '' }),
+        appearance: options.appearance, current: options.current || null, distributions: options.empty ? [] : ['Ubuntu', 'Debian'], sshHosts: options.sshHosts || [], startupError: options.startupError || '', discoveryError: options.discoveryError || '' }),
       inspect: async value => {
         if (options.fail) throw Error('Distribution did not respond. Check again.');
         if (options.slow && value.kind === 'wsl') await new Promise(r => setTimeout(r, 500));
@@ -89,6 +89,23 @@ try {
   await page.screenshot({ path: 'test-results/environment-ready-zh.png' });
   await page.locator('#continue').click(); assert.deepEqual(await page.evaluate(() => window.setupTest.applied), [{ kind: 'wsl', distribution: 'Ubuntu' }]); await page.close();
 
+  // Verify WCAG AA contrast in dark mode across WSL badge, buttons, and SSH controls.
+  page = await open({ missing: [], locale: 'en-US', appearance: { locale: 'en', dark: true }, sshHosts: ['lab-gpu'] });
+  await expect(page.locator('#prepare')).toBeEnabled();
+  await assertContrastAA(page.locator('.badge'), 'Dark-mode Recommended badge');
+  await assertContrastAA(page.locator('#refresh'), 'Dark-mode Check again text button');
+  await assertContrastAA(page.locator('#prepare'), 'Dark-mode primary Prepare button');
+  await page.locator('#prepare').hover();
+  await assertContrastAA(page.locator('#prepare'), 'Dark-mode hovered primary Prepare button');
+  await page.locator('input[value=ssh]').check();
+  await expect(page.locator('#ssh-host')).toBeVisible();
+  await assertContrastAA(page.locator('#continue'), 'Dark-mode SSH Connect button');
+  await assertContrastAA(page.locator('#ssh-hosts button').first(), 'Dark-mode SSH host button');
+  await page.locator('#continue').click();
+  await expect(page.locator('#status.error')).toBeVisible();
+  await assertContrastAA(page.locator('#status.error'), 'Dark-mode SSH error banner');
+  await page.screenshot({ path: 'test-results/environment-ssh-dark.png' }); await page.close();
+
   page = await open({ current: { kind: 'native' }, missing: ['git'] });
   await expect(page.locator('input[value=native]')).toBeChecked();
   await expect(page.locator('#continue')).toHaveText('Explore the demo');
@@ -102,6 +119,8 @@ try {
       appearance: { locale: platform === 'darwin' ? 'zh-CN' : 'en', dark: platform === 'darwin' } });
     await expect(page.locator('#wsl-option')).toBeHidden();
     await expect(page.locator('#native-name')).toHaveText(nativeName);
+    await expect(page.locator('[data-check=node]')).toHaveCount(0);
+    await expect(page.locator('#checks')).not.toContainText('bundled');
     await expect(page.locator('[data-check=tex]')).toContainText(tex);
     await expect(page.locator('#checks')).not.toContainText('Windows');
     for (const id of ['git', 'tex']) await page.locator('[data-check=' + id + '] button').click();
@@ -109,6 +128,10 @@ try {
     await page.screenshot({ path: 'test-results/environment-' + platform + '.png' });
     await page.close();
   }
+  page = await open({ current: { kind: 'native' }, platform: 'linux', nativeName: 'Linux', missing: [], appearance: { locale: 'zh-CN', dark: false } });
+  await expect(page.locator('[data-check=node]')).toHaveCount(0);
+  await expect(page.locator('#checks')).not.toContainText('bundled');
+  await page.close();
 
   const startupError = 'Papilot could not open its database. Check the data folder permissions.';
   page = await open({ current: { kind: 'native' }, startupError, prepared: true });

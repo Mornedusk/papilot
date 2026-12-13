@@ -1616,7 +1616,7 @@ export async function buildApp(options: AppOptions) {
     return reply.send(fs.createReadStream(file.abs));
   });
   app.post<{ Params: { id: string } }>('/api/projects/:id/files/reveal', project(), async request => {
-    if (!isLocalRequest(request.headers, listener.port)) return { unavailable: true };
+    if (listener.ssh || !isLocalRequest(request.headers, listener.port)) return { unavailable: true };
     const current = store.project(request.params.id), b = (request.body || {}) as { path?: unknown };
     await revealRepositoryPath(current.path, b.path);
     return { ok: true };

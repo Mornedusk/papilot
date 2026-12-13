@@ -36,6 +36,14 @@ contextBridge.exposeInMainWorld('papilotDesktop', {
   // Overleaf's sign-in page in its own window; resolves with the session's
   // cookies, or null when the author closes it.
   ...(!sshWindow ? { overleafSignIn: (origin: string): Promise<string | null> => ipcRenderer.invoke('papilot:overleaf-sign-in', origin) } : {}),
+  ...(sshWindow ? {
+    reconnectSsh: (): Promise<boolean> => ipcRenderer.invoke('papilot:ssh-reconnect'),
+    onSshReconnected: (listener: () => void) => {
+      const receive = () => listener();
+      ipcRenderer.on('papilot:ssh-reconnected', receive);
+      return () => { ipcRenderer.off('papilot:ssh-reconnected', receive); };
+    },
+  } : {}),
   openEnvironment: (appearance?: { locale: string; dark: boolean }) => ipcRenderer.invoke('papilot:open-environment', appearance),
   setEnvironmentAppearance: (appearance: { locale: string; dark: boolean }) => ipcRenderer.send('papilot:environment-appearance', appearance),
   environment: (): Promise<string> => ipcRenderer.invoke('papilot:current-environment'),

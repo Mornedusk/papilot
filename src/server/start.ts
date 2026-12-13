@@ -1,4 +1,4 @@
-import { createRuntime, ensureSinglePaper, resumeTasks, RUNTIME_SHUTDOWN_TIMEOUT_MS } from './runtime.ts';
+import { cleanupSshDescriptor, createRuntime, ensureSinglePaper, finishRuntimeShutdown, resumeTasks, RUNTIME_SHUTDOWN_TIMEOUT_MS } from './runtime.ts';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -216,11 +216,13 @@ const localUrl = await app.listen({ host: '127.0.0.1', port: PORT }).catch(error
   if (!desktop || error.code !== 'EADDRINUSE') {
     clearServerRuntimeFile();
     connectOwnerLock?.release();
+    releaseSsh?.();
     throw error;
   }
   return app.listen({ host: '127.0.0.1', port: 0 }).catch(inner => {
     clearServerRuntimeFile();
     connectOwnerLock?.release();
+    releaseSsh?.();
     throw inner;
   });
 });
@@ -259,24 +261,17 @@ function shutdown() {
   const agentsClosed = workspace.close();
   const connectClosed = connect ? connect.close() : Promise.resolve();
   void manuscripts.stop().catch(() => undefined);
-  let released = false;
-  const releaseAndExit = () => {
-    if (!released) {
-      released = true;
+  finishRuntimeShutdown({
+    close: Promise.allSettled([agentsClosed, connectClosed, app.close()]),
+    onClosed: () => store.close(),
+    cleanup: () => {
       clearServerRuntimeFile();
       connectOwnerLock?.release();
-      if (sshDescriptor) {
-        // A replacement may already have published its own descriptor after a lost lease.
-        try {
-          if (JSON.parse(fs.readFileSync(sshDescriptor, 'utf8')).token === sshToken) fs.rmSync(sshDescriptor, { force: true });
-        } catch (error: any) { if (error.code !== 'ENOENT') console.error(error); }
-        releaseSsh?.();
-      }
-    }
-    process.exit(0);
-  };
-  void Promise.allSettled([agentsClosed, connectClosed, app.close()]).then(() => { store.close(); releaseAndExit(); });
-  setTimeout(() => releaseAndExit(), RUNTIME_SHUTDOWN_TIMEOUT_MS).unref();
+      if (sshDescriptor && sshToken) cleanupSshDescriptor(sshDescriptor, sshToken, releaseSsh);
+    },
+    exit: code => process.exit(code),
+    timeoutMs: RUNTIME_SHUTDOWN_TIMEOUT_MS,
+  });
 }
 for (const signal of ['SIGINT', 'SIGTERM']) process.on(signal, shutdown);
 if (process.platform !== 'win32') process.on('SIGHUP', shutdown);
