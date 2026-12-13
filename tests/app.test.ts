@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { listenForFetch } from './fixtures/loopback.ts';
 import { EventEmitter } from 'node:events';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -1663,7 +1664,7 @@ test('inline source writes use the review token and track rebuilding without a r
     response.writeHead(200, { 'Content-Type': 'application/json' });
     response.end(JSON.stringify({ task: 'p-thesis-task', csrf: 'review-token', closed: false, decisions: {}, job: { id: 'source-job', status: 'running' } }));
   });
-  await new Promise<void>(resolve => engine.listen(0, '127.0.0.1', resolve));
+  await listenForFetch(engine);
   f.review.url = `http://127.0.0.1:${(engine.address() as { port: number }).port}`;
   let finish!: (value: any) => void;
   const job = new Promise(resolve => { finish = resolve; });
@@ -1697,7 +1698,7 @@ test('a task file in the workspace editor is read and saved through the review e
     response.end(JSON.stringify({ task: 'p-thesis-task', csrf: 'review-token', closed: false, decisions: {}, job: { id: 'source-job', status: 'running' },
       source: { round: 2, file: 'sections/intro.tex', revision: 'b'.repeat(64), text: 'Typed.\n', base: 'Before.\n' } }));
   });
-  await new Promise<void>(resolve => engine.listen(0, '127.0.0.1', resolve));
+  await listenForFetch(engine);
   f.review.url = `http://127.0.0.1:${(engine.address() as { port: number }).port}`;
   const reads: string[] = [];
   let finish!: (value: any) => void;
@@ -1739,7 +1740,7 @@ async function decisionEngine(state: (route: string, body: any) => Record<string
     response.writeHead(200, { 'Content-Type': 'application/json' });
     response.end(JSON.stringify({ task: 'p-thesis-task', csrf: 'review-token', closed: false, decisions: { c001: 'pending' }, comments: {}, undo: null, job: null, ...state(request.url!, body) }));
   });
-  await new Promise<void>(resolve => engine.listen(0, '127.0.0.1', resolve));
+  await listenForFetch(engine);
   return { calls, url: `http://127.0.0.1:${(engine.address() as { port: number }).port}`, async close() { engine.closeAllConnections(); await new Promise<void>(resolve => engine.close(() => resolve())); } };
 }
 
@@ -2088,7 +2089,7 @@ test('review decisions avoid manuscript refreshes until the task is applied', as
       response.setHeader('Content-Type', 'application/json');
       response.end(JSON.stringify({ task: 'p-thesis-task', csrf: 'review-token', closed: false, decisions: {}, job: null }));
     });
-    await new Promise<void>(resolve => engine.listen(0, '127.0.0.1', resolve));
+    await listenForFetch(engine);
     f.review.url = `http://127.0.0.1:${(engine.address() as { port: number }).port}`;
     try {
       const review = async (route: string, action?: string) => {
@@ -2185,7 +2186,7 @@ test('the review page shows each TeX pass of a round\'s new version in the full 
     revision = git('rev-parse', 'HEAD');
     f.store.saveProject({ id: 'paper', name: 'Paper', path: root, createdAt: 1 });
     f.review.get = async (route: string) => (route.endsWith('/rounds/1') ? { before: revision, after: revision } : {}) as any;
-    await new Promise<void>(resolve => engine.listen(0, '127.0.0.1', resolve));
+    await listenForFetch(engine);
     f.review.url = `http://127.0.0.1:${(engine.address() as { port: number }).port}`;
     // The round names its complete PDF and where its passes are announced.
     const detail = await f.local.inject({ url: '/review/paper/api/tasks/p-paper/rounds/1', headers: LOCAL });

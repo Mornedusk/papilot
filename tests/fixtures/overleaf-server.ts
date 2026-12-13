@@ -1,5 +1,6 @@
 import http from 'node:http';
 import { randomBytes } from 'node:crypto';
+import { listenForFetch } from './loopback.ts';
 import { WebSocketServer, type WebSocket } from 'ws';
 import { applyHistory, applyText, trackedText, transformHistoryX, transformTextX, visibleText, type RawEditOperation, type TextOp, type TrackedText } from '../../src/server/overleaf/ot.ts';
 import { blobHash } from '../../src/server/overleaf/files.ts';
@@ -76,8 +77,7 @@ export class FakeOverleaf {
         this.connect(ws);
       });
     });
-    await new Promise<void>(resolve => this.server.listen(0, '127.0.0.1', resolve));
-    this.origin = `http://127.0.0.1:${(this.server.address() as { port: number }).port}`;
+    this.origin = `http://127.0.0.1:${await listenForFetch(this.server)}`;
     return this;
   }
   async stop() {

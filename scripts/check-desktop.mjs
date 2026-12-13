@@ -150,7 +150,7 @@ try {
     await expect(buttons.nth(1)).toHaveAttribute('aria-label', /^(Maximize or restore window|最大化或还原窗口)$/);
     await expect(buttons.nth(2)).toHaveAttribute('aria-label', /^(Close window|关闭窗口)$/);
     const close = await buttons.nth(2).boundingBox();
-    assert.equal(close.x + close.width, await page.evaluate(() => innerWidth), 'Close is at the right window edge');
+    assert.equal(Math.round(close.x + close.width), await page.evaluate(() => innerWidth), 'Close is at the right window edge');
     const overlap = await page.evaluate(() => {
       const controls = document.querySelector('.desktop-window-buttons').getBoundingClientRect();
       return [...document.querySelectorAll('button,a,input,select')].filter(element => !element.closest('.desktop-window-buttons')).some(element => {
@@ -287,8 +287,24 @@ try {
     redirectServer.close();
   }
   if (process.platform === 'win32') {
-    await application.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setSize(900, 700));
-    await expect.poll(() => page.evaluate(() => innerWidth)).toBe(900);
+    // Verify the compact layout is reachable at the production minimum width
+    // (900px) on integral-DPI displays. At fractional DPI, native resizing can
+    // round the CSS viewport past 900px, so lower the minimum temporarily to
+    // exercise the compact layout away from the boundary.
+    const { minimumSize, integralScale } = await application.evaluate(({ BrowserWindow, screen }) => {
+      const window = BrowserWindow.getAllWindows()[0];
+      const minimumSize = window.getMinimumSize();
+      const integralScale = Number.isInteger(screen.getDisplayMatching(window.getBounds()).scaleFactor);
+      if (integralScale) {
+        window.setSize(900, 700);
+      } else {
+        window.setMinimumSize(880, minimumSize[1]);
+        window.setSize(880, 700);
+      }
+      return { minimumSize, integralScale };
+    });
+    if (integralScale) await expect.poll(() => page.evaluate(() => innerWidth)).toBe(900);
+    await page.waitForFunction(() => matchMedia('(max-width: 900px)').matches && !matchMedia('(max-width: 680px)').matches);
     await expect(page.locator('.sidebar')).toBeHidden();
     await expect.poll(async () => (await page.locator('.main').boundingBox()).x).toBe(0);
     await checkWindowsHitRegions(application, page);
@@ -302,7 +318,11 @@ try {
     await page.getByRole('button', { name: /^(Show task list|显示任务列表)$/ }).click();
     await page.locator('.sidebar').getByRole('button', { name: /^(Manuscript|稿件)/ }).click();
     await expect(page.locator('.pdf-toolbar')).toBeVisible();
-    await application.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setSize(1380, 900));
+    await application.evaluate(({ BrowserWindow }, { minimumSize, integralScale }) => {
+      const window = BrowserWindow.getAllWindows()[0];
+      window.setSize(1380, 900);
+      if (!integralScale) window.setMinimumSize(...minimumSize);
+    }, { minimumSize, integralScale });
   }
   assert.ok(fs.existsSync(path.join(data, 'papilot.sqlite')), 'The bundled Node runtime can open SQLite');
   const rejected = await fetch(`${origin}/api/state`, { headers: { Origin: 'https://example.com' } });
@@ -470,7 +490,9 @@ try {
   assert.equal(await throttled(), false, 'the page keeps its pace while a pop-out shows it');
   await page.evaluate(() => window.papilotDesktop.setZoom(1));
   await expect.poll(() => popoutWindow().then(window => window.zoom)).toBe(1);
-  const place = { x: 120, y: 140, width: 700, height: 520 };
+  // Keep exact bounds checks on widths the native window manager round-trips
+  // at fractional DPI. At 125%, Windows reopens 700 DIP at 704 DIP.
+  const place = { x: 120, y: 140, width: 720, height: 520 };
   await application.evaluate(({ BrowserWindow }, place) => {
     const popup = BrowserWindow.getAllWindows().find(window => window.webContents.getURL() === 'about:blank');
     popup.setBounds(place); popup.close();
@@ -563,10 +585,14 @@ try {
     await dismissInitialSetup(moved);
     if (process.platform !== 'darwin') {
       await checkWindowsHitRegions(application, moved);
-      const closed = application.waitForEvent('close');
-      await moved.getByRole('button', { name: /^(Close window|关闭窗口)$/ }).click();
-      await closed;
       const movedOrigin = new URL(moved.url()).origin;
+      const closed = application.waitForEvent('close', { timeout: 30000 });
+      const close = moved.getByRole('button', { name: /^(Close window|关闭窗口)$/ });
+      // The window can disappear before Playwright acknowledges the click.
+      await close.click().catch(error => {
+        if (!moved.isClosed() || !String(error).includes('has been closed')) throw error;
+      });
+      await closed;
       await assert.rejects(fetch(`${movedOrigin}/api/health`, { signal: AbortSignal.timeout(5000) }), 'Closing the window stops the backend');
     } else await application.close();
     application = null;

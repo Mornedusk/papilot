@@ -350,7 +350,7 @@ it("recovery completes a journaled accept after restart", async () => {
 it("refuses a write through a symlink outside the manuscript", async () => {
   const out = path.join(f.base, "outside");
   fs.mkdirSync(out);
-  fs.symlinkSync(out, path.join(f.root, "paper/escape"));
+  fs.symlinkSync(out, path.join(f.root, "paper/escape"), "junction");
   expect(() => safePath(f.root, "paper/escape/file.tex")).toThrow();
 });
 it("reattaches matching scopes and requires explicit force before discarding", async () => {

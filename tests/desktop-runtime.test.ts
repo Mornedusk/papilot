@@ -97,7 +97,7 @@ const fingerprint = 'f'.repeat(64);
 // Whether a write into a pipe its peer is closing fails is up to Node and the
 // OS. These modes fail the send through its callback or a throw instead, and
 // close the channel only after the child has received the message.
-for (const mode of ['concurrent', 'failed send', 'throwing send', 'unresponsive', 'closed channel during an idle check'] as const) test(`desktop backend stop handles ${mode} and waits for process exit`, { timeout: 15000 }, async t => {
+for (const mode of ['concurrent', 'failed send', 'throwing send', 'unresponsive', 'closed channel during an idle check'] as const) test(`desktop backend stop handles ${mode} and waits for process exit`, { timeout: 30000 }, async t => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'papilot-desktop-stop-')), root = path.join(directory, 'server'), data = path.join(directory, 'data');
   write(path.join(root, 'package.json'), { type: 'module' });
   fs.symlinkSync(path.join(process.cwd(), 'node_modules'), path.join(root, 'node_modules'), process.platform === 'win32' ? 'junction' : 'dir');

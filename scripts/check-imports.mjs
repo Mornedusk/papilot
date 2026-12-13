@@ -1,6 +1,7 @@
 import { readyRequirements } from './required-tools-fixture.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import Fastify from 'fastify';
 import staticFiles from '@fastify/static';
@@ -164,9 +165,10 @@ try {
     assert.equal(await dialog.isVisible(), true, `${input} cancel closed the dialog`);
   }
   // Browser folder input preserves relative file names, including binary assets.
-  const temp = fs.mkdtempSync('/tmp/papilot-ui-import-');
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'papilot-ui-import-'));
   try {
-    for (const name of ['a"b.tex', 'a%22b.tex', '论文.tex']) fs.writeFileSync(path.join(temp, name), 'asset');
+    const fileNames = ['a%22b.tex', '论文.tex', ...(process.platform === 'win32' ? [] : ['a"b.tex'])];
+    for (const name of fileNames) fs.writeFileSync(path.join(temp, name), 'asset');
     fs.writeFileSync(path.join(temp, 'main.tex'), 'source'); fs.writeFileSync(path.join(temp, 'figure.png'), Buffer.from([0, 255, 32]));
     // A detected main file is the only candidate the server sends, so it stays editable.
     uploadCandidates = ['main.tex'];
@@ -176,7 +178,7 @@ try {
     assert.equal(await page.getByRole('combobox', { name: 'Main file', exact: true }).count(), 0);
     uploadCandidates = null;
     const uploaded = requests.filter(request => request.route === '/api/imports/upload').at(-1).body.files;
-    for (const name of ['a"b.tex', 'a%22b.tex', '论文.tex']) assert.ok(uploaded.some(file => file.path.endsWith('/' + name)), name);
+    for (const name of fileNames) assert.ok(uploaded.some(file => file.path.endsWith('/' + name)), name);
     assert.ok(uploaded.some(file => file.path.endsWith('/main.tex'))); assert.ok(uploaded.some(file => file.data === Buffer.from([0, 255, 32]).toString('base64')));
     await page.getByText('Your document compiled successfully. It is ready for editing.').waitFor();
     await page.getByRole('button', { name: 'Choose different files', exact: true }).click();
@@ -186,7 +188,7 @@ try {
     for (const type of ['dragEnter', 'dragOver', 'drop']) await cdp.send('Input.dispatchDragEvent', { type, x: dropBox.x + 20, y: dropBox.y + 20, data: { items: [], files: [temp], dragOperationsMask: 1 } });
     await page.getByRole('combobox', { name: 'Main file', exact: true }).waitFor();
     const dropped = requests.filter(request => request.route === '/api/imports/upload').at(-1).body.files;
-    assert.equal(dropped.length, 125, 'Folder drops read all directory batches');
+    assert.equal(dropped.length, fileNames.length + 122, 'Folder drops read all directory batches');
     assert.ok(dropped.some(file => file.path.endsWith('/nested/119.txt')));
     assert.ok(dropped.some(file => file.data === Buffer.from([0, 255, 32]).toString('base64')));
     await cdp.detach();

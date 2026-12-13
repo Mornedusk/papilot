@@ -59,7 +59,7 @@ test('Windows skips stale installations and discovers newly installed Harness on
   let locations = [path.join(f.root, 'uninstalled'), first.location, second.location];
   f.registry(() => ({ status: 0, stdout: JSON.stringify(locations) }));
   assert.equal(path.relative(findExecutable('dsh', f.env)!, first.cli), '');
-  fs.rmSync(first.location, { recursive: true });
+  fs.renameSync(first.location, path.join(f.root, 'moved'));
   assert.equal(path.relative(findExecutable('dsh', f.env)!, second.cli), '');
   locations = [];
   assert.equal(findExecutable('dsh', f.env), null);

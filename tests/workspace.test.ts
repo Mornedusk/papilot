@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { listenForFetch } from './fixtures/loopback.ts';
 import { EventEmitter } from 'node:events';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { execFileSync } from 'node:child_process';
@@ -629,10 +630,8 @@ async function reviewServer(handler: (request: IncomingMessage, response: Server
       await handler(request, response, body);
     } catch { response.destroy(); }
   });
-  await new Promise<void>((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', () => { server.off('error', reject); resolve(); }); });
-  const address = server.address();
-  if (!address || typeof address === 'string') throw new Error('The review fixture did not bind an HTTP port.');
-  return { calls, url: `http://127.0.0.1:${address.port}`, async close() { server.closeAllConnections(); await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve())); } };
+  const port = await listenForFetch(server);
+  return { calls, url: `http://127.0.0.1:${port}`, async close() { server.closeAllConnections(); await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve())); } };
 }
 
 test('enqueue preserves a newer building status after feedback loading yields', async () => {
@@ -1537,7 +1536,7 @@ test('every queued task starts at once, with no limit on how many run together',
   } finally { f.close(); }
 });
 
-test('concurrent review status checks cannot replay the decision twice', async () => {
+test('concurrent review status checks cannot replay the decision twice', async t => {
   const received = deferred<void>(), release = deferred<void>();
   const server = await reviewServer(async (_request, response) => {
     received.resolve();
@@ -1545,6 +1544,7 @@ test('concurrent review status checks cannot replay the decision twice', async (
     response.writeHead(200, { 'Content-Type': 'application/json' });
     response.end(JSON.stringify(pageState));
   });
+  t.after(() => server.close());
   const f = fixture(undefined, { reviewUrl: server.url });
   try {
     f.store.updateTask(f.task.id, { status: 'uncertain', pendingReview });
@@ -1556,10 +1556,10 @@ test('concurrent review status checks cannot replay the decision twice', async (
     await checking;
     assert.equal(server.calls.length, 1);
     assert.equal(f.store.task(f.task.id).status, 'reviewing');
-  } finally { release.resolve(); f.close(); await server.close(); }
+  } finally { release.resolve(); f.close(); }
 });
 
-test('an already-applied undo is checked using the same action ID without undoing another action', async () => {
+test('an already-applied undo is checked using the same action ID without undoing another action', async t => {
   const pendingUndo: PendingReview = { route: '/api/tasks/p-task/undo', body: { id: 'already-undone-action' }, previousStatus: 'interrupted' };
   let otherUndone = false;
   const server = await reviewServer((_request, response, body) => {
@@ -1567,6 +1567,7 @@ test('an already-applied undo is checked using the same action ID without undoin
     response.writeHead(400, { 'Content-Type': 'application/json' });
     response.end(JSON.stringify({ error: 'Nothing to undo here any more. Reload the page.' }));
   });
+  t.after(() => server.close());
   const f = fixture(undefined, { reviewUrl: server.url });
   try {
     f.store.updateTask(f.task.id, { status: 'uncertain', pendingReview: pendingUndo });
@@ -1577,7 +1578,7 @@ test('an already-applied undo is checked using the same action ID without undoin
     assert.equal(task.pendingReview, null);
     assert.match(task.error!, /Nothing to undo/);
     assert.equal(await f.workspace.reviewWrite(f.task.id, true, async () => 'allowed'), 'allowed');
-  } finally { f.close(); await server.close(); }
+  } finally { f.close(); }
 });
 
 test('review status checks retain uncertainty for transport, authentication, and malformed responses', async t => {

@@ -72,8 +72,9 @@ describe("Git snapshots", () => {
     expect(fs.readFileSync(path.join(out, "main.tex"), "utf8")).toBe(MAIN);
   });
   it("rejects escaping exported symlinks", async () => {
-    fs.symlinkSync("../../outside", path.join(f.root, "paper/link"));
-    const rev = f.repo.snapshot(["paper"]);
+    const target = f.repo.text(["hash-object", "-w", "--stdin"], { input: "../../outside" });
+    f.repo.run(["update-index", "--add", "--cacheinfo", `120000,${target},paper/link`]);
+    const rev = f.repo.text(["write-tree"]);
     await expect(
       f.repo.export(rev, "paper", path.join(f.base, "export")),
     ).rejects.toThrow("outside");
