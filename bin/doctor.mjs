@@ -28,8 +28,13 @@ Exit codes: 0 = no blocking errors (warnings may remain), 1 = blocking errors,
 
 const expand = value => path.resolve(value.startsWith('~/') ? path.join(os.homedir(), value.slice(2)) : value);
 const supportedNode = version => { const [major, minor] = version.split('.').map(Number); return major > 22 || (major === 22 && minor >= 22); };
+const parseSemver = value => {
+  const match = String(value || '').match(/(\d+)\.(\d+)\.(\d+)/);
+  return match ? [Number(match[1]), Number(match[2]), Number(match[3])] : null;
+};
 const atLeast = (version, minimum) => {
-  const a = version.split('.').map(Number), b = minimum.split('.').map(Number);
+  const a = parseSemver(version), b = parseSemver(minimum);
+  if (!a || !b) return false;
   return (a[0] - b[0] || a[1] - b[1] || a[2] - b[2]) >= 0;
 };
 function executable(command, env = process.env) {
@@ -174,7 +179,7 @@ export async function doctor(args) {
   async function codexCheck() {
     if (process.env.PAPILOT_DESKTOP === '1') return desktopCodexCheck();
     // The npm command installs the tested version when the installed one is older.
-    const minimum = pkg.devDependencies['@openai/codex'];
+    const minimum = pkg.devDependencies['@openai/codex']?.match(/\d+\.\d+\.\d+/)?.[0] || '';
     const configured = process.env.PAPILOT_CODEX_BIN;
     const managed = path.join(data, 'agents/node_modules/.bin');
     const candidates = configured ? [configured] : ['codex', path.join(managed, 'codex')];
