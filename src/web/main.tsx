@@ -922,7 +922,8 @@ function ManuscriptView({ evidenceActions, evidenceFocus, onEvidenceShown, shows
   useEffect(() => { if (notesRequest) { showMode('pdf'); setReadingNotes(true); } }, [notesRequest]);
   useEffect(() => { if (returnedPlace) showMode('pdf'); }, [returnedPlace]);
   const notesPanel = useRef<NotesHandle>(null);
-  const markdownDoc = Boolean(project.origin || (build?.document && isMarkdown(build.document)));
+  const doc = manuscriptDocument(data);
+  const markdownDoc = Boolean(project.origin || (doc && isMarkdown(doc)));
   const typstLiveUrl = useTypstLivePreview({ projectId: project.id, document: build?.document, buildKey: build?.key, draft: source.draft, token });
   useImperativeHandle(navigationGuard, () => ({ save: async () => {
     if (pdf.current && !await pdf.current.save()) return false;
@@ -959,7 +960,7 @@ function ManuscriptView({ evidenceActions, evidenceFocus, onEvidenceShown, shows
   // The last build's problems sit beside Recompile and open only when asked;
   // in Changes, moving to a changed line in the editor shows its change.
   modeRef.current = mode;
-  const problemsButton = !markdownDoc && <ProblemsButton ref={problems} counts={build?.problems} status={build?.status} failureId={build?.failureId} pdfKey={build?.key} logUrl={`/api/projects/${project.id}/manuscript/log`} diagnose={!build?.document || /\.tex$/i.test(build.document) ? diagnoseBuild : undefined}
+  const problemsButton = !markdownDoc && <ProblemsButton ref={problems} counts={build?.problems} status={build?.status} failureId={build?.failureId} pdfKey={build?.key} logUrl={`/api/projects/${project.id}/manuscript/log`} diagnose={!doc || /\.tex$/i.test(doc) ? diagnoseBuild : undefined}
     load={() => api<ManuscriptProblems>(`/projects/${project.id}/manuscript/problems`)}
     onJump={problem => { if (problem.page === undefined || !problem.rect) return; if (phone()) setView('pdf'); const { page, rect } = problem; requestAnimationFrame(() => pdf.current?.showPlace(page, rect)); }}
     onFix={onFixProblems && ((list, diagnosis) => {
@@ -994,7 +995,7 @@ function ManuscriptView({ evidenceActions, evidenceFocus, onEvidenceShown, shows
     showPanel('task', true);
   }
   const [buildSummary = '', ...buildLog] = (build?.error || '').split('\n');
-  const buildDetails = [!['LaTeX failed to compile.', 'The manuscript could not be compiled.'].includes(buildSummary) && errorText(buildSummary), ...buildLog].filter(Boolean).join('\n');
+  const buildDetails = [!['LaTeX failed to compile.', 'Typst failed to compile.', 'The manuscript could not be compiled.'].includes(buildSummary) && errorText(buildSummary), ...buildLog].filter(Boolean).join('\n');
   return <>
     {mode === 'changes' ? <section className="manuscript-pages" aria-label={t('Uncommitted changes in the PDF')}>
       <ReviewFrame key={'changes:' + project.id} changesOf={project.id} lead={switcher} tools={<>{commitButton(false)}{pageTools}</>} completion={commitButton(true)} onDecided={reloadGit}
@@ -2547,9 +2548,10 @@ function App() {
   // Open or save the compiled PDF, or save it with the notes drawn on it;
   // for Markdown documents, print or save the rendered page as a PDF.
   const pdfKey = manuscriptData.data?.build.key, hasNotes = Boolean(pdfKey && manuscriptData.data?.annotations.some(note => note.key === pdfKey));
-  const markdownBuild = Boolean(shownManuscript?.build.document && isMarkdown(shownManuscript.build.document));
+  const currentDocument = manuscriptDocument(shownManuscript);
+  const markdownBuild = Boolean(currentDocument && isMarkdown(currentDocument));
   const isMarkdownDoc = Boolean(project?.origin || markdownBuild);
-  const isTypstDoc = Boolean(shownManuscript?.build.document && isTypst(shownManuscript.build.document));
+  const isTypstDoc = Boolean(currentDocument && isTypst(currentDocument));
   // Overleaf hosts LaTeX projects; hide its sync entry for Typst and Markdown documents.
   const canSyncOverleaf = !isPlayground && gitAvailable && !isMarkdownDoc && !isTypstDoc;
   useEffect(() => { if (!canSyncOverleaf && !overleafSync) setOverleafOpen(false); }, [canSyncOverleaf, Boolean(overleafSync)]);

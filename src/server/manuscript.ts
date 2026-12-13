@@ -707,12 +707,12 @@ interface Build {
   tree: string; status: ManuscriptBuild['status']; key?: string; pdf?: string; root?: string; cwd?: string; sourceDir?: string; pages?: [number, number][]; builtAt?: number; error?: string; progress?: BuildProgress;
   problems?: StoredProblem[]; problemsKey?: string; log?: string; logFolder?: string; previewOnly?: () => boolean;
   failureId?: string; failedProject?: BuildProject;
-  run?: { id: string; controller: AbortController; previous?: Build; engineKey?: string };
+  run?: { id: string; controller: AbortController; previous?: Build; force?: boolean; engineKey?: string; onKey?: (key: string) => void };
   stoppedAt?: number;
   // Snapshot the files at the time of Stop so existing edits do not restart it.
   stopping?: Promise<void>;
 }
-type Speculation = { controller: AbortController; engineKey?: string };
+type Speculation = { controller: AbortController; tree?: string; sourceTree?: string; engineKey?: string };
 
 
 
@@ -916,21 +916,51 @@ export class Manuscripts extends EventEmitter {
     const running = this.builds.get(projectId), run = running?.run;
     if (running?.status !== 'building' || !run || run.id !== buildId) return false;
     const previous = run.previous;
+    const retainedProblems = previous?.key && previous.problemsKey === previous.key
+      ? previous.status === 'failed'
+        ? previous.problems?.filter(problem => problem.severity !== 'error')
+        : previous.problems
+      : undefined;
     const stopped: Build = {
       ...previous, tree: running.tree, status: 'stopped', stoppedAt: Date.now(), run: undefined, progress: undefined,
       error: undefined, failureId: undefined, failedProject: undefined,
-      problems: previous?.key && previous.problemsKey === previous.key
-        ? previous.problems?.filter(problem => problem.severity !== 'error') : undefined,
+      problems: retainedProblems,
+      problemsKey: retainedProblems ? previous?.problemsKey : undefined,
       ...(previous?.status === 'failed' ? { log: undefined, logFolder: undefined } : {}),
     };
     this.builds.set(projectId, stopped);
     this.stale.delete(projectId);
-    // A pending prediction may join this exact compiler after resolving Git.
-    for (const speculative of this.speculation.get(projectId) ?? [])
-      if (!speculative.engineKey || speculative.engineKey === run.engineKey) speculative.controller.abort();
+    const deferred: Speculation[] = [];
+    if (!run.force) {
+      // Cancel predictions that already match this build, or have not resolved
+      // their key yet and could join this compiler after resolving Git.
+      for (const speculative of [...(this.speculation.get(projectId) ?? [])]) {
+        if (!speculative.engineKey || (run.engineKey ? speculative.engineKey === run.engineKey : speculative.tree === running.tree)) {
+          speculative.controller.abort();
+        } else if (!run.engineKey) {
+          deferred.push(speculative);
+        }
+      }
+      if (deferred.length) {
+        run.onKey = key => {
+          for (const speculative of deferred)
+            if (speculative.engineKey === key) speculative.controller.abort();
+        };
+      }
+    }
     run.controller.abort();
-    stopped.stopping = this.snapshot(root)
-      .then(tree => { stopped.tree = tree; }, () => undefined)
+    const reconcileSourceTree = deferred.some(speculative => speculative.sourceTree && speculative.sourceTree !== speculative.tree)
+      ? engine().then(async ({ Repo, loadProject }) => {
+        const project = loadProject(root, undefined, this.sessions.get(projectId)?.document);
+        const sourceTree = project.source_dir ? await new Repo(root).treeIdAsync(running.tree, project.source_dir) : running.tree;
+        for (const speculative of deferred)
+          if (speculative.sourceTree === sourceTree) speculative.controller.abort();
+      }).catch(() => undefined)
+      : Promise.resolve();
+    stopped.stopping = Promise.all([
+      this.snapshot(root).then(tree => { stopped.tree = tree; }, () => undefined),
+      reconcileSourceTree,
+    ]).then(() => undefined)
       .finally(() => { delete stopped.stopping; });
     this.emit('change', projectId);
     await stopped.stopping;
@@ -980,7 +1010,11 @@ export class Manuscripts extends EventEmitter {
       const { Builder, Repo, loadProject } = await engine(), repo = new Repo(root);
       const tree = await this.snapshot(root), predicted = await repo.treeWithAsync(tree, files);
       if (predicted === tree || signal.aborted) return replace();
-      await new Builder(loadProject(root, undefined, this.sessions.get(projectId)?.document), repo).build(predicted, ['full'], null, {
+      pending.tree = predicted;
+      const project = loadProject(root, undefined, this.sessions.get(projectId)?.document);
+      pending.sourceTree = project.source_dir ? await repo.treeIdAsync(predicted, project.source_dir) : predicted;
+      if (signal.aborted) return replace();
+      await new Builder(project, repo).build(predicted, ['full'], null, {
         priority: 'background', signal, onKey: key => { pending.engineKey = key; replace(); },
       });
     } catch {
@@ -1069,7 +1103,7 @@ export class Manuscripts extends EventEmitter {
   // Keep the previous pages visible while a newer working tree compiles.
   private start(projectId: string, root: string, tree: string, previous?: Build, force = false, tested?: { project: BuildProject; result: BuildInfo; pages: [number, number][] }) {
     if (previous?.key && previous.pdf) this.oldPdfs.set(`${root}:${previous.key}`, previous.pdf);
-    const run: NonNullable<Build['run']> = { id: randomUUID(), controller: new AbortController(), previous };
+    const run: NonNullable<Build['run']> = { id: randomUUID(), controller: new AbortController(), previous, force };
     const build: Build = { tree, status: 'building', run, key: previous?.key, pdf: previous?.pdf, root: previous?.root, cwd: previous?.cwd, sourceDir: previous?.sourceDir, pages: previous?.pages, builtAt: previous?.builtAt, problems: previous?.problems, problemsKey: previous?.problemsKey, log: previous?.log, logFolder: previous?.logFolder };
     this.builds.set(projectId, build);
     this.roots.set(projectId, root);
@@ -1097,7 +1131,7 @@ export class Manuscripts extends EventEmitter {
           this.emit('change', projectId);
         };
         const result = tested?.result ?? await new Builder(project, new Repo(root)).build(tree, ['full'], null, {
-          force, signal: run.controller.signal, onKey: key => { run.engineKey = key; },
+          force, signal: run.controller.signal, onKey: key => { run.engineKey = key; run.onKey?.(key); },
           priority: () => Date.now() - (this.viewed.get(projectId) ?? 0) < 15000 ? 'foreground' : 'normal',
           pass: preview => void pass(preview).catch(() => undefined),
           progress: progress => { if (this.builds.get(projectId) === build) build.progress = { ...progress, startedAt }; },

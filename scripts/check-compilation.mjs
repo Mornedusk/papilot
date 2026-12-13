@@ -19,7 +19,7 @@ const snapshot = { version: 'test', csrf: 'fixture', projects: [{ id: 'paper', n
 const git = { branch: 'main', files: [] };
 const build = { status: 'building', pages: [[612, 792], [612, 792]], current: false };
 const annotations = [];
-let posts = 0, reads = 0, releaseBuild, heldBuild, failRequest = false, holdRead = false, releaseRead, nextBuildId;
+let posts = 0, reads = 0, releaseBuild, heldBuild, failRequest = false, holdRead = false, releaseRead, nextBuildId, documentName;
 const stops = [];
 function holdNextBuild() { heldBuild = new Promise(resolve => { releaseBuild = resolve; }); }
 await page.route('**/api/**', async route => {
@@ -39,7 +39,7 @@ await page.route('**/api/**', async route => {
     stops.push(route.request().postDataJSON());
     assert.deepEqual(stops.at(-1), { buildId: build.buildId });
     Object.assign(build, { status: 'stopped', buildId: undefined, current: false });
-    return json({ git, build, annotations });
+    return json({ ...(documentName ? { document: documentName } : {}), git, build, annotations });
   }
   if (url.pathname.endsWith('/manuscript')) {
     if (route.request().method() === 'POST') {
@@ -55,7 +55,7 @@ await page.route('**/api/**', async route => {
         return json({ git, build: previous, annotations });
       }
     }
-    return json({ git, build, annotations });
+    return json({ ...(documentName ? { document: documentName } : {}), git, build, annotations });
   }
   if (url.pathname.endsWith('/manuscript.pdf')) return route.fulfill({ contentType: 'application/pdf', body: fs.readFileSync('tests/fixtures/outline.pdf') });
   if (url.pathname.endsWith('/manuscript/words')) return json(JSON.parse(fs.readFileSync('tests/fixtures/outline-words.json', 'utf8'))[Number(url.searchParams.get('page'))]);
@@ -120,6 +120,10 @@ try {
   await check(compile, red);
   await expect(initialToolbar).toBeVisible();
   await expect(page.getByText('The document did not compile.', { exact: true })).toBeVisible();
+  Object.assign(build, { status: 'failed', error: 'Typst failed to compile.\nmain.typ:3:1: error: unknown variable: foo' });
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+  await expect(page.getByText('The document did not compile.', { exact: true })).toBeVisible();
+  await expect(page.locator('.manuscript-note.error pre')).toHaveText('main.typ:3:1: error: unknown variable: foo');
   Object.assign(build, { status: 'ready', key: 'pdf', current: true, error: undefined });
   await page.evaluate(() => window.dispatchEvent(new Event('focus')));
   await expect(initialToolbar).toHaveCount(0);
@@ -249,6 +253,15 @@ try {
   task.status = 'reviewing'; task.review.job = { status: 'done', phase: 'building' };
   await page.evaluate(() => window.dispatchEvent(new Event('online')));
   await check(compare, green);
+
+  // A folder-based Markdown project identifies its document before the first build has a key.
+  // It must show Loading… instead of PDF compilation or a Stop button.
+  documentName = 'notes.md';
+  Object.assign(build, { status: 'building', buildId: 'md-initial', key: undefined, document: undefined, current: false, error: undefined });
+  await page.getByRole('button', { name: 'Manuscript' }).click();
+  await expect(page.locator('.review-placeholder h2')).toHaveText('Loading…');
+  await expect(page.locator('.compile-button')).toHaveCount(0);
+
   assert.deepEqual(errors, []);
   console.log('PASS: Compile actions show real build states, block duplicate requests, retry failures, poll promptly, and work on mobile, in dark mode, and with reduced motion');
 } finally { releaseBuild?.(); releaseRead?.(); await browser.close(); await server.close(); }
