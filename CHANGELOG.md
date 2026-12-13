@@ -32,6 +32,7 @@ Notable changes to Papilot, newest first. The format follows [Keep a Changelog](
 - Restart an idle Codex process when refreshing **Settings → Agents → Codex** (or reconnecting) so newly upgraded Codex CLIs and updated model catalogs appear without restarting Papilot, while leaving active turns and helpers uninterrupted; stop `papilot service install` from freezing an auto-detected `PAPILOT_CODEX_BIN` and keep checkout `node_modules/.bin` behind host `PATH` and Homebrew in background services.
 - Let **Comment** in the side-by-side review add an overall comment on the selected change to the chat draft, with the change's place and text, instead of doing nothing.
 - Link papers to Overleaf servers that refuse overlapping document joins with `joinLeaveEpoch mismatch`. Papilot still opens several documents at once, and on such a server opens the rest one at a time. ([#421](https://github.com/PapilotAI/papilot/issues/421))
+- Load **Antigravity** models from the CLI's structured catalog. Retry a transient catalog timeout once, give `papilot doctor` more time for the lookup, and report an empty catalog as a connection error.
 
 ## [0.16.0] - 2026-12-10
 
