@@ -340,3 +340,34 @@ it('a failed candidate compilation leaves the published review and source intact
   expect(app.review.latestRound(task.name)).toEqual(round);
   expect(app.publisher.publish).not.toHaveBeenCalled();
 });
+
+it('replaces and previews note options cleanly on UTF-8 BOM files without offset shifts', async () => {
+  const oldBom = '\uFEFFMethod sentence 2 is fast.\nDetail sentence 15 is useful.\n';
+  const nextBom = '\uFEFFApproach sentence 2 is efficient.\nDetail sentence 15 is practical.\n';
+  f.write(METHOD, oldBom);
+  const bomTask = app.tasks.create('bom-options', 'BOM options', [], ['paper']);
+  f.write(METHOD, nextBom, bomTask.worktree);
+  const round = fakeRound(app, bomTask.name);
+  const word = round.units.find(unit => unit.new_text === 'Approach')!;
+  const speed = round.units.find(unit => unit.new_text === 'efficient')!;
+
+  const candidate = optionCandidate(round.units, [{ unit: word.id, text: 'Procedure' }], () => nextBom);
+  expect(candidate.files[METHOD]).toEqual(Buffer.from(nextBom.replace('Approach', 'Procedure')));
+  for (const unit of candidate.units) {
+    const [, , , x, y] = unit.text_ops![0];
+    expect(candidate.files[METHOD]!.toString('utf8').slice(x, y)).toBe(unit.new_text);
+  }
+
+  // First word after BOM and an expanded span mid-line both replace cleanly and preserve BOM.
+  await app.review.decide(bomTask.name, { id: 'bom-opt-1', round: round.number, changes: [word.id], action: 'accept', edits: [{ unit: word.id, text: 'Procedure' }] });
+  expect(f.read(METHOD)).toBe('\uFEFFProcedure sentence 2 is fast.\nDetail sentence 15 is useful.\n');
+  expect(f.read(METHOD, bomTask.worktree)).toBe('\uFEFFProcedure sentence 2 is efficient.\nDetail sentence 15 is practical.\n');
+
+  await app.review.decide(bomTask.name, { id: 'bom-opt-2', round: round.number, changes: [speed.id], action: 'accept', edits: [{ unit: speed.id, text: 'remains rapid', before: 3 }] });
+  expect(f.read(METHOD)).toBe('\uFEFFProcedure sentence 2 remains rapid.\nDetail sentence 15 is useful.\n');
+  expect(f.read(METHOD, bomTask.worktree)).toBe('\uFEFFProcedure sentence 2 remains rapid.\nDetail sentence 15 is practical.\n');
+
+  await app.review.undo(bomTask.name, 'bom-opt-2');
+  expect(f.read(METHOD)).toBe('\uFEFFProcedure sentence 2 is fast.\nDetail sentence 15 is useful.\n');
+  expect(f.read(METHOD, bomTask.worktree)).toBe('\uFEFFProcedure sentence 2 is efficient.\nDetail sentence 15 is practical.\n');
+});

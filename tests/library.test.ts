@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
+import { Readable } from 'node:stream';
 import { DatabaseSync } from 'node:sqlite';
 import { identify, Library, matchPdf, publicUrl, type LibraryInput } from '../src/server/library.ts';
 import { findZotero, readZotero } from '../src/server/zotero.ts';
@@ -519,6 +520,107 @@ test('a PDF the author adds goes to the entry it is dropped on, or to the one it
   } finally { library.stop(); fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
+test('Library.addStream streams PDFs with split headers, rejects non-PDFs and cleans up temp files on abort', async () => {
+  const dir = temporary('library-add-stream');
+  const library = new Library(dir, { snapshots, findZotero: () => null });
+  try {
+    const inputs = [
+      entry('wadler', { title: 'Linear types can change the world!', doi: '10.1000/open' }),
+      entry('other', { title: 'Another work', doi: '10.1000/other' }),
+    ];
+    // Reject empty and non-PDF streams without leaving temp files behind.
+    await assert.rejects(library.addStream(Readable.from([]), inputs), /not a PDF/);
+    await assert.rejects(library.addStream(Readable.from([Buffer.from('<html>not a pdf</html>')]), inputs), /not a PDF/);
+    assert.deepEqual(fs.readdirSync(path.join(dir, 'files')), []);
+
+    // Reject missing target entry cleanly without touching disk.
+    await assert.rejects(library.addStream(Readable.from([pdf('x')]), inputs, 'refs.bib#gone'), /no longer in the bibliography/);
+    assert.deepEqual(fs.readdirSync(path.join(dir, 'files')), []);
+
+    // Split %PDF- magic header across multiple chunks still matches and stores the full PDF.
+    const split = Readable.from([Buffer.from('%P'), Buffer.from('DF'), Buffer.from('-1.4\nProceedings 1990\ndoi:10.1000/open.')]);
+    const matched = await library.addStream(split, inputs);
+    assert.equal(matched.entry, 'refs.bib#wadler');
+    assert.ok(library.file(matched.hash!));
+    assert.ok(!fs.readdirSync(path.join(dir, 'files')).some(name => name.endsWith('.tmp')));
+
+    // Concurrent auto-match and targeted drop of the same PDF stream keeps the linked file.
+    const scan = pdf('Streamed scan');
+    const [auto, onEntry] = await Promise.all([
+      library.addStream(Readable.from([scan]), inputs),
+      library.addStream(Readable.from([scan]), inputs, 'refs.bib#other'),
+    ]);
+    assert.equal(auto.entry, null);
+    assert.equal(onEntry.entry, 'refs.bib#other');
+    await library.idle();
+    assert.ok(library.file(onEntry.hash!));
+    assert.ok(!fs.readdirSync(path.join(dir, 'files')).some(name => name.endsWith('.tmp')));
+
+    // Aborting mid-stream removes any staged temp file.
+    const controller = new AbortController();
+    const aborted = Readable.from((async function* () {
+      yield Buffer.from('%PDF-1.4\npartial');
+      controller.abort(new Error('Client disconnected'));
+      yield Buffer.from(' more');
+    })());
+    await assert.rejects(library.addStream(aborted, inputs, 'refs.bib#other', controller.signal), /Client disconnected|abort/i);
+    assert.ok(!fs.readdirSync(path.join(dir, 'files')).some(name => name.endsWith('.tmp')));
+
+    // Aborting a stalled stream after the 5-byte header unblocks immediately without uncaught errors.
+    const stalledController = new AbortController();
+    let pushedStalled = false;
+    const stalled = new Readable({
+      read() {
+        if (pushedStalled) return;
+        pushedStalled = true;
+        this.push(Buffer.from('%PDF-1.4\n'));
+        setTimeout(() => stalledController.abort(new Error('Stalled client')), 20);
+      },
+    });
+    await assert.rejects(library.addStream(stalled, inputs, 'refs.bib#other', stalledController.signal), /Stalled client|abort/i);
+    assert.ok(!fs.readdirSync(path.join(dir, 'files')).some(name => name.endsWith('.tmp')));
+
+    // Pre-destroyed streams reject immediately without hanging or leaving temp files.
+    const preDestroyed = new Readable({ read() {} });
+    preDestroyed.destroy();
+    await assert.rejects(library.addStream(preDestroyed, inputs, 'refs.bib#other'));
+    assert.ok(!fs.readdirSync(path.join(dir, 'files')).some(name => name.endsWith('.tmp')));
+
+    const preErrored = new Readable({ read() {} });
+    preErrored.on('error', () => {});
+    preErrored.destroy(new Error('already failed'));
+    await new Promise(resolve => setImmediate(resolve));
+    await assert.rejects(library.addStream(preErrored, inputs, 'refs.bib#other'));
+    assert.ok(!fs.readdirSync(path.join(dir, 'files')).some(name => name.endsWith('.tmp')));
+
+    // Stream errors emitted right after a valid 5-byte head or a non-PDF head never escape uncaught.
+    let sentHead = false;
+    const errAfterValidHead = new Readable({
+      read() {
+        if (sentHead) return;
+        sentHead = true;
+        this.push(Buffer.from('%PDF-1.4\n'));
+        queueMicrotask(() => this.destroy(new Error('mid-head error')));
+      },
+    });
+    await assert.rejects(library.addStream(errAfterValidHead, inputs, 'refs.bib#other'), /mid-head error/);
+    assert.ok(!fs.readdirSync(path.join(dir, 'files')).some(name => name.endsWith('.tmp')));
+
+    let sentBad = false;
+    const errAfterBadHead = new Readable({
+      read() {
+        if (sentBad) return;
+        sentBad = true;
+        this.push(Buffer.from('<html>not a pdf</html>'));
+        queueMicrotask(() => this.destroy(new Error('late error after non-pdf')));
+      },
+    });
+    await assert.rejects(library.addStream(errAfterBadHead, inputs, 'refs.bib#other'), /not a PDF/);
+    await new Promise(resolve => setTimeout(resolve, 20));
+    assert.ok(!fs.readdirSync(path.join(dir, 'files')).some(name => name.endsWith('.tmp')));
+  } finally { library.stop(); fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
 test('sources that cannot be reached are asked again soon, and only public web addresses are asked', async () => {
   const dir = temporary('library-failures'), asked: string[] = [];
   let now = 1_000_000, offline = true;
@@ -769,6 +871,19 @@ test('the library routes add, serve and take away the PDFs of the paper\'s own e
     const upload = await app.inject({ method: 'POST', url: '/api/projects/paper/library/pdf', headers: { ...headers, 'content-type': 'application/octet-stream', 'x-papilot-filename': 'wadler.pdf' }, payload: pdf('Linear types can change the world!', 'Philip Wadler') });
     assert.equal(upload.statusCode, 200, upload.body);
     assert.equal(upload.json().entry, 'refs.bib#wadler');
+    // Non-PDF binary data and non-binary JSON payloads are rejected cleanly without leaving temp files.
+    const badBinary = await app.inject({ method: 'POST', url: '/api/projects/paper/library/pdf', headers: { ...headers, 'content-type': 'application/octet-stream' }, payload: Buffer.concat([Buffer.from('<html>'), Buffer.alloc(5 * 1024 * 1024, 0x41)]) });
+    assert.equal(badBinary.statusCode, 400);
+    assert.match(badBinary.json().error, /not a PDF/);
+    const badJson = await app.inject({ method: 'POST', url: '/api/projects/paper/library/pdf', headers: { ...headers, 'content-type': 'application/json' }, payload: { file: 'wadler.pdf' } });
+    assert.equal(badJson.statusCode, 400);
+    assert.match(badJson.json().error, /binary data/);
+    assert.ok(!fs.readdirSync(path.join(dir, 'library', 'files')).some(name => name.endsWith('.tmp')));
+    // Streaming PDFs larger than the global 4 MiB JSON body limit still succeed.
+    const largePdf = Buffer.concat([pdf('Linear types can change the world!', 'Philip Wadler'), Buffer.from('\n'), Buffer.alloc(6 * 1024 * 1024, 0x20)]);
+    const largeUpload = await app.inject({ method: 'POST', url: '/api/projects/paper/library/pdf', headers: { ...headers, 'content-type': 'application/octet-stream', 'x-papilot-filename': 'large.pdf' }, payload: largePdf });
+    assert.equal(largeUpload.statusCode, 200, largeUpload.body);
+    assert.equal(largeUpload.json().entry, 'refs.bib#wadler');
     const report = (await app.inject({ method: 'GET', url: '/api/projects/paper/library?online=0', headers })).json();
     assert.equal(report.entries[0].key, 'wadler');
     const { hash, source } = report.library.entries['refs.bib#wadler'].pdf;

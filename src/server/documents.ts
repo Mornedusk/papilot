@@ -126,12 +126,19 @@ async function createMirror(file: string, root: string, main: string) {
 // Do not change the author's global identity, hooks or signing.
 const gitOptions = (root: string) => ['-C', root, '-c', 'core.autocrlf=false', '-c', 'user.name=Papilot', '-c', 'user.email=papilot@localhost', '-c', 'commit.gpgsign=false', '-c', 'core.hooksPath=/dev/null'];
 
+interface WatchedDocument {
+  project: Project;
+  mirror: string;
+  retry: (delay: number) => void;
+  unwatch: () => void;
+}
+
 /** Keeps each mirror and its author's file the same. Whichever changed since
  *  they last matched is copied to the other. When both did, the author's file
  *  wins, and Papilot's version is kept as a Git stash in the mirror. A file
  *  that was moved or deleted is left alone until it returns. */
 export class DocumentSync {
-  private watched = new Map<string, () => void>();
+  private watched = new Map<string, WatchedDocument>();
   /** `busy` is true while Papilot writes the paper's files itself, like
    *  applying a task; the mirror is not changed under it. */
   constructor(private changed: (projectId: string) => void, private busy: (projectId: string) => boolean = () => false) {}
@@ -153,11 +160,62 @@ export class DocumentSync {
     // replacing the file. The mirror is checked more often: Papilot wrote it.
     fs.watchFile(origin.file, { interval: 1000 }, sync);
     fs.watchFile(mirror, { interval: 300 }, sync);
-    this.watched.set(project.id, () => { clearTimeout(retry); fs.unwatchFile(origin.file, sync); fs.unwatchFile(mirror, sync); });
+    this.watched.set(project.id, {
+      project,
+      mirror,
+      retry: later,
+      unwatch: () => { clearTimeout(retry); fs.unwatchFile(origin.file, sync); fs.unwatchFile(mirror, sync); },
+    });
     sync();
   }
-  unwatch(projectId: string) { this.watched.get(projectId)?.(); this.watched.delete(projectId); }
-  stop() { for (const id of [...this.watched.keys()]) this.unwatch(id); }
+  unwatch(projectId: string) { this.watched.get(projectId)?.unwatch(); this.watched.delete(projectId); }
+  stop() {
+    for (const id of [...this.watched.keys()]) {
+      this.flush(id);
+      this.unwatch(id);
+    }
+  }
+
+  /** Synchronizes a watched document immediately at a safe write boundary
+   *  (ignoring the `busy` poll deferral). Returns true when the mirror changed. */
+  syncNow(projectId: string): boolean {
+    const entry = this.watched.get(projectId);
+    if (!entry) return false;
+    try { return this.sync(entry.project, entry.mirror); }
+    catch { entry.retry(5000); return false; }
+  }
+
+  /** Copies pending mirror edits to the author's file without pulling external
+   *  edits or firing change callbacks (safe during shutdown). */
+  flush(projectId?: string): boolean {
+    const entries = projectId !== undefined
+      ? (this.watched.has(projectId) ? [this.watched.get(projectId)!] : [])
+      : [...this.watched.values()];
+    let wrote = false;
+    for (const entry of entries) {
+      try {
+        const origin = readOrigin(entry.project.path);
+        if (!origin) continue;
+        let theirs: Buffer, ours: Buffer;
+        try { theirs = fs.readFileSync(origin.file); ours = fs.readFileSync(entry.mirror); }
+        catch (error) {
+          if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue;
+          throw error;
+        }
+        const [their, our] = [hash(theirs), hash(ours)];
+        if (their === our) {
+          if (origin.synced !== our) writeOrigin(entry.project.path, { ...origin, synced: our });
+        } else if (their === origin.synced) {
+          fs.writeFileSync(origin.file, ours);
+          writeOrigin(entry.project.path, { ...origin, synced: our });
+          wrote = true;
+        }
+      } catch {
+        /* Best-effort flush; live watchers retry on transient file locks. */
+      }
+    }
+    return wrote;
+  }
 
   /** Copies whichever side changed; true when it wrote the mirror. */
   sync(project: Project, mirror: string) {

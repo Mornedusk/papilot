@@ -1409,7 +1409,7 @@ export class Builder {
         const file = path.resolve(cwd, input);
         return relativeInside(source, file) === null || file === root ? [] : [file];
       });
-      writeTextMap(pdf, [root, ...files].map((file) => ({ file, format: "typst" as const })));
+      writeTextMap(pdf, [root, ...files].map((file) => ({ file, format: "typst" as const })), source);
     } catch {
       // Without a map the PDF still shows; notes and reviews then find no source lines.
     }

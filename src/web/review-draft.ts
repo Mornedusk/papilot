@@ -10,8 +10,13 @@ import { browserStorage } from './storage.ts';
 export type PaperPlace = { page: number; rects: Rect[]; round?: number; key?: string; build?: string };
 export type ReviewMark = { returned?: { original: string; createdAt: number; groupInstruction?: string; anchor?: NoteSummary['anchor'] }; paper?: PaperPlace; group?: NoteGroup; kind?: MarkKind; stamp?: string; strip: string; round: number; stop?: number; where: string; quote: string; rects: Rect[]; region: boolean; whole?: boolean; changes?: string[]; option?: { note: string; id: string; label: string; kind: 'comment' | 'reject' } };
 export type ReviewNote = ReviewMark & { id: string; comment: string };
-export type ReviewComment = { round: number; stop: number; changes?: string[]; scope?: { where: string; quote: string } };
-export function reviewCommentMark(base: ReviewMark, detail: ReviewComment, wholeQuote: string): ReviewMark {
+export type ReviewComment = { round: number; stop: number; changes?: string[]; scope?: { where: string; quote: string }; whole?: { where: string; quote: string } };
+// A comment from the review's own control. Its words come from the review,
+// the same in every view; its place from the change card when one is shown
+// (the side-by-side pages show none), else from the review too.
+export function reviewCommentMark(card: ReviewMark | null, detail: ReviewComment): ReviewMark {
+  const base = card ?? { strip: '', round: detail.round, where: [`Round ${detail.round}`, `Change ${detail.stop + 1}`, detail.whole?.where].filter(Boolean).join(' · '), rects: [], region: false, quote: '' };
+  const wholeQuote = detail.whole?.quote ?? '';
   return detail.scope ? {
     ...base, whole: false, stop: detail.stop, changes: detail.changes,
     where: `Round ${detail.round} · ${detail.scope.where} · Source changes: ${detail.changes?.join(', ') || ''}`,

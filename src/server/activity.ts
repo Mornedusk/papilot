@@ -670,6 +670,7 @@ export function buildActivityReport(
   const inRange = (date: string) => !startDate || (date >= startDate && date <= today);
 
   for (const event of events) {
+    if (event.data?.cleared === true) continue;
     const { date, hour } = localDateHour(event.at, timezone);
     const counted = inRange(date);
 

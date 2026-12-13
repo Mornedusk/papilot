@@ -9,6 +9,7 @@ import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { EventEmitter } from 'node:events';
 import {
+  activateDesktopInstaller,
   createElectronFetch,
   detectDesktopInstall,
   openDownloadedInstaller,
@@ -20,6 +21,7 @@ import {
   type DesktopInstallCapability,
   type ElectronClientRequest,
 } from '../desktop/desktop-update.ts';
+import { BackendStopError } from '../desktop/runtime.ts';
 
 const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'papilot-desktop-update-'));
 
@@ -396,4 +398,216 @@ test('prepareDesktopHandoff rejects non-auto capabilities', async t => {
     target: { assetKey: 'mac-arm64-dmg', version: '0.17.0', name: 'Papilot-0.17.0-mac-arm64.dmg', url: 'https://github.com/PapilotAI/papilot/releases/download/v0.17.0/Papilot-0.17.0-mac-arm64.dmg', size: 10, sha256: 'a'.repeat(64) },
     filePath: path.join(root, 'x.dmg'),
   }, '0.16.0'), /not supported/);
+});
+
+test('detectDesktopInstall and prepareDesktopHandoff accept symlinked InstallLocation/userData while rejecting symlinked executables and artifacts', async t => {
+  const root = tmp();
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const realData = path.join(root, 'real-data');
+  const linkData = path.join(root, 'link-data');
+  const realInstall = path.join(root, 'real-install');
+  const linkInstall = path.join(root, 'link-install');
+  const spoofInstall = path.join(root, 'spoof-install');
+  fs.mkdirSync(realData, { recursive: true });
+  fs.mkdirSync(realInstall, { recursive: true });
+  fs.mkdirSync(spoofInstall, { recursive: true });
+  const realExe = path.join(realInstall, 'Papilot.exe');
+  fs.writeFileSync(realExe, 'binary');
+  fs.symlinkSync(realData, linkData, process.platform === 'win32' ? 'junction' : 'dir');
+  fs.symlinkSync(realInstall, linkInstall, process.platform === 'win32' ? 'junction' : 'dir');
+
+  // Junctioned InstallLocation and symlinked userData still resolve as win-nsis auto-installer.
+  const detected = await detectDesktopInstall(linkData, {
+    platform: 'win32',
+    arch: 'x64',
+    isPackaged: true,
+    execPath: realExe,
+    env: {},
+    queryWindowsInstallLocation: async () => linkInstall,
+  });
+  assert.equal(detected.mode, 'auto-installer');
+  assert.equal(detected.kind, 'win-nsis');
+
+  // An alternate InstallLocation whose Papilot.exe is a symlink to the running executable must NOT pass.
+  if (process.platform !== 'win32') {
+    fs.symlinkSync(realExe, path.join(spoofInstall, 'Papilot.exe'));
+    const spoofed = await detectDesktopInstall(linkData, {
+      platform: 'win32',
+      arch: 'x64',
+      isPackaged: true,
+      execPath: realExe,
+      env: {},
+      queryWindowsInstallLocation: async () => spoofInstall,
+    });
+    assert.equal(spoofed.mode, 'open-installer');
+    assert.equal(spoofed.kind, 'win-open');
+  }
+
+  const bytes = Buffer.from('windows-installer-bytes');
+  const sha256 = createHash('sha256').update(bytes).digest('hex');
+  const cap: DesktopInstallCapability = {
+    platform: 'win32', arch: 'x64', mode: 'auto-installer', kind: 'win-nsis',
+    assetKey: 'win-x64-nsis', directAssetKey: 'win-x64-nsis',
+    targetPath: 'C:\\Users\\Alice\\AppData\\Local\\Programs\\Papilot\\Papilot.exe',
+  };
+  const target = {
+    assetKey: 'win-x64-nsis' as const,
+    version: '0.17.0',
+    name: 'Papilot-0.17.0-win-x64.exe',
+    url: 'https://github.com/PapilotAI/papilot/releases/download/v0.17.0/Papilot-0.17.0-win-x64.exe',
+    size: bytes.length,
+    sha256,
+  };
+  const staged = await stageDesktopInstaller(linkData, cap, target, {
+    fetcher: async () => new Response(bytes, { status: 200, headers: { 'Content-Length': String(bytes.length) } }),
+  });
+  const handoff = await prepareDesktopHandoff(linkData, cap, staged, '0.16.0');
+  assert.equal(typeof handoff, 'function');
+
+  // A file placed outside the staged installer directory must still be rejected.
+  const outsideFile = path.join(root, target.name);
+  fs.writeFileSync(outsideFile, bytes);
+  await assert.rejects(
+    prepareDesktopHandoff(linkData, cap, { target, filePath: outsideFile }, '0.16.0'),
+    /could not be verified/,
+  );
+
+  // A symlinked artifact inside installer/ pointing to an external file must be rejected.
+  if (process.platform !== 'win32') {
+    fs.rmSync(staged.filePath);
+    fs.symlinkSync(outsideFile, staged.filePath);
+    await assert.rejects(
+      prepareDesktopHandoff(linkData, cap, { target, filePath: staged.filePath }, '0.16.0'),
+      /could not be verified/,
+    );
+    // A symlinked installer/ subfolder pointing outside realData must also be rejected.
+    const outsideDir = path.join(root, 'outside-stage');
+    fs.mkdirSync(outsideDir, { recursive: true });
+    fs.writeFileSync(path.join(outsideDir, target.name), bytes);
+    const installerDir = path.join(realData, 'updates', 'desktop', 'installer');
+    fs.rmSync(installerDir, { recursive: true, force: true });
+    fs.symlinkSync(outsideDir, installerDir, 'dir');
+    await assert.rejects(
+      prepareDesktopHandoff(linkData, cap, { target, filePath: path.join(linkData, 'updates', 'desktop', 'installer', target.name) }, '0.16.0'),
+      /could not be verified/,
+    );
+  }
+});
+
+test('activateDesktopInstaller handles pre-stop errors, BackendStopError, and post-stop handoff failures cleanly', async () => {
+  const target = {
+    assetKey: 'win-x64-nsis' as const,
+    version: '0.17.0',
+    name: 'Papilot-0.17.0-win-x64.exe',
+    url: 'https://github.com/PapilotAI/papilot/releases/download/v0.17.0/Papilot-0.17.0-win-x64.exe',
+    size: 16,
+    sha256: 'a'.repeat(64),
+  };
+  const cap: DesktopInstallCapability = {
+    platform: 'win32', arch: 'x64', mode: 'auto-installer', kind: 'win-nsis',
+    assetKey: 'win-x64-nsis', directAssetKey: 'win-x64-nsis', targetPath: 'C:\\App\\Papilot.exe',
+  };
+  const staged = { target, filePath: 'C:\\Data\\updates\\desktop\\installer\\Papilot-0.17.0-win-x64.exe' };
+
+  // 1a. Pre-stop error notifies live backend without touching lock or rejecting.
+  let statusWritten: Record<string, unknown> | null = null;
+  let lockRemoved = false;
+  const notified: string[] = [];
+  let launched = 0;
+  await activateDesktopInstaller({
+    data: '/unused',
+    capability: cap,
+    staged: null,
+    currentVersion: '0.16.0',
+    request: { target },
+    readStatus: () => ({ phase: 'restarting', currentVersion: '0.16.0', latestVersion: '0.17.0' }),
+    writeStatus: v => { statusWritten = v; },
+    removeLock: () => { lockRemoved = true; },
+    stop: async () => { throw new Error('should not stop'); },
+    notifyError: msg => { notified.push(msg); return true; },
+    launch: async () => { launched++; },
+    isQuitting: () => false,
+    onHandoffStarted: () => {},
+  });
+  assert.equal(notified.length, 1);
+  assert.equal(statusWritten, null);
+  assert.equal(lockRemoved, false);
+  assert.equal(launched, 0);
+
+  // 1b. Pre-stop error when IPC is already disconnected cleans lock & status so updates are not wedged.
+  statusWritten = null;
+  lockRemoved = false;
+  launched = 0;
+  await activateDesktopInstaller({
+    data: '/unused',
+    capability: cap,
+    staged: null,
+    currentVersion: '0.16.0',
+    request: { target },
+    readStatus: () => ({ phase: 'restarting', currentVersion: '0.16.0', latestVersion: '0.17.0' }),
+    writeStatus: v => { statusWritten = v; },
+    removeLock: () => { lockRemoved = true; },
+    stop: async () => { throw new Error('should not stop'); },
+    notifyError: () => false,
+    launch: async () => { launched++; },
+    isQuitting: () => false,
+    onHandoffStarted: () => {},
+  });
+  assert.equal(lockRemoved, true);
+  assert.equal((statusWritten as any)?.phase, 'failed');
+  assert.equal(launched, 0);
+
+  // 2. stop() rejecting with BackendStopError cleans lock & status, skips notifyError and launch, and rethrows for fatal handling.
+  statusWritten = null;
+  lockRemoved = false;
+  notified.length = 0;
+  launched = 0;
+  const wslFailures: string[] = [];
+  await assert.rejects(() => activateDesktopInstaller({
+    data: '/unused',
+    capability: cap,
+    staged,
+    currentVersion: '0.16.0',
+    request: { target },
+    readStatus: () => ({ phase: 'restarting', currentVersion: '0.16.0', latestVersion: '0.17.0' }),
+    writeStatus: v => { statusWritten = v; },
+    removeLock: () => { lockRemoved = true; },
+    stop: async () => { throw new BackendStopError('The local server did not exit after termination.'); },
+    notifyError: msg => { notified.push(msg); return true; },
+    launch: async () => { launched++; },
+    isQuitting: () => false,
+    onHandoffStarted: () => {},
+    onFailureAfterStop: msg => { wslFailures.push(msg); },
+    prepareHandoff: async () => async () => 999,
+  }), BackendStopError);
+  assert.deepEqual(notified, []);
+  assert.equal(launched, 0, 'must not start a second backend while the previous server may still run');
+  assert.equal(lockRemoved, true);
+  assert.equal((statusWritten as any)?.phase, 'failed');
+  assert.match(String((statusWritten as any)?.error), /did not exit/);
+  assert.equal(wslFailures.length, 1);
+
+  // 3. handoff() failure after stop() cleans lock & status and relaunches the previous server.
+  statusWritten = null;
+  lockRemoved = false;
+  launched = 0;
+  await activateDesktopInstaller({
+    data: '/unused',
+    capability: cap,
+    staged,
+    currentVersion: '0.16.0',
+    request: { target },
+    readStatus: () => ({ phase: 'restarting', currentVersion: '0.16.0', latestVersion: '0.17.0' }),
+    writeStatus: v => { statusWritten = v; },
+    removeLock: () => { lockRemoved = true; },
+    stop: async () => {},
+    notifyError: () => true,
+    launch: async () => { launched++; },
+    isQuitting: () => false,
+    onHandoffStarted: () => {},
+    prepareHandoff: async () => async () => { throw new Error('spawn failed'); },
+  });
+  assert.equal(lockRemoved, true);
+  assert.equal((statusWritten as any)?.phase, 'failed');
+  assert.equal(launched, 1);
 });
