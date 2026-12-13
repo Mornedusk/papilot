@@ -1,7 +1,7 @@
 import { createConversation, agentName, workingAgentName, ACTIVE, preparingLabel, touch } from './conversation.tsx';
 import '../../engine/src/web/legacy-storage.ts';
 import { TaskDocument } from './task-document.tsx';
-import { requestApi, requestState } from './api.ts';
+import { getActiveEnvironmentId, requestApi, requestApiWithCredentials, requestState, setActiveEnvironmentId, setOfflineMutationsBlocked, setSwitchingMutationsBlocked } from './api.ts';
 import { agentLabel, agentsSettled, canReviewWith, chosenAgent, defaultOfferedModel, noAgent, offeredAgents, shownModels } from './agent-choice.ts';
 import { isPlayground, pdfAsset, wordAsset, requestPlaygroundDownload } from './playground-mode.ts';
 import { annotationGroupState, canonicalGroup, groupsWithoutInstructions, noteGroups, type NoteGroup } from '../note-groups.ts';
@@ -25,7 +25,7 @@ import { ComposerDraft, sendsMessage, taskTitle, pendingReviewFeedback } from '.
 import { useAttachmentDraft } from './attachments.tsx';
 import type { Attachment, CollaborationSettings as CollaborationSettingsState, NoteResult, NoteReturnReceipt, NoteReturnState, RemovedNoteReturn } from '../shared.ts';
 import { ReadRequest, canStreamUpdates, mergeTimeline } from './refresh.ts';
-import { browserStorage } from './storage.ts';
+import { browserStorage, getActiveRemoteScope, setActiveRemoteScope, storageKey } from './storage.ts';
 import { requestId } from './request-id.ts';
 import { readPlace, savePlace } from './places.ts';
 import { ModeSwitch, type PdfMode } from './mode-switch.tsx';
@@ -42,6 +42,11 @@ import { chooseDirectory, DesktopEnvironmentProvider, DesktopEnvironmentStatus, 
 import { MainFileDialog } from './main-file-dialog.tsx';
 import { PaperDialog } from './paper-dialog.tsx';
 import { HostAccountMenu } from './host-account-menu.tsx';
+import { ConnectAuthProvider } from './connect/provider.tsx';
+import { ConnectEnvironmentSwitcher } from './connect/env-switcher.tsx';
+import { beginConnectSwitch, isCurrentConnectSwitch } from './connect/session-cleanup.ts';
+import { SettingsSyncAgent } from './connect/settings-sync.ts';
+import { ConnectSignInGate, type ConnectSessionBootstrap } from './connect/sign-in-gate.tsx';
 import { NewPaperDialog } from './new-paper-dialog.tsx';
 import { CompileButton } from './compile-button.tsx';
 import { ProblemsButton, fixRequest, type ProblemsHandle } from './build-problems.tsx';
@@ -99,6 +104,7 @@ import type { OutlineItem, PdfHandle, PdfHistoryActions, Rect } from './pdf-view
 import './style.css';
 import './note-controls.css';
 import './document-view.css';
+import './connect/connect.css';
 // pdf.js is large, so the PDF view loads the first time it opens.
 const PlaygroundNotice = import.meta.env.MODE === 'playground' ? lazy(() => import('./playground/notice.tsx').then(module => ({ default: module.PlaygroundNotice }))) : null;
 const PlaygroundPresets = import.meta.env.MODE === 'playground' ? lazy(() => import('./playground/preset-tasks.tsx').then(module => ({ default: module.PlaygroundPresets }))) : null;
@@ -693,6 +699,14 @@ function NotesPanel({ notes, sections = [], pageLayouts, currentKey, active, act
   const [clearTarget, setClearTarget] = useState<AnnotationBatch | null>(null);
   const [sortMode, setSortMode] = useState<NoteSortMode>(readNoteSort);
   const [sortAnnouncement, setSortAnnouncement] = useState('');
+  useEffect(() => {
+    const syncSort = (event: StorageEvent) => {
+      if (event.key !== null && event.key !== storageKey(NOTE_SORT_STORAGE)) return;
+      setSortMode(readNoteSort());
+    };
+    window.addEventListener('storage', syncSort);
+    return () => window.removeEventListener('storage', syncSort);
+  }, []);
   useSaveNotesOnLeave(cards.saveAll);
   const { editing, errors } = cards, locked = cards.busy || actions.sending;
   useEffect(() => { if (active) list.current?.querySelector(`[data-note="${active}"]`)?.scrollIntoView({ block: 'nearest' }); }, [active]);
@@ -1073,6 +1087,34 @@ function App() {
   const [timelineRequest] = useState(() => new ReadRequest<{ items: TimelineItem[]; revision?: string; partial?: boolean }>());
   const [online, setOnline] = useState(true), [error, setError] = useState('');
   const [connectionError, setConnectionError] = useState('');
+  const [connectGate, setConnectGate] = useState<ConnectSessionBootstrap | null>(null);
+  const connectGateRef = useRef<ConnectSessionBootstrap | null>(null);
+  connectGateRef.current = connectGate;
+  const [remoteOffline, setRemoteOffline] = useState<{ label: string; csrf: string; environmentId: string } | null>(null);
+  const remoteOfflineRef = useRef<{ label: string; csrf: string; environmentId: string } | null>(null);
+  remoteOfflineRef.current = remoteOffline;
+  const switchToLocalComputer = useCallback(async () => {
+    const { switchId, signal } = beginConnectSwitch();
+    const blockToken = setSwitchingMutationsBlocked(t('Switching computers…'));
+    const recovery = remoteOfflineRef.current;
+    try {
+      await requestApiWithCredentials(
+        '/connect/remote/switch',
+        recovery?.csrf || token,
+        recovery?.environmentId || getActiveEnvironmentId(),
+        { environmentId: null },
+        signal,
+      );
+    } catch {
+      /* Reload clears stale UI state even if the switch call failed. */
+    }
+    if (!isCurrentConnectSwitch(switchId)) {
+      setSwitchingMutationsBlocked('', blockToken);
+      return;
+    }
+    setActiveRemoteScope(null);
+    window.location.reload();
+  }, []);
   const sidebarRef = useRef<HTMLElement>(null);
   const [deleteTarget, setDeleteTarget] = useState<Task | null>(null);
   const [bulkTarget, setBulkTarget] = useState<BulkTaskAction | null>(null);
@@ -1094,6 +1136,15 @@ function App() {
   // every new task, whether it starts from the composer or from PDF notes.
   useAgentPreferenceChanges();
   const [savedAgent, setAgentChoice] = useState<AgentId | null>(() => { const saved = browserStorage.getItem('papilot:agent'); return isAgentId(saved) ? saved : null; });
+  useEffect(() => {
+    const syncSavedAgent = (event: StorageEvent) => {
+      if (event.key !== 'papilot:agent' && event.key !== null) return;
+      const stored = browserStorage.getItem('papilot:agent');
+      setAgentChoice(isAgentId(stored) ? stored : null);
+    };
+    window.addEventListener('storage', syncSavedAgent);
+    return () => window.removeEventListener('storage', syncSavedAgent);
+  }, []);
   const [agentModels, setAgentModels] = useState(() => Object.fromEntries(AGENT_IDS.map(id => [id, browserStorage.getItem(`papilot:model:${id}`) || ''])) as Record<AgentId, string>);
   const [creating, setCreating] = useState(false), [createError, setCreateError] = useState('');
   const [addedTask, setAddedTask] = useState<Pick<Task, 'id' | 'title'> | null>(null);
@@ -1201,7 +1252,23 @@ function App() {
   // Appearance, language and notifications live in Settings; a new language re-renders everything.
   const theme = useTheme(); const { language: uiLanguage } = useLanguage();
   useEffect(() => { window.papilotDesktop?.setEnvironmentAppearance?.({ locale: uiLanguage, dark: theme.resolved === 'dark' }); }, [uiLanguage, theme.resolved]);
-  const [settings, setSettings] = useState<false | SettingsInitialPage>(false);
+  const [settings, setSettings] = useState<false | SettingsInitialPage>(() => {
+    if (isPlayground) return false;
+    try {
+      if (sessionStorage.getItem('papilot:reopen-connect') === '1') {
+        return 'connect';
+      }
+    } catch { /* ignore */ }
+    return false;
+  });
+  useEffect(() => {
+    if (isPlayground) return;
+    try {
+      if (sessionStorage.getItem('papilot:reopen-connect') === '1') {
+        sessionStorage.removeItem('papilot:reopen-connect');
+      }
+    } catch { /* ignore */ }
+  }, []);
   const [settingsNavSeq, setSettingsNavSeq] = useState(0);
   // These dialogs show in this window; opened from a panel in a window of its
   // own, this one comes forward with them (as the desktop app allows).
@@ -1293,14 +1360,37 @@ function App() {
         : requestState<Snapshot & { csrf: string }>(token, snapshotRef.current && /^(W\/)?"/.test(snapshotText.current) ? snapshotText.current : '', signal);
       await snapshotRequest.run('state', load, ({ value: next, tag }) => {
         // Most polls find nothing new; an identical snapshot leaves the app as it is.
-        if (!next) { setOnline(true); setConnectionError(''); return; }
+        if (!next) { setOfflineMutationsBlocked(''); setOnline(true); setConnectionError(''); setRemoteOffline(null); return; }
         const text = tag || JSON.stringify(next);
-        if (text === snapshotText.current && snapshotRef.current) { setOnline(true); setConnectionError(''); return; }
+        if (text === snapshotText.current && snapshotRef.current) { setOfflineMutationsBlocked(''); setOnline(true); setConnectionError(''); setRemoteOffline(null); return; }
+        const nextScope = next.connect?.activeRemote?.environmentId ?? null;
+        if (!isPlayground && nextScope !== getActiveRemoteScope()) {
+          setActiveRemoteScope(nextScope);
+          const guardKey = 'papilot:scope-reloaded';
+          const guardValue = nextScope ?? '__local__';
+          try {
+            if (sessionStorage.getItem(guardKey) !== guardValue) {
+              sessionStorage.setItem(guardKey, guardValue);
+              setSwitchingMutationsBlocked(t('Switching computers…'));
+              window.location.reload();
+              return;
+            }
+          } catch {
+            setSwitchingMutationsBlocked('');
+            /* Proceed without reload if sessionStorage or reload is blocked. */
+          }
+        } else {
+          try { sessionStorage.removeItem('papilot:scope-reloaded'); } catch { /* ignore */ }
+        }
         snapshotText.current = text;
         const selection = selectedRef.current, previous = snapshotRef.current;
         const removed = previous?.tasks.find(t => t.id === selection && !next.tasks.some(nextTask => nextTask.id === selection));
         if (removed) setProjectId(removed.projectId);
-        token = next.csrf; snapshotRef.current = next; setState(next); setOnline(true); setConnectionError('');
+        // Commit CSRF token and active environment ID atomically with the accepted workspace snapshot.
+        token = next.csrf;
+        setActiveEnvironmentId(next.connect?.activeRemote?.environmentId || next.connect?.environmentId || '');
+        setOfflineMutationsBlocked('');
+        snapshotRef.current = next; setState(next); setConnectGate(null); setRemoteOffline(null); setOnline(true); setConnectionError('');
         // Tell the author what changed while they were in another tab or app.
         if (previous && notifying() && (document.hidden || !document.hasFocus()) && !popoutFocused()) for (const alert of taskAlerts(previous, next, notificationState().events)) void notify(alert, id => { setSelected(id); setSidebar(false); setSettings(false); });
         for (const id of composers.current.keys()) if (!next.tasks.some(t => t.id === id)) { composers.current.delete(id); timelineCache.current.delete(id); browserStorage.removeItem('papilot:draft:' + id); }
@@ -1313,8 +1403,38 @@ function App() {
       });
       const selection = selectedRef.current;
       if (!(document.hidden && !popoutVisible()) && selection && snapshotRef.current?.tasks.some(t => t.id === selection)) await refreshTimeline(selection);
-    } catch (e) { setOnline(false); setConnectionError(e instanceof Error ? e.message : String(e)); }
+    } catch (e) {
+      const err = e as { connectAuthRequired?: boolean; remoteEnvironmentOffline?: boolean; csrf?: string; activeRemote?: { environmentId?: string; label?: string } };
+      if (err?.remoteEnvironmentOffline) {
+        const label = err.activeRemote?.label || '';
+        setOfflineMutationsBlocked(label ? t('Could not reach {label}.', { label }) : t('Could not reach this computer.'));
+        setRemoteOffline({
+          label,
+          csrf: typeof err.csrf === 'string' ? err.csrf : '',
+          environmentId: typeof err.activeRemote?.environmentId === 'string' ? err.activeRemote.environmentId : '',
+        });
+      } else {
+        setRemoteOffline(null);
+      }
+      if (err?.connectAuthRequired && !isPlayground) {
+        try {
+          const response = await fetch('/api/connect/session', { cache: 'no-store', credentials: 'same-origin' });
+          if (response.ok) {
+            const info = await response.json() as ConnectSessionBootstrap;
+            if (info.remote && !info.authenticated) {
+              connectGateRef.current = info;
+              setConnectGate(info);
+              setOnline(true);
+              setConnectionError('');
+              return;
+            }
+          }
+        } catch { /* fall through to connection error */ }
+      }
+      setOnline(false); setConnectionError(e instanceof Error ? e.message : String(e));
+    }
   }, [snapshotRequest, refreshTimeline, savedTask]);
+  const connectGated = Boolean(connectGate && !connectGate.authenticated);
   useEffect(() => {
     if (isPlayground) {
       const update = () => { if (!document.hidden) void refresh(); };
@@ -1322,6 +1442,11 @@ function App() {
       window.addEventListener('papilot:playground-change', update);
       document.addEventListener('visibilitychange', update);
       return () => { window.removeEventListener('papilot:playground-change', update); document.removeEventListener('visibilitychange', update); };
+    }
+    if (connectGated) {
+      snapshotRequest.cancel();
+      timelineRequest.cancel();
+      return;
     }
     let generation = 0, timer: ReturnType<typeof setTimeout> | undefined;
     let events: EventSource | undefined;
@@ -1339,22 +1464,25 @@ function App() {
         events.addEventListener('manuscript', () => { if (cycle === generation) window.dispatchEvent(new Event('papilot:manuscript')); });
         // Coauthors' cursors on Overleaf, as they move.
         events.addEventListener('presence', event => { if (cycle === generation) { try { setPresence(JSON.parse((event as MessageEvent).data)); } catch { /* The next report replaces it. */ } } });
+        events.addEventListener('settings-sync', () => { if (cycle === generation) window.dispatchEvent(new Event('papilot:settings-sync-dirty')); });
       }
       async function poll() {
         await refresh();
-        if (cycle !== generation) return;
+        if (cycle !== generation || (connectGateRef.current && !connectGateRef.current.authenticated)) return;
         const busy = snapshotRef.current?.tasks.some(t => ['preparing', 'running', 'waiting_input', 'queued', 'building'].includes(t.status));
         timer = setTimeout(() => void poll(), events?.readyState === EventSource.OPEN ? 10000 : document.hidden && !popoutVisible() ? 5000 : busy ? 1000 : 2500);
       }
       void poll();
     }
     start();
+    const onEnvironmentMismatch = () => { void refresh(); };
     document.addEventListener('visibilitychange', start); document.addEventListener(POPOUT_VISIBILITY, start);
     window.addEventListener('online', start);
     window.addEventListener('offline', start);
+    window.addEventListener('papilot:environment-mismatch', onEnvironmentMismatch);
     const unsubscribe = subscribeNotifications(start);
-    return () => { generation++; clearTimeout(timer); events?.close(); snapshotRequest.cancel(); timelineRequest.cancel(); unsubscribe(); document.removeEventListener('visibilitychange', start); document.removeEventListener(POPOUT_VISIBILITY, start); window.removeEventListener('online', start); window.removeEventListener('offline', start); };
-  }, [refresh, snapshotRequest, timelineRequest]);
+    return () => { generation++; clearTimeout(timer); events?.close(); snapshotRequest.cancel(); timelineRequest.cancel(); unsubscribe(); document.removeEventListener('visibilitychange', start); document.removeEventListener(POPOUT_VISIBILITY, start); window.removeEventListener('online', start); window.removeEventListener('offline', start); window.removeEventListener('papilot:environment-mismatch', onEnvironmentMismatch); };
+  }, [refresh, snapshotRequest, timelineRequest, connectGated]);
   useEffect(() => {
     browserStorage.setItem('papilot:task', selected);
     setTimeline({ taskId: selected, items: timelineCache.current.get(selected) || [] });
@@ -1472,7 +1600,13 @@ function App() {
   useEffect(() => {
     // A later disconnect must keep the chosen agent and show its notice.
     // Nothing offered is not a choice: Codex is only the empty-state fallback.
+    // Re-check storage before writing so a newly synchronized `papilot:agent` is never overwritten.
     if (savedAgent === null && settled && taskAgents.includes(defaultAgent)) {
+      const stored = browserStorage.getItem('papilot:agent');
+      if (isAgentId(stored)) {
+        setAgentChoice(stored);
+        return;
+      }
       setAgentChoice(defaultAgent); browserStorage.setItem('papilot:agent', defaultAgent);
     }
   }, [savedAgent, settled, defaultAgent, taskAgents]);
@@ -2606,7 +2740,9 @@ function App() {
   const environmentBadge = remoteEnvironment ? <DesktopEnvironmentStatus/> : null;
   const environmentNavigation = environmentBadge && !gitOpen && (chatOnly || mobile && (!manuscriptOpen || manuscriptView !== 'pdf') || !task && !manuscriptOpen && !libraryOpen);
   const reviewToolbarLead = !mobile && !chatOnly && (sidebarToggle || manuscriptShortcut || environmentBadge) ? <>{sidebarToggle}{manuscriptShortcut}{environmentBadge}</> : null;
-  return <NoteResultsProvider reviewOperation={recordReviewOperation} replayReturn={direction => history[direction].at(-1)?.kind === 'return' && replayAnnotation(direction)} onDecisionReturns={receipts => {
+  const clerkPublishableKey = isPlayground || state?.host ? '' : (state?.connect?.clerkPublishableKey || connectGate?.clerkPublishableKey || '');
+  const connectRemoteSession = Boolean(connectGate?.remote || state?.connect?.remote);
+  return <ConnectAuthProvider publishableKey={clerkPublishableKey} clerkJwtTemplate={state?.connect?.clerkJwtTemplate || connectGate?.clerkJwtTemplate || 'papilot-relay'} dark={theme.resolved === 'dark'} remote={connectRemoteSession} api={isPlayground || state?.host ? undefined : api}>{!isPlayground && !state?.host && !connectGated && <SettingsSyncAgent connect={state?.connect} api={api} onChanged={async () => { await refresh(true); }} />}{connectGate && !connectGate.authenticated ? <ConnectSignInGate bootstrap={connectGate} onAuthenticated={() => { const nextGate = connectGateRef.current ? { ...connectGateRef.current, authenticated: true } : null; connectGateRef.current = nextGate; setConnectGate(nextGate); }}/> : <NoteResultsProvider reviewOperation={recordReviewOperation} replayReturn={direction => history[direction].at(-1)?.kind === 'return' && replayAnnotation(direction)} onDecisionReturns={receipts => {
     const fresh = task ? applyReviewReturns(task.id, receipts) : new Set<string>();
     if (fresh.size) void refresh(true);
     return fresh;
@@ -2695,6 +2831,7 @@ function App() {
           </div>
         </div>;
       }) : <div className="task-list-empty" role="status">{searchTerms.length ? t('No matching tasks') : showArchived ? t('No archived tasks') : t('No tasks yet')}</div>}</nav>
+      {state?.connect && !state.host && !isPlayground && <ConnectEnvironmentSwitcher connect={state.connect} api={api} onError={reportError}/>}
       <div className="sidebar-footer">
         <div className="sidebar-status">
           {state && (!online || running > 0) && <div className={'host-status' + (online ? '' : ' reconnecting')} role="status" title={online ? t('Connected') : t('Reconnecting')}>
@@ -2722,7 +2859,7 @@ function App() {
         {sidebarToggle}{taskControls}{manuscriptNavigation}{environmentNavigation && environmentBadge}
       </div>}
       {state && !state.host && <RequirementsBanner state={requirements} onOpen={setSettings}/>}
-      {state && !online && <div className="connection-banner" role="status"><Icon name="alert" size={15}/><span>{t('Connection lost. Showing the last update; your draft is kept.')}</span><button onClick={() => void refresh(true)}>{t('Retry connection')}</button></div>}
+      {state && !online && <div className="connection-banner" role="status"><Icon name="alert" size={15}/><span>{remoteOffline ? (remoteOffline.label ? t('Could not reach {label}.', { label: remoteOffline.label }) : t('Could not reach this computer.')) : t('Connection lost. Showing the last update; your draft is kept.')}</span>{remoteOffline && <button onClick={() => void switchToLocalComputer()}>{t('Back to this computer')}</button>}<button onClick={() => void refresh(true)}>{t('Retry connection')}</button></div>}
       {task?.mode === 'citations' ? <CitationCheckView key={task.id} task={task} load={api} agents={readOnlyAgents.map(id => ({ value: id, label: agentLabel(id), runtime: runtimes[id] }))} reconnect={async () => { await api('/reconnect', {}); await refresh(true); }} lead={!mobile ? <>{sidebarToggle}{environmentBadge}</> : null} onOpen={(target, evidence) => evidenceActions.open?.(target, evidence)} onCite={suggestion => draftInvestigation(citeRequest(suggestion))}/>
       : panelsShown && project ? <PanelGroups panels={panels} tabs={panelTabs} enabled={!narrow} title="Papilot" label={t('Side panels')} lead={task ? <>{sidebarToggle}{manuscriptShortcut}{taskStateActions}</> : sidebarToggle}
           middle={task ? <section id="review-panel" className="review-panel" aria-label={t('PDF review')}>
@@ -2742,7 +2879,7 @@ function App() {
           <header className="library-page-head"><h2>{t('Library')}</h2><span>{project.name}</span>{!mobile && environmentBadge}</header>
           <LibraryPanel key={project.id} projectId={project.id} place={'library:' + project.id} data={library} onInvestigate={draftInvestigation} onCheck={isPlayground ? undefined : () => void startCheck().catch(reportError)} focus={libraryFocus} onFocused={() => setLibraryFocus(null)} onShowInPaper={use => { setEvidenceFocus({ id: use.sentenceId, at: Date.now() }); setSelected(''); setPage('manuscript'); }}/>
         </section>
-      : !state ? <div className="home"><div className="home-inner"><div className="home-mark"><span className="spinner"/></div><h1>{t('Opening your workspace')}</h1><p className="home-copy" role="status">{connectionError || t('Connecting to your documents and tasks…')}</p>{connectionError && <button className="button secondary" onClick={() => void refresh(true)}>{t('Retry connection')}</button>}</div></div>
+      : !state ? <div className="home"><div className="home-inner"><div className="home-mark"><span className="spinner"/></div><h1>{t('Opening your workspace')}</h1><p className="home-copy" role="status">{remoteOffline ? (remoteOffline.label ? t('Could not reach {label}.', { label: remoteOffline.label }) : t('Could not reach this computer.')) : (connectionError || t('Connecting to your documents and tasks…'))}</p>{(connectionError || remoteOffline) && <div className="home-paper-actions">{remoteOffline && <button className="button primary" onClick={() => void switchToLocalComputer()}>{t('Back to this computer')}</button>}<button className="button secondary" onClick={() => void refresh(true)}>{t('Retry connection')}</button></div>}</div></div>
       : <div className="home"><div className="home-inner"><PapilotMark size={52} className="home-logo"/><h1>{t('Add your first document')}</h1><div className="home-paper-actions"><button className="button primary" onClick={createProject}><Icon name="plus" size={16}/>{t('New document')}</button><button className="button secondary" onClick={importProject}><Icon name="download" size={16}/>{t('Import or open')}</button></div>{overleafEntry && <div className="home-integrations">{overleafEntry}</div>}</div></div>}
     </main>
     {error && !modal && <div role="alert" className="toast"><Icon name="alert" size={16}/><span>{error}</span><button className="icon-button" aria-label={t('Dismiss error')} onClick={() => setError('')}><Icon name="close" size={14}/></button></div>}
@@ -2750,7 +2887,7 @@ function App() {
       build={manuscriptData.data?.build} read={manuscript.read} observe={observeComparison} notes={notes} active={activeNote} onSelect={note => setActiveNote(note.id)} onDeselect={() => setActiveNote('')}
       noteActions={pdfNoteActions(noteActions)} group={noteActions.group} onGroupChange={noteActions.setGroup}
       onCreate={(compared, page, rect, rects, quote, comment, group, options) => noteActions.add(page, rect, rects, quote, comment, group, { ...options, comparison: compared })}/>}
-    {settings && <SettingsDialog host={state?.host} singleAgent={Boolean(state?.allowedAgents?.length === 1)} refreshUsage={refreshUsage} commitWriter={commitWriter} conflictWriter={conflictWriter} activity={loadActivity} memory={!isPlayground ? { project, api } : undefined} workflow={isPlayground || state?.host || (state?.allowedAgents && !state.allowedAgents.includes('collaboration')) ? undefined : { enabled: runtimes.collaboration?.hidden === false, online, runtimes, load: () => api<CollaborationSettingsState>('/collaboration'), save: async change => { const result = await api<CollaborationSettingsState>('/collaboration', change); await refresh(true); return result; } }} chatgptPro={isPlayground || state?.host || (state?.allowedAgents && !state.allowedAgents.includes('chatgpt')) ? undefined : { enabled: runtimes.chatgpt?.hidden === false, online, runtimes, load: () => api<ChatgptProSettingsState>('/chatgpt-pro'), save: async change => { const result = await api<ChatgptProSettingsState>('/chatgpt-pro', change); setManualSettingsVersion(value => value + 1); await refresh(true); return result; } }} requirements={isPlayground || state?.host ? undefined : { state: requirements, online }} modelDefaults={{ agents: taskAgents.map(id => ({ value: id, label: agentLabel(id), runtime: runtimes[id] })), agent: defaultAgent, model: defaultSelection.chosen, effort: defaultSelection.agent.effort, onSelect: chooseModel, onEffort: effort => saveModelPreferences(defaultAgent, defaultSelection.agent.model, { ...defaultSelection.pref, effort }), ...(!isPlayground ? { quick: quickModelApi } : {}) }} updates={!isPlayground && !state?.host ? api : undefined} overleaf={!isPlayground ? { api, state: state?.overleaf } : undefined} zotero={!isPlayground ? zoteroApi : undefined} initialPage={settings} initialPageSeq={settingsNavSeq} theme={theme.theme} onTheme={theme.setTheme} resolved={theme.resolved} appearance={theme.appearance} onAppearance={theme.setAppearance} onClose={() => setSettings(false)} diagnostics={!isPlayground ? { online, runtimes, allowedAgents: state?.allowedAgents, project, check: checkDiagnostics, latex: detectLatexInstallation, ...(state?.host ? {} : { compiler: chooseCompiler }), reconnect: async () => { await api('/reconnect', {}); await refresh(true); }, refreshAgent: async id => { await api('/runtime/' + id + '/refresh', {}); await refresh(true); }, writer: (route: string, body?: unknown) => api('/writer' + route, body), agentSettings: async change => { await api('/agent-settings', change); await refresh(true); } } : undefined} skills={!isPlayground ? { project, api, onChanged: () => setSkillsRevision(value => value + 1) } : undefined}/>}
+    {settings && <SettingsDialog host={state?.host} connect={!isPlayground && !state?.host && state?.connect ? { state: state.connect, api, onChanged: async () => { await refresh(true); } } : undefined} singleAgent={Boolean(state?.allowedAgents?.length === 1)} refreshUsage={refreshUsage} commitWriter={commitWriter} conflictWriter={conflictWriter} activity={loadActivity} memory={!isPlayground ? { project, api } : undefined} workflow={isPlayground || state?.host || (state?.allowedAgents && !state.allowedAgents.includes('collaboration')) ? undefined : { enabled: runtimes.collaboration?.hidden === false, online, runtimes, load: () => api<CollaborationSettingsState>('/collaboration'), save: async change => { const result = await api<CollaborationSettingsState>('/collaboration', change); await refresh(true); return result; } }} chatgptPro={isPlayground || state?.host || (state?.allowedAgents && !state.allowedAgents.includes('chatgpt')) ? undefined : { enabled: runtimes.chatgpt?.hidden === false, online, runtimes, load: () => api<ChatgptProSettingsState>('/chatgpt-pro'), save: async change => { const result = await api<ChatgptProSettingsState>('/chatgpt-pro', change); setManualSettingsVersion(value => value + 1); await refresh(true); return result; } }} requirements={isPlayground || state?.host ? undefined : { state: requirements, online }} modelDefaults={{ agents: taskAgents.map(id => ({ value: id, label: agentLabel(id), runtime: runtimes[id] })), agent: defaultAgent, model: defaultSelection.chosen, effort: defaultSelection.agent.effort, onSelect: chooseModel, onEffort: effort => saveModelPreferences(defaultAgent, defaultSelection.agent.model, { ...defaultSelection.pref, effort }), ...(!isPlayground ? { quick: quickModelApi } : {}) }} updates={!isPlayground && !state?.host ? api : undefined} overleaf={!isPlayground ? { api, state: state?.overleaf } : undefined} zotero={!isPlayground ? zoteroApi : undefined} initialPage={settings} initialPageSeq={settingsNavSeq} theme={theme.theme} onTheme={theme.setTheme} resolved={theme.resolved} appearance={theme.appearance} onAppearance={theme.setAppearance} onClose={() => setSettings(false)} diagnostics={!isPlayground ? { online, runtimes, allowedAgents: state?.allowedAgents, project, check: checkDiagnostics, latex: detectLatexInstallation, ...(state?.host ? {} : { compiler: chooseCompiler }), reconnect: async () => { await api('/reconnect', {}); await refresh(true); }, refreshAgent: async id => { await api('/runtime/' + id + '/refresh', {}); await refresh(true); }, writer: (route: string, body?: unknown) => api('/writer' + route, body), agentSettings: async change => { await api('/agent-settings', change); await refresh(true); } } : undefined} skills={!isPlayground ? { project, api, onChanged: () => setSkillsRevision(value => value + 1) } : undefined}/>}
     {deleteTarget && <DeleteTaskDialog task={state?.tasks.find(t => t.id === deleteTarget.id) || deleteTarget} submit={() => api('/tasks/' + deleteTarget.id + '/delete', { confirm: true })} onClose={() => setDeleteTarget(null)} onDeleted={() => taskDeleted(deleteTarget.id)} refresh={() => void refresh(true)}/>}
     {bulkTarget && <BulkTaskDialog target={bulkTarget}
       submit={target => api('/tasks/' + target.id + '/' + bulkTarget.action, bulkTarget.action === 'archive' ? { archived: true } : { confirm: true })}
@@ -2780,7 +2917,7 @@ function App() {
       setProjectId(paper.id); setSelected(''); setPage('manuscript'); setManuscriptView('pdf'); setModal(null); setSidebar(false);
     }}/>}
 
-  </div></NoteResultsProvider>;
+  </div></NoteResultsProvider>}</ConnectAuthProvider>;
 }
 
 function Root() {

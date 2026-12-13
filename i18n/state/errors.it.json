@@ -109,6 +109,11 @@
     "textHash": "65284471637ee56c16e77d5769fb246891a2f906c53c141294cc7691f2e7a0f3",
     "model": "gemini-4-argon-medium"
   },
+  "Another tab switched computers. Refresh this page before making changes.": {
+    "revision": "fb1f5a071a23682f0bd9729eb0249ff5afd6b3797d665ff24651bde929976411",
+    "textHash": "8ee35bf7adc87e968d68855575e899d13bcb435ba248177408e983da83eee526",
+    "model": "manual"
+  },
   "Answer every question before submitting.": {
     "revision": "5e2e183c8305b1698db9bf889eadb769983a564083fffe3e473fc989505a7847",
     "textHash": "fb13941fd9125e01bbde0c10b9e9d95eaffb6999c6aad96725294841b4a9e5cb",
@@ -524,6 +529,16 @@
     "textHash": "37eb8871eb6b8eb4c5e41a556d6cf6af51d5ea2c679437a1120e304a1f39d0cc",
     "model": "gemini-4-argon-medium"
   },
+  "Could not read all personal skills for sync.": {
+    "revision": "72d5423acc06ad3ddec31de33219f473b1778f18fd1b7308769ae0b4df1051c2",
+    "textHash": "6773abf0290e3223b766f03dcea9fb7db6ec41d39a75225f6d427f504ebcf690",
+    "model": "manual"
+  },
+  "Could not read personal memory for sync.": {
+    "revision": "484a3a4fe67186d5f7f6ab5ea7270cb1c9d502d8d2b64e0c8a29e6dbfcb48fc0",
+    "textHash": "cf79a9f4890b4bd476b73719e2b5f39369525a34f18b95b836285ff5b61dc52e",
+    "model": "manual"
+  },
   "Could not read the LaTeX installation.": {
     "revision": "10dcca208739af19cc6d931bc5679c85dc68429a72eaac85d0c42cff7426f20a",
     "textHash": "b67e649f181e026ce508db7b7f899b2baf35319c97f49b9bf0795a7013fbf1d3",
@@ -534,10 +549,20 @@
     "textHash": "8fa1ba45838172c68ce263e2d881325433753fc798f7e17dc7b57e1ecd5ebefd",
     "model": "codex-manual"
   },
+  "Could not resolve remote computer address.": {
+    "revision": "abc992905efbd1ef4d4dfbe996ffd99cc4d4c8cf34beb2ca3aed9290a2006553",
+    "textHash": "500e1c989db4d95e4163695ed27be3ca11aca4aae5ea36e1770edaeaf047ac3e",
+    "model": "manual"
+  },
   "Could not restart the background service.": {
     "revision": "bd98bb24e8391b551f3c37f7acc66bf33e8a31aa980921abc9c383167b4be62c",
     "textHash": "e1a5f7bec533d2d93eed5cbcf279de7a47277fca3120719b59452ccafd606171",
     "model": "gemini-4-argon-medium"
+  },
+  "Could not start sign-in: invalid verification URL.": {
+    "revision": "ffcb5c9e078d351c55ea8d2cd2e57b0afe3905d74b2bc6a91f47ee82503ab4ab",
+    "textHash": "87fba8753eb957a70b742ad35cd18cf538a4642e14fab966cf97f3c12b49fecd",
+    "model": "manual"
   },
   "Cursor session closed.": {
     "revision": "d08585e69bf65796810723f96fccfb293c1aa88a64388dbb240fbc4e25b0850f",
@@ -788,6 +813,16 @@
     "revision": "cbc6a211d644f6d02defb43536ea6ac3c08b8f6cd9f176e198a0caf4ff70e153",
     "textHash": "f3c74eebed6e2a29b8ebe421ea0c1b2b3f4207980794fc251d272eb60e774a2d",
     "model": "gemini-4-argon-medium"
+  },
+  "Invalid request URL.": {
+    "revision": "90f44ed4aa916cdd98ac96fb9c340a46de6ccf990cabacd9f8ca347945d44a4e",
+    "textHash": "5b5e27a5d514b3e913ccaa9cd62e2d525d192871da3efc48439ef216856212b8",
+    "model": "curated"
+  },
+  "Invalid request path.": {
+    "revision": "dbf68f26c4e6003c1622665be265d1cdf0bbbdd0c8ce2df1a2558bc3c309ac0e",
+    "textHash": "36133b82ede5cbd2bc89089a4bf3d5315e669881e6a060368b3f54f03fb71c12",
+    "model": "curated"
   },
   "Invalid save action.": {
     "revision": "70593598a3c6ae81409e97f416ee05c5282062c8f4488207785cc6f0792d93ba",
@@ -1129,6 +1164,21 @@
     "textHash": "51e02baaa0f7470d0e0cd22aceae44bfc8513bbe1e9fd7c18b194a618d47ac7d",
     "model": "gemini-4-argon-medium"
   },
+  "Personal memory exceeds the sync size limit.": {
+    "revision": "91babab463e482286fb96666796d77bf2b1ae95e52c0f16c93f6493e8f2bf1e4",
+    "textHash": "33343b9f6d0c1d4e7a50f7ad9657cd7f3c92b975d55bf2f8eea4deb2a77b9308",
+    "model": "manual"
+  },
+  "Personal skills exceed the sync count limit.": {
+    "revision": "a34ce7262a83acf4eca1becb1af936c320b52b4e16efe2a7283372ecf07767a2",
+    "textHash": "e203469a36624df8b466c64717afb30f8345292db906ec17fefcd4ae46ab7ea5",
+    "model": "manual"
+  },
+  "Personal skills exceed the sync size limit.": {
+    "revision": "d8a3713de5889d5fde6ddb18a39bad546dfaf9534e36e319a67bafd3bb04be93",
+    "textHash": "38519f0d96398ff63ec35b75e9b2e1f9d96f7b1fa4f32acdb3521edcd99a3809",
+    "model": "manual"
+  },
   "Pi could not read the attached image.": {
     "revision": "5257a79d91752b72382962de6924b7e80d9879a2cacf779dc75b02567f1cb7ab",
     "textHash": "52dd0438a0387ec3783b7763c37b932e944810128f21115bf3d406f9c50b85b8",
@@ -1159,10 +1209,39 @@
     "textHash": "926791d5b8cc9f9a0984ff2dd9636766aa19a8342699df17a50cc165af93e7f7",
     "model": "codex"
   },
+  "Quick notes exceed the sync limit.": {
+    "source": "a592c4d874754208c9a10ad375aab426ee2877f41d7ee9a5bb598186f97b8e97",
+    "translation": "53422c79ca8d12408f0698865148da545bdf3e2c078464468340a60976960d7f"
+  },
   "Read the relevant source before delegating.": {
     "revision": "cda37e85cf69737d7825b3e4bcf305dd237534d3721acb3eaaac77a3b3cc7eab",
     "textHash": "53f8d4ccb2442c6eeb47519f308765cdf400e7adc71705aef7217d80eed4b4fe",
     "model": "codex"
+  },
+  "Relay returned an invalid link response.": {
+    "revision": "6128b84d5caad2443d3072aae34deb4140d5779e4e9780683358041fbeed737b",
+    "textHash": "52d3627d1d9decfbc179f096ad1a32291ea3476d4abdaa38e60252a2726bb83c",
+    "model": "manual"
+  },
+  "Relay returned an invalid signing key.": {
+    "revision": "eeaca146cd52ae6f1f9998f3286b5e7d7541e978ed971a824253ae6158fb51d1",
+    "textHash": "4702f43dd3510f6a6e0b5a33ce256913728a4dfc36f066531a8f601ce1bd402f",
+    "model": "manual"
+  },
+  "Relay returned an invalid tunnel endpoint.": {
+    "revision": "0a9c899e047df9721af1b1ccc7b3a8a60a6c6ee617fcd6dd9fa0d030bb2a79f2",
+    "textHash": "5dedd2a5443a341b436f4127540eae4ee536eb922e762418e6d959e8bba179b3",
+    "model": "manual"
+  },
+  "Remote computer address is not allowed.": {
+    "revision": "fd57460f2c4c6f8070463bb4b887f34d642d6ed6a2777c4b17d6f4120e6dfb3a",
+    "textHash": "687138136f2e0c4e535541f96b6b130c02029a60fdfef5563ba53cb675a83efa",
+    "model": "curated"
+  },
+  "Remote computer resolved to a private or loopback address.": {
+    "revision": "18f0ce664d8c690a0b93adff00cfd04633486c11f2a92c48f1139a8b6dbd9273",
+    "textHash": "880516e4fdc0c9b744d403d52796e776e28302107f41309257c6e5c1db5376de",
+    "model": "curated"
   },
   "Remove beyond the end of the document.": {
     "revision": "2a85cc266852c82d4f6db5dd053890c460845f26d0b70f4fe941b943f28203cc",
@@ -1173,6 +1252,16 @@
     "revision": "116234e6bf95d1898318a1dc09dbe1ebc25432691ec7007b99442f338b024c1a",
     "textHash": "b217117f59c9eacde289615a120b9ed4d89cc61dc14200c44251e29140c5a6ea",
     "model": "codex"
+  },
+  "Request aborted before completion.": {
+    "revision": "680307fd2dc316f6e656446d767d59d68bb8be6ae4e107dc1d3f0818a63cdaa9",
+    "textHash": "60cef561ea05fc1e9411b5c7966d0d3eb79feccc0ff8104837d067da2ce4ad6d",
+    "model": "manual"
+  },
+  "Request body is too large to forward.": {
+    "revision": "6850f586d19d0902ec72b8030846ba013825007f9f301b1f98ac630e2ad19c38",
+    "textHash": "94ac5757fba317d9bec2c40f2387eb2bd10474d3f0535054fc574e2089db8758",
+    "model": "manual"
   },
   "Resolve the merge conflicts in the selected files before committing.": {
     "revision": "cfd9404297804c0e10d999dd6dcd02afa24ccd28ef366075a20205b514a15a41",
@@ -1324,6 +1413,11 @@
     "textHash": "ce0f912bf184cc0afb784a2bea2c5b1bf9530a46d4840eda148883e763e2fb75",
     "model": "gemini-4-argon-medium"
   },
+  "Settings changed on another device while syncing. Try again.": {
+    "revision": "a120419fb593a1a3a9b586c61f26c3d2ca65a70cfe90d289c2bbef4b44700956",
+    "textHash": "0bef9342a698ea1de772d5cb48fb2bb1d3603872ac37a42c2ecede50967bd805",
+    "model": "curated"
+  },
   "Sign in from a browser on the computer Papilot runs on.": {
     "revision": "f93605a785b8c9565b8fef663e30a65bedc6665fa901313f843fd876d3affb2e",
     "textHash": "5b890a48fe13c117c0afdf8a76f89baf60e2032ef66af7674e5759ef5c4b83d3",
@@ -1344,10 +1438,29 @@
     "textHash": "a45182ecd14e0b41b3eb8e3c2348a1acab91cd679b906f297b53eac71f722e88",
     "model": "gemini-4-argon-medium"
   },
+  "Sign in to Papilot Connect first.": {
+    "revision": "b0c81388479b79c82e47da2ebedf5bba4f4a5fef215dc7a73d863ee2013d6b6d",
+    "textHash": "976f422b42390c939d19dba5d64a21493f28090b5b788799974923d4b97f4a13",
+    "model": "manual"
+  },
+  "Sign in to Papilot Connect to reconnect.": {
+    "revision": "48f378a4e8b453ffaf227e45b1f342129771aa63f8c19765730bf9a0629dbbea",
+    "textHash": "68073c31df654144a808aafb69049703cb2e03c9723518743a26769fe87163c7",
+    "model": "manual"
+  },
+  "Sign in to Papilot Connect to sync settings.": {
+    "revision": "0bd335222d85a490be7e8fee41f6b2cf2edc62c5dbf5d23acc466f28b2dd69d4",
+    "textHash": "13b94f0e9573d69019ab0377a64817a6b725688c4739856ff7cf92ddd7ad019f",
+    "model": "curated"
+  },
   "Sign in to this Overleaf server first.": {
     "revision": "d1742edc8d3261d2de9679239e4bd13efe9cae975dbbc066c116cbd2e4f4ccb5",
     "textHash": "dae58cfdd4d414ed4d9a8ade5ff69bccf14d8a52a34ae882ba40f5849d3b6403",
     "model": "gemini-4-argon-medium"
+  },
+  "Sign-in code expired. Start again.": {
+    "source": "833d59cc4360106bcc9d6b792b44d3e83672f3433584a309c04ae360c10e25ce",
+    "translation": "8d89d1f4ecf6f846c8368ce02ebb294a548fd2dba7d7e3c32b5be03eb12c9ffa"
   },
   "Source archive links and special files are not supported.": {
     "revision": "322b4f80f74e61aecd383e42cfbee77d53772aeb11cc11497e0e55c049ae021c",
@@ -1389,6 +1502,11 @@
     "textHash": "8e3cbe18554bdee219cdf1c9f21e1be5a2653779143c86b3443bdba992d03459",
     "model": "gemini-4-argon-medium"
   },
+  "Synced settings exceed the cloud size limit (512 KB).": {
+    "revision": "4eb7d1579c57180708a92689163b7f1ba5edd2fba64def84119d5dac4028e2ae",
+    "textHash": "3b5cb8ff006aad35a864dbcad57382d3d3bb5a101bf5abc6c3631658953ecfd3",
+    "model": "curated"
+  },
   "Task not found.": {
     "revision": "c90b12b49d85fefec4354305204a263e7c16d7c7ecb1c2de2b92407a7eba2bab",
     "textHash": "5b96cbeffd75b0059c008fd65f22a0f9c15bc1bf7a117880816a5e5b96887bfb",
@@ -1398,6 +1516,11 @@
     "revision": "30b448f9f21cd174e45accd9b940154edacc59ee25fab14ad453591e994ec342",
     "textHash": "6038742137967d0e14126035fd52685b7d8fb1fdc3a9f237c15839d7277781e0",
     "model": "gemini-4-argon-medium"
+  },
+  "That computer is no longer linked to your account.": {
+    "revision": "5f9887f83037f33c96d010acf0a64ba4f0ace8a84d58ddf118dd0fb1136c734e",
+    "textHash": "836256c2b93369980a2a389e98059dbbb22c732d54da6dabe2965b9dc133ae79",
+    "model": "manual"
   },
   "That file has no uncommitted changes.": {
     "revision": "c8bbfbbad2e88bca2c8cdf254a0d0e9c1244909385fe2bb54f1ef8c53f478b7f",
@@ -1844,6 +1967,10 @@
     "textHash": "2dcd3945d8229eb5b8a87a2c7a41dce00471d8d6b77243c513e4fe138da09f83",
     "model": "manual"
   },
+  "This account does not have access to this computer.": {
+    "source": "6521bc90ac39ccfd5edf38f3da6dcaeae1eba4973a67008877dbad93c86887e6",
+    "translation": "c68a3310d1c4f47c80ddabe9a54c80b4450569c3a7f0c59d461ec62e0c26d80f"
+  },
   "This agent does not report usage.": {
     "revision": "591119deb51d5eae6063a4539e9f01f030f6673c83684b3ba497dbb60fa93ab0",
     "textHash": "3e5ae1dea014cedc25603122d368cd4efdf8e4cae38cb9f23bef658d4ba186d0",
@@ -2193,6 +2320,11 @@
     "revision": "8b18bc65cf284d134c0650f6d1acac280d2dc32632211e2004d94fc9fe10a6df",
     "textHash": "bddefed3984c1dd4e7184724af81c9ec9f8df09b406d0dc4fa629da15a079949",
     "model": "gpt-6.2-astra"
+  },
+  "Tunnel limit reached. Remove an unused computer in Linked computers and try again.": {
+    "revision": "a6378af979bb53c004e38a1c92598f6f6ac27c7327b807a4e341b1cc0ec0e048",
+    "textHash": "dee28e63586be3ffc5891bf0172db34d17399ee29365fb0697348ed27fcc5f1b",
+    "model": "curated"
   },
   "Turn this agent on in Settings → Agents first.": {
     "revision": "afad8d6e87968a3e489f223ba2765cb6cb13fcd7cf5b3cd7048f365c8c66fbdd",

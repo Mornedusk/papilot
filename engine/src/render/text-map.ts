@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { typstIncludes } from "../core/markup.ts";
+import { typstIncludeMatches, typstScan } from "../core/markup.ts";
 import { mupdf, walkText } from "./pdf.ts";
 import type { EditResult, ViewResult } from "./synctex.ts";
 
@@ -29,9 +29,9 @@ export interface SourceFile {
 
 // Comments print nothing. Everything else stays: markup and code produce
 // words that simply find no printed partner.
-function prose(line: string, format: SourceFormat, state: { block: boolean }) {
+function markdownProse(line: string, state: { block: boolean }) {
   let text = "", at = 0;
-  const [open, close, lineComment] = format === "typst" ? ["/*", "*/", /(^|[^:])\/\//] : ["<!--", "-->", null];
+  const open = "<!--", close = "-->";
   while (at < line.length) {
     if (state.block) {
       const end = line.indexOf(close, at);
@@ -41,8 +41,6 @@ function prose(line: string, format: SourceFormat, state: { block: boolean }) {
       continue;
     }
     const start = line.indexOf(open, at), rest = start < 0 ? line.slice(at) : line.slice(at, start);
-    const comment = lineComment?.exec(rest);
-    if (comment) return text + rest.slice(0, comment.index + comment[1].length);
     text += rest;
     if (start < 0) break;
     state.block = true;
@@ -52,30 +50,59 @@ function prose(line: string, format: SourceFormat, state: { block: boolean }) {
 }
 
 const TYPST_CODE = /^\s*#(?:set|show|import|include|let)\b/;
-interface SourceToken { text: string; input: number; line: number }
+export interface SourceToken { text: string; input: number; line: number }
 // The source words in reading order, from the root document: a Typst
 // file's `#include`d files are read where they are included.
-function sourceTokens(sources: SourceFile[]) {
+export function sourceTokens(sources: SourceFile[], rootDir?: string) {
   const inputs = sources.map((source) => source.file), result: SourceToken[] = [], seen = new Set<number>();
+  const typstRoot = rootDir ?? (sources[0] ? path.dirname(sources[0].file) : undefined);
   const read = (input: number) => {
     if (seen.has(input)) return;
     seen.add(input);
-    const { file, format } = sources[input], state = { block: false };
-    let lines: string[];
-    try { lines = fs.readFileSync(file, "utf8").split(/\r?\n/); } catch { return; }
-    lines.forEach((raw, index) => {
-      const text = prose(raw, format, state);
-      // Typst rules and bindings print nothing themselves; an included file
-      // prints where it is included.
-      const code = format === "typst" && TYPST_CODE.test(text);
-      if (!code) for (const token of tokens(text.normalize("NFKC"))) result.push({ text: token.text, input, line: index + 1 });
-      if (format !== "typst") return;
-      for (const name of typstIncludes(text)) {
-        const rootDir = sources[0] ? path.dirname(sources[0].file) : path.dirname(file);
-        const target = name.startsWith("/") ? path.resolve(rootDir, name.replace(/^\/+/, "")) : path.resolve(path.dirname(file), name);
-        const included = inputs.indexOf(target);
-        if (included >= 0) read(included);
+    const { file, format } = sources[input];
+    let rawText: string;
+    try { rawText = fs.readFileSync(file, "utf8"); } catch { return; }
+    if (format === "typst") {
+      // Blank comments with the mode-aware Typst scanner while keeping raw code
+      // text (which still prints in the PDF) so `/*` inside raw blocks or strings
+      // never swallows subsequent source lines.
+      const uncommented = typstScan(rawText, "markup", { blankRaw: false }).source;
+      const includeByLine = new Map<number, string[]>();
+      const includes = typstIncludeMatches(rawText);
+      if (includes.length) {
+        let lineNo = 0, cursor = 0;
+        for (const match of includes) {
+          for (let k = cursor; k < match.index; k++) if (rawText[k] === "\n") lineNo++;
+          cursor = match.index;
+          const list = includeByLine.get(lineNo);
+          if (list) list.push(match.target);
+          else includeByLine.set(lineNo, [match.target]);
+        }
       }
+      const lines = uncommented.split(/\r?\n/);
+      lines.forEach((text, index) => {
+        // Typst rules and bindings print nothing themselves; an included file
+        // prints where it is included.
+        const hasInclude = includeByLine.has(index);
+        if (!hasInclude && !TYPST_CODE.test(text)) {
+          for (const token of tokens(text.normalize("NFKC"))) result.push({ text: token.text, input, line: index + 1 });
+        }
+        const targets = includeByLine.get(index);
+        if (!targets) return;
+        for (const name of targets) {
+          const target = name.startsWith("/")
+            ? path.resolve(typstRoot ?? path.dirname(file), name.replace(/^\/+/, ""))
+            : path.resolve(path.dirname(file), name);
+          const included = inputs.indexOf(target);
+          if (included >= 0) read(included);
+        }
+      });
+      return;
+    }
+    const state = { block: false };
+    rawText.split(/\r?\n/).forEach((raw, index) => {
+      const text = markdownProse(raw, state);
+      for (const token of tokens(text.normalize("NFKC"))) result.push({ text: token.text, input, line: index + 1 });
     });
   };
   sources.forEach((_, input) => read(input));
@@ -218,8 +245,8 @@ interface MapFile { version: 1; inputs: string[]; runs: Run[] }
 
 /** Aligns the PDF's words with `sources`, the root document first, and
  *  writes the map next to the PDF. */
-export function writeTextMap(pdf: string, sources: SourceFile[]) {
-  const printed = printedTokens(pdf), source = sourceTokens(sources), runs: Run[] = [], printedLine: number[] = [];
+export function writeTextMap(pdf: string, sources: SourceFile[], rootDir?: string) {
+  const printed = printedTokens(pdf), source = sourceTokens(sources, rootDir), runs: Run[] = [], printedLine: number[] = [];
   for (const [p, s] of alignWords(printed.map((token) => token.text), source.map((token) => token.text))) {
     const { input, line } = source[s];
     for (const part of printed[p].parts) {

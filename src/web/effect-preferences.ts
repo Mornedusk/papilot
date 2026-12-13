@@ -1,5 +1,5 @@
 import { useSyncExternalStore } from 'react';
-import { browserStorage } from './storage.ts';
+import { browserStorage, storageKey } from './storage.ts';
 import { EFFECTS_STORAGE } from '../../engine/src/web/effect-preferences.ts';
 
 export { EFFECTS_EVENT } from '../../engine/src/web/effect-preferences.ts';
@@ -10,8 +10,10 @@ export { EFFECTS_EVENT } from '../../engine/src/web/effect-preferences.ts';
 // and when the window regains focus; the value last seen here serves
 // meanwhile, and other tabs follow a change through storage.
 type Api = <T>(route: string, body?: unknown) => Promise<T>;
-// Each save or sign-out starts a new version; a load begun before it is stale.
-let request: Api | null = null, version = 0, tracked = browserStorage.getItem(EFFECTS_STORAGE) === 'on';
+// Each save, forced refresh, or storage update starts a new version; older responses are stale.
+let request: Api | null = null, version = 0, saving = 0, pendingRefresh = false;
+let loading: Promise<void> | null = null;
+let tracked = browserStorage.getItem(EFFECTS_STORAGE) === 'on';
 const listeners = new Set<() => void>();
 function apply(value: boolean, keep = true) {
   if (keep) browserStorage.setItem(EFFECTS_STORAGE, value ? 'on' : 'off');
@@ -19,29 +21,62 @@ function apply(value: boolean, keep = true) {
   tracked = value;
   listeners.forEach(listener => listener());
 }
-export function loadIndirectChanges() {
-  if (!request) return;
-  const asked = version;
-  void request<{ indirectChanges: boolean }>('/indirect-changes').then(value => { if (asked === version) apply(value.indirectChanges); }, () => {});
+function fetchIndirectChanges(force: boolean): Promise<void> {
+  if (!request) return Promise.resolve();
+  if (saving > 0) {
+    if (force) pendingRefresh = true;
+    return Promise.resolve();
+  }
+  if (loading && !force) return loading;
+  const asked = force ? ++version : version;
+  const req = request<{ indirectChanges: boolean }>('/indirect-changes')
+    .then(value => { if (asked === version && saving === 0 && typeof value.indirectChanges === 'boolean') apply(value.indirectChanges); }, () => {})
+    .finally(() => { if (loading === req) loading = null; });
+  loading = req;
+  return req;
+}
+export function loadIndirectChanges(): void {
+  void fetchIndirectChanges(false);
+}
+export function refreshIndirectChanges(): Promise<void> {
+  return fetchIndirectChanges(true);
 }
 export function connectIndirectChanges(api: Api) { request = api; loadIndirectChanges(); }
+export function handleIndirectChangesStorageEvent(key: string | null) {
+  if (key !== null && key !== storageKey(EFFECTS_STORAGE)) return;
+  version++;
+  apply(browserStorage.getItem(EFFECTS_STORAGE) === 'on', false);
+}
 if (typeof window !== 'undefined') {
   window.addEventListener('focus', loadIndirectChanges);
-  window.addEventListener('storage', event => {
-    if (event.key === EFFECTS_STORAGE || event.key === null) apply(browserStorage.getItem(EFFECTS_STORAGE) === 'on', false);
-  });
+  window.addEventListener('storage', event => handleIndirectChangesStorageEvent(event.key));
 }
 // The switch moves at once. A save that fails, or whose answer is lost,
 // goes back and then takes the server's value.
 export async function saveIndirectChanges(value: boolean) {
   const before = tracked;
-  version++;
+  const saveVersion = ++version;
   apply(value);
   if (!request) return;
-  let failed = false;
-  try { apply((await request<{ indirectChanges: boolean }>('/indirect-changes', { indirectChanges: value })).indirectChanges); }
-  catch { failed = true; apply(before); }
-  finally { version++; if (failed) loadIndirectChanges(); }
+  saving++;
+  try {
+    const response = await request<{ indirectChanges: boolean }>('/indirect-changes', { indirectChanges: value });
+    if (saveVersion === version && typeof response.indirectChanges === 'boolean') {
+      apply(response.indirectChanges);
+    } else {
+      pendingRefresh = true;
+    }
+  } catch {
+    pendingRefresh = true;
+    if (saveVersion === version) apply(before);
+  } finally {
+    version++;
+    saving--;
+    if (saving === 0 && pendingRefresh) {
+      pendingRefresh = false;
+      void fetchIndirectChanges(true);
+    }
+  }
 }
 export function useIndirectChanges() {
   return useSyncExternalStore(listener => { listeners.add(listener); return () => { listeners.delete(listener); }; }, () => tracked);

@@ -1,0 +1,15 @@
+{
+  "name": "@t3tools/client-runtime",
+  "private": true,
+  "type": "module",
+  "exports": {
+    "./rpc": {
+      "types": "./src/rpc/index.ts",
+      "import": "./src/rpc/index.ts"
+    }
+  },
+  "dependencies": {
+    "@t3tools/contracts": "workspace:*",
+    "effect": "4.2.0"
+  }
+}

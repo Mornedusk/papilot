@@ -555,3 +555,32 @@ test('doctor detects Grok in its installer folder and checks only the isolated s
     assert.match(item(incompatible.report, 'agent.grok').fix!, /Update Grok Build CLI/);
   } finally { f.cleanup(); }
 });
+
+test('doctor and papilot CLI accept Codex 1.0.0 against caret devDependency ranges while rejecting older versions', async () => {
+  const f = fixture();
+  try {
+    f.baseTools();
+    const pkgPath = path.join(f.app, 'package.json');
+    const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
+    pkg.devDependencies = { ...pkg.devDependencies, '@openai/codex': '^0.171.0' };
+    fs.writeFileSync(pkgPath, JSON.stringify(pkg, null, 2));
+
+    const v1 = f.tool('codex', 'if (process.argv.includes("--version")) console.log("codex-cli 1.0.0"); else console.log("Logged in");');
+    const docOk = await f.run(['--json'], { PAPILOT_CODEX_BIN: v1 });
+    assert.equal(item(docOk.report, 'agent.codex').ok, true, JSON.stringify(item(docOk.report, 'agent.codex')));
+
+    // papilot codex --version accepts 1.0.0 from PATH without attempting to reinstall.
+    const cliOut = execFileSync(process.execPath, [path.join(f.app, 'bin/papilot.mjs'), 'codex', '--version'], {
+      env: { ...f.env, PAPILOT_INSTALL_METHOD: 'managed' },
+      cwd: f.dir,
+      encoding: 'utf8',
+    });
+    assert.match(cliOut, /codex-cli 1\.0\.0/);
+
+    // Older versions below the caret range are still rejected.
+    const old = f.tool('old-codex', 'if (process.argv.includes("--version")) console.log("codex-cli 0.1.0"); else console.log("Logged in");');
+    const docOld = await f.run(['--json'], { PAPILOT_CODEX_BIN: old });
+    assert.equal(item(docOld.report, 'agent.codex').ok, false);
+    assert.doesNotMatch(item(docOld.report, 'agent.codex').fix || '', /\^/);
+  } finally { f.cleanup(); }
+});

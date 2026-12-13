@@ -356,7 +356,7 @@ interface HayagrivaParsed {
 
 function parseHayagrivaDetailed(text: string): HayagrivaParsed[] {
   const entries: HayagrivaParsed[] = [];
-  const rawLines = text.split(/\r?\n/);
+  const rawLines = (text.startsWith("\uFEFF") ? text.slice(1) : text).split(/\r?\n/);
   interface Draft {
     key: string;
     type: string;

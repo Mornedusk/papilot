@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 /** Path prefixes that never fall back to the SPA index.html shell. */
-export const NON_SPA_ROUTE = /^\/(api|review|assets|invite|sign-in)(\/|$)/;
+export const NON_SPA_ROUTE = /^\/(api|review|oauth|assets|invite|sign-in)(\/|$)/;
 
 /** Review viewer static asset pattern shared with src/server/review.ts `allowedReviewRoute`. */
 export const REVIEW_STATIC_ASSET = /^(assets|fonts)(?:\/[A-Za-z0-9_-][\w.-]*)+$/;

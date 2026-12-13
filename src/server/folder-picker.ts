@@ -20,7 +20,7 @@ export function pickerCommands(platform: NodeJS.Platform, env: NodeJS.ProcessEnv
       '  panel.message = argv[0]; panel.directoryURL = $.NSURL.fileURLWithPath(argv[1]);',
       "  return panel.runModal == $.NSModalResponseOK ? panel.URL.path.js : '';",
       '}',
-    ].join('\n'), title, start],
+    ].join('\n'), '--', title, start],
     cancelled: () => false,
   }];
   if (platform === 'win32') return [{

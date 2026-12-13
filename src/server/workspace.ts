@@ -340,6 +340,26 @@ export class Workspace extends EventEmitter {
       this.runtimes[id].error = errorText(error); this.runtimes[id].connected = false; this.emit('change');
     });
   }
+  /** Refreshes runtime visibility and connects newly enabled agents after Settings Sync updates server preferences. */
+  syncPreferenceRuntimes() {
+    if (this.closing) return;
+    this.runtimes.collaboration.hidden = !this.collaborationEnabled;
+    this.runtimes.chatgpt.hidden = !this.chatgptProEnabled;
+    this.syncCollaborationRuntime();
+    this.emit('change');
+    if (!this.hasConnected) return;
+    const toStart: AgentId[] = [];
+    for (const id of this.allowedAgents ?? AGENTS) {
+      if (id === 'collaboration') {
+        if (this.collaborationEnabled && !this.agents.collaboration.ready) toStart.push(id);
+      } else if (id === 'chatgpt') {
+        if (this.chatgptProEnabled && !this.agents.chatgpt.ready) toStart.push(id);
+      } else if (!this.agentOff(id) && !this.agents[id].ready) {
+        toStart.push(id);
+      }
+    }
+    if (toStart.length) this.startTurnedOn(toStart);
+  }
   // Agents that are off but started for a task that continued, until they disconnect.
   private woken = new Set<AgentId>();
   private wake(id: AgentId) {
@@ -708,6 +728,7 @@ export class Workspace extends EventEmitter {
       ...this.runtimes[id],
       ...(this.agents[id].supportsReadOnlyTasks === false ? { supportsReadOnlyTasks: false } : {}),
       ...(this.agents[id].refresh || usesCodex(id) ? { canRefresh: true } : {}),
+      ...(id === 'collaboration' ? { hidden: !this.collaborationEnabled } : id === 'chatgpt' ? { hidden: !this.chatgptProEnabled } : {}),
       ...(off.includes(id) ? { hidden: true } : {}),
       ...(hidden[id] ? { hiddenModels: hidden[id] } : {}),
     }])) as Partial<Record<AgentId, RuntimeStatus>>;
@@ -723,7 +744,9 @@ export class Workspace extends EventEmitter {
       try { if (agent.preload && (!agent.detect || await agent.detect()) && !this.closing) await agent.preload(); } catch { /* Connecting reports it. */ }
     }));
   }
+  private hasConnected = false;
   async connect(refresh = false) {
+    this.hasConnected = true;
     if (this.connecting) return this.connecting;
     this.woken.clear();
     const real = (this.allowedAgents ?? AGENTS).filter(id => id !== 'collaboration');
@@ -3130,7 +3153,7 @@ ${['antigravity', 'zcode'].includes(runAgent) ? 'Use file tools for manuscript e
     ]);
     return { files: paths.map(path => ({ path, status: 'M', from: undefined })), patch, recent };
   }
-  async applyTask(taskId: string, keepCurrent = false, commit?: { message?: string; confirmation?: string }, mergeAgent?: HelperChoice) {
+  async applyTask(taskId: string, keepCurrent = false, commit?: { message?: string; confirmation?: string }, mergeAgent?: HelperChoice, sync?: () => void) {
     const task = this.store.task(taskId), project = this.store.project(task.projectId);
     if (task.mode === 'review') throw new Error('AI review has no manuscript changes to apply.');
     if (!task.deferred) throw new Error('Accepted changes are already in the manuscript.');
@@ -3140,6 +3163,7 @@ ${['antigravity', 'zcode'].includes(runAgent) ? 'Use file tools for manuscript e
     // Kept with the task, so a merge suggestion prepared after a restart uses it too.
     this.store.updateTask(taskId, { mergeAgent: mergeAgent ?? null });
     const result = await this.exclusiveCommit(project.id, async () => {
+      sync?.();
       const retry = Boolean(commit && commit.message === undefined);
       this.reviewWrites.add(taskId);
       try {
@@ -3148,7 +3172,7 @@ ${['antigravity', 'zcode'].includes(runAgent) ? 'Use file tools for manuscript e
         if (result.delivery) this.store.updateTask(taskId, { delivery: result.delivery, reconciliation: null });
         if (result.reconciliation) this.store.updateTask(taskId, { reconciliation: result.reconciliation });
         return { ...result, git: await gitStatus(project.path) };
-      } finally { await this.refresh(taskId); this.reviewWrites.delete(taskId); }
+      } finally { await this.refresh(taskId); this.reviewWrites.delete(taskId); sync?.(); }
     }).catch(async error => {
       // A lost response is not a failed application. refresh above checks the
       // engine's persisted result before we retry or start the suggestion.

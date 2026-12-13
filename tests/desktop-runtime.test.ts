@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { activeLayer, BackendStopError, backendEnvironment, linkBundle, npmBinFolder, removeLayers, startBackend, startServer, STARTUP_FAILED, switchServer, type Bundle } from '../desktop/runtime.ts';
+import { activeLayer, BackendStopError, backendEnvironment, desktopRelaunchOptions, linkBundle, npmBinFolder, removeLayers, startBackend, startServer, STARTUP_FAILED, switchServer, type Bundle } from '../desktop/runtime.ts';
 import { readJson, writeJson } from '../bin/installation.mjs';
 
 test('desktop backend environment clears legacy npm activation settings', () => {
@@ -54,6 +54,17 @@ test('npm global executables live in the prefix on Windows and bin on POSIX', ()
   assert.equal(npmBinFolder('C:\\Users\\author\\npm-x', 'win32'), 'C:\\Users\\author\\npm-x');
   assert.equal(npmBinFolder('/home/author/npm-x', 'linux'), '/home/author/npm-x/bin');
   assert.equal(npmBinFolder('/Users/author/npm-x', 'darwin'), '/Users/author/npm-x/bin');
+});
+
+test('desktopRelaunchOptions targets PORTABLE_EXECUTABLE_FILE on Windows Portable', () => {
+  const portable = 'D:\\Tools\\Papilot-0.16.0-win-x64-portable.exe';
+  assert.deepEqual(
+    desktopRelaunchOptions('win32', { PORTABLE_EXECUTABLE_FILE: portable }, ['C:\\Temp\\Papilot.exe', 'papilot://new?template=a'], p => p === portable),
+    { execPath: portable, args: ['papilot://new?template=a'] },
+  );
+  assert.equal(desktopRelaunchOptions('win32', { PORTABLE_EXECUTABLE_FILE: portable }, ['C:\\Temp\\Papilot.exe'], () => false), undefined);
+  assert.equal(desktopRelaunchOptions('win32', {}, ['C:\\App\\Papilot.exe'], () => true), undefined);
+  assert.equal(desktopRelaunchOptions('darwin', { PORTABLE_EXECUTABLE_FILE: portable }, ['/App/Papilot'], () => true), undefined);
 });
 
 test('the development desktop app ignores legacy web update state and rejects install and channel requests', async () => {

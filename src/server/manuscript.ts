@@ -106,7 +106,13 @@ function followMarkdownLines(ops: LineOp[], lines: [number, number], newLines: s
   if (!followed) return null;
   const [start, end] = lines;
   const touched = ops.some(([tag, a1, a2]) => tag !== 'equal' && a1 < end && a2 > start - 1);
-  if (touched && quote.trim() && !markdownLinesMatchQuote(newLines, followed, quote)) return null;
+  if (quote.trim() && !markdownLinesMatchQuote(newLines, followed, quote)) {
+    if (touched) return null;
+    // Even if the diff marks these lines untouched, reject an already-misaligned
+    // span when the quote uniquely appears elsewhere in the newer document.
+    const unique = findMarkdownQuoteLines(newLines, quote);
+    if (unique && (unique[0] !== followed[0] || unique[1] !== followed[1])) return null;
+  }
   return followed;
 }
 
@@ -434,8 +440,15 @@ export async function gitRemote(root: string, action: 'fetch' | 'pull' | 'merge'
   } else if (status.upstream) await gitAction(root, ['push'], 120_000);
   else {
     if (!status.branch) throw new Error('Check out a branch before pushing.');
-    const remotes = (await git(root, ['remote'])).split('\n').filter(Boolean);
-    await gitAction(root, ['push', '-u', remotes.includes('origin') ? 'origin' : remotes[0], status.branch], 120_000);
+    const remotes = (await git(root, ['remote'])).split(/\r?\n/).map(name => name.trim()).filter(Boolean);
+    const safeRemotes = remotes.filter(name => !name.startsWith('-'));
+    const remote = safeRemotes.includes('origin') ? 'origin' : safeRemotes[0];
+    if (!remote) {
+      if (remotes.length) throw new Error(`Invalid Git remote name "${remotes[0]}": remote names starting with "-" are not allowed.`);
+      throw new Error('This repository has no remote.');
+    }
+    const ref = `refs/heads/${status.branch}`;
+    await gitAction(root, ['push', '-u', '--', remote, `${ref}:${ref}`], 120_000);
   }
 }
 
@@ -952,13 +965,17 @@ export class Manuscripts extends EventEmitter {
         const key = previewKey(result.key, result.pdf, result.root);
         this.remember(projectId, key, result.pdf, result.root, project!.source_dir || '', project!.main, result.cwd);
         if (this.builds.get(projectId) !== build) return;
-        const log = String(result.pdf).replace(/\.pdf$/, '.log');
+        const log = project!.format === 'typst'
+          ? path.join(path.dirname(result.root), 'typst.log')
+          : project!.format === 'latex'
+            ? String(result.pdf).replace(/\.pdf$/, '.log')
+            : '';
         let problems: StoredProblem[] = [];
         // Typst reports its warnings itself; TeX writes them to its log.
         if (project!.format !== 'latex') problems = typstProblems(result.warnings, { cwd: result.cwd, root: result.root, sourceDir: project!.source_dir || '' });
         else try { problems = collectProblems(await fs.promises.readFile(log), { cwd: result.cwd, root: result.root, sourceDir: project!.source_dir || '', outDir: path.dirname(result.pdf) }); } catch { /* A build without a readable log reports no problems. */ }
         problems.push(...unexplainedErrors(result.errors || [], problems).map((message): StoredProblem => ({ kind: 'error', severity: 'error', message: scrubLog(message, path.dirname(result.root)) })));
-        Object.assign(build, { status: 'ready', key, pdf: result.pdf, root: result.root, cwd: result.cwd, sourceDir: project!.source_dir || '', pages, builtAt: Date.now(), error: undefined, problems, problemsKey: key, log: fs.existsSync(log) ? log : undefined, logFolder: path.dirname(result.root) });
+        Object.assign(build, { status: 'ready', key, pdf: result.pdf, root: result.root, cwd: result.cwd, sourceDir: project!.source_dir || '', pages, builtAt: Date.now(), error: undefined, problems, problemsKey: key, log: log && fs.existsSync(log) ? log : undefined, logFolder: path.dirname(result.root) });
         // Place the problems now, so the list is ready when someone opens it.
         if (problems.length) void this.problems(projectId).catch(() => undefined);
       } catch (error) {
@@ -1426,23 +1443,8 @@ export class Manuscripts extends EventEmitter {
       const file = build.document || path.basename(pdf);
       if (!initial) return { quote, source: null, rect: markdownLineRect([1, 1], total) };
       const compiled = { file, input: pdf, lines: initial };
-      const workingRoot = this.roots.get(projectId);
-      const workingFile = workingRoot ? path.join(workingRoot, ...file.split('/')) : null;
-      if (workingFile && fs.existsSync(workingFile)) {
-        const currentLines = (await fs.promises.readFile(workingFile, 'utf8')).replace(/\r\n?/g, '\n').split('\n');
-        const same = currentLines.length === builtLines.length && currentLines.every((line, index) => line === builtLines[index]);
-        if (!same) {
-          const { opcodesWithin } = await engine();
-          const ops = opcodesWithin(builtLines, currentLines, 1000);
-          const followed = (ops && followMarkdownLines(ops, initial, currentLines, quote)) || findMarkdownQuoteLines(currentLines, quote);
-          return {
-            quote,
-            source: followed ? { file, lines: followed, excerpt: sourceExcerpt(workingFile, followed) } : null,
-            compiled,
-            rect: markdownLineRect(followed ?? initial, Math.max(1, currentLines.length)),
-          };
-        }
-      }
+      // Keep source lines and rect in the built snapshot (`key`) coordinate space
+      // so immediate rendering and subsequent `reanchor()` diffs never double-shift.
       return {
         quote,
         source: { file, lines: initial, excerpt: sourceExcerpt(pdf, initial) },

@@ -5,13 +5,21 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { Readable } from 'node:stream';
 import { Store } from '../src/server/store.ts';
 import { Workspace } from '../src/server/workspace.ts';
 import { Manuscripts } from '../src/server/manuscript.ts';
 import { buildApp, gitQueue } from '../src/server/app.ts';
 import { Updates } from '../src/server/updates.ts';
 import { Diagnostics } from '../src/server/diagnostics.ts';
-import { safeProjectPath } from '../src/server/repository-files.ts';
+import {
+  createRepositoryFolder,
+  deleteRepositoryEntry,
+  readRepositoryRawFile,
+  renameRepositoryEntry,
+  safeProjectPath,
+  uploadRepositoryFiles,
+} from '../src/server/repository-files.ts';
 import type { Codex } from '../src/server/codex.ts';
 import type { ReviewClient } from '../src/server/review.ts';
 import { AGENT_IDS } from '../src/shared.ts';
@@ -24,6 +32,7 @@ function gitRepo(dir: string) {
   execFileSync('git', ['init', '-q'], { cwd: dir });
   execFileSync('git', ['config', 'user.name', 'Test'], { cwd: dir });
   execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: dir });
+  execFileSync('git', ['config', 'commit.gpgsign', 'false'], { cwd: dir });
   fs.writeFileSync(path.join(dir, 'main.tex'), '\\documentclass{article}\n\\begin{document}\nHello\n\\end{document}\n');
   fs.writeFileSync(path.join(dir, '.gitignore'), 'ignored-dir/\n*.log\n');
   execFileSync('git', ['add', '--all'], { cwd: dir });
@@ -130,6 +139,32 @@ test('project files support streaming multipart uploads (single, folder, large, 
     assert.equal(badDirRes.status, 400);
     assert.equal(fs.existsSync(path.join(f.repo, '.git/a.txt')), false);
 
+    // Multipart text fields are rejected (fields: 0), while streaming file uploads above the JSON limit succeed.
+    const fieldOnly = new FormData();
+    fieldOnly.append('dir', 'figures');
+    const fieldOnlyRes = await fetch(`${f.url}/api/projects/paper/files/upload`, { method: 'POST', headers: f.headers, body: fieldOnly });
+    assert.equal(fieldOnlyRes.status, 413);
+
+    const mixedForm = new FormData();
+    mixedForm.append('note', 'unexpected text field');
+    mixedForm.append('file', new Blob(['x']), 'mixed.txt');
+    const mixedRes = await fetch(`${f.url}/api/projects/paper/files/upload`, { method: 'POST', headers: f.headers, body: mixedForm });
+    assert.equal(mixedRes.status, 413);
+    fs.rmSync(path.join(f.repo, 'mixed.txt'), { force: true });
+
+    const badDotDir = new FormData();
+    badDotDir.append('file', new Blob(['x']), 'a.txt');
+    const badDotDirRes = await fetch(`${f.url}/api/projects/paper/files/upload?dir=.git.`, { method: 'POST', headers: f.headers, body: badDotDir });
+    assert.equal(badDotDirRes.status, 400);
+    assert.match(((await badDotDirRes.json()) as { error?: string }).error || '', /\.git/);
+    assert.equal(fs.existsSync(path.join(f.repo, '.git/a.txt')), false);
+
+    const badDotFile = new FormData();
+    badDotFile.append('file', new Blob(['[core]\n\tfsmonitor = evil\n']), '.git./config');
+    const badDotFileRes = await fetch(`${f.url}/api/projects/paper/files/upload`, { method: 'POST', headers: f.headers, body: badDotFile });
+    assert.equal(badDotFileRes.status, 400);
+    assert.match(((await badDotFileRes.json()) as { error?: string }).error || '', /\.git/);
+
     // Missing CSRF token is still rejected on mutating upload requests.
     const noCsrf = new FormData();
     noCsrf.append('file', new Blob(['x']), 'x.txt');
@@ -229,6 +264,16 @@ test('project files support folder creation, rename, delete, raw preview/downloa
       fs.unlinkSync(path.join(f.repo, 'notes.tex'));
     }
 
+    // Oversized JSON payloads (> 4 MiB global bodyLimit) are rejected on standard routes with 413.
+    const oversized = JSON.stringify({ path: 'a'.repeat(5 * 1024 * 1024) });
+    const tooLargeFolder = await f.app.inject({
+      method: 'POST',
+      url: '/api/projects/paper/files/folder',
+      headers: { host: new URL(f.url).host, ...json },
+      payload: oversized,
+    });
+    assert.equal(tooLargeFolder.statusCode, 413);
+
     // Non-local reveal (e.g. forwarded by Tailscale) returns unavailable instead of executing an OS opener.
     const remoteReveal = await f.app.inject({
       method: 'POST',
@@ -239,4 +284,132 @@ test('project files support folder creation, rename, delete, raw preview/downloa
     assert.equal(remoteReveal.statusCode, 200);
     assert.deepEqual(remoteReveal.json(), { unavailable: true });
   } finally { await f.close(); }
+});
+
+async function* uploadParts(items: Array<{ filename: string; content: string }>) {
+  for (const item of items) {
+    yield { filename: item.filename, file: Readable.from([Buffer.from(item.content)]) };
+  }
+}
+
+test('repository file guards block .git trailing-dot/space aliases, Windows trailing chars, and resolved .git leaves', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'papilot-repo-git-guard-'));
+  const repo = path.join(dir, 'paper');
+  fs.mkdirSync(repo, { recursive: true });
+  gitRepo(repo);
+  const originalConfig = fs.readFileSync(path.join(repo, '.git/config'), 'utf8');
+  try {
+    // Valid filenames continue to work under both POSIX and Windows rules.
+    for (const valid of ['.gitignore', '.github/workflows/ci.yml', 'foo.tex', 'figures/plot.pdf']) {
+      assert.equal(safeProjectPath(repo, valid).rel, valid);
+      assert.equal(safeProjectPath(repo, valid, { windows: true }).rel, valid);
+    }
+
+    // Trailing dots and spaces on `.git` are rejected on every platform and option mode.
+    for (const bad of ['.git.', '.git ', '.git..', '.git . ', '.GIT.', '.git../config', 'sub/.git./file', 'sub/.git /file']) {
+      assert.throws(() => safeProjectPath(repo, bad), /\.git/, `expected safeProjectPath to reject ${JSON.stringify(bad)}`);
+      assert.throws(() => safeProjectPath(repo, bad, { leafEntry: true }), /\.git/, `expected leafEntry safeProjectPath to reject ${JSON.stringify(bad)}`);
+      assert.throws(() => safeProjectPath(repo, bad, { allowSymlink: true }), /\.git/, `expected allowSymlink safeProjectPath to reject ${JSON.stringify(bad)}`);
+    }
+
+    // Windows mode also rejects any segment ending in a dot or space that Win32 silently strips.
+    for (const badWin of ['foo.', 'foo ', 'sub/bar./file.tex', 'sub\\bar ', '.. ', '...']) {
+      assert.throws(() => safeProjectPath(repo, badWin, { windows: true }), /valid file path/, `expected windows mode to reject ${JSON.stringify(badWin)}`);
+    }
+    assert.throws(() => safeProjectPath(repo, '.git.\\config', { windows: true }), /\.git/);
+
+    // Mutating and read helpers all reject `.git.` and `.git `.
+    await assert.rejects(() => deleteRepositoryEntry(repo, '.git.'), /\.git/);
+    await assert.rejects(() => deleteRepositoryEntry(repo, '.git '), /\.git/);
+    await assert.rejects(() => renameRepositoryEntry(repo, '.git.', 'moved-git'), /\.git/);
+    await assert.rejects(() => renameRepositoryEntry(repo, '.git ', 'moved-git'), /\.git/);
+    await assert.rejects(() => renameRepositoryEntry(repo, 'main.tex', '.git.'), /\.git/);
+    await assert.rejects(() => renameRepositoryEntry(repo, 'main.tex', '.git./config'), /\.git/);
+    await assert.rejects(() => createRepositoryFolder(repo, '.git.'), /\.git/);
+    await assert.rejects(() => createRepositoryFolder(repo, '.git./sub'), /\.git/);
+    assert.throws(() => readRepositoryRawFile(repo, '.git./config'), /\.git/);
+
+    // Uploads must reject `.git.` / `.git ` rather than slipping through or being silently skipped.
+    await assert.rejects(() => uploadRepositoryFiles(repo, uploadParts([{ filename: 'a.txt', content: 'x' }]), '.git.'), /\.git/);
+    await assert.rejects(() => uploadRepositoryFiles(repo, uploadParts([{ filename: 'a.txt', content: 'x' }]), '.git '), /\.git/);
+    await assert.rejects(() => uploadRepositoryFiles(repo, uploadParts([{ filename: '.git./config', content: 'pwn' }])), /\.git/);
+    await assert.rejects(() => uploadRepositoryFiles(repo, uploadParts([{ filename: '.git /config', content: 'pwn' }])), /\.git/);
+    await assert.rejects(() => uploadRepositoryFiles(repo, uploadParts([
+      { filename: 'ok.txt', content: 'ok' },
+      { filename: '.git./config', content: 'pwn' },
+    ])), /\.git/);
+    await assert.rejects(() => uploadRepositoryFiles(repo, uploadParts([{ filename: 'sub/.git./file', content: 'pwn' }])), /\.git/);
+
+    // Non-symlink leaves reached via a symlink/junction to `.git` are still rejected by leafEntry and allowSymlink,
+    // while deleting the link entry itself only removes the link and keeps `.git` intact.
+    const gitLink = path.join(repo, 'git-link');
+    fs.symlinkSync(path.join(repo, '.git'), gitLink, process.platform === 'win32' ? 'junction' : 'dir');
+    assert.throws(() => safeProjectPath(repo, 'git-link/config'), /\.git/);
+    assert.throws(() => safeProjectPath(repo, 'git-link/config', { leafEntry: true }), /\.git/);
+    assert.throws(() => safeProjectPath(repo, 'git-link/config', { allowSymlink: true }), /\.git/);
+    assert.throws(() => readRepositoryRawFile(repo, 'git-link/config'), /\.git/);
+    await assert.rejects(() => deleteRepositoryEntry(repo, 'git-link/config'), /\.git/);
+    await assert.rejects(() => renameRepositoryEntry(repo, 'git-link/config', 'stolen-config'), /\.git/);
+    await assert.rejects(() => renameRepositoryEntry(repo, 'main.tex', 'git-link/new-hook'), /\.git/);
+    assert.equal(await deleteRepositoryEntry(repo, 'git-link'), 'git-link');
+    assert.equal(fs.existsSync(gitLink), false);
+
+    // Non-directory intermediate path returns 404 rather than leaking ENOTDIR from lstatSync.
+    await assert.rejects(() => deleteRepositoryEntry(repo, 'main.tex/nonexistent'), (err: unknown) => (err as { statusCode?: number }).statusCode === 404);
+
+    assert.equal(fs.existsSync(path.join(repo, '.git')), true);
+    assert.equal(fs.readFileSync(path.join(repo, '.git/config'), 'utf8'), originalConfig);
+    assert.equal(fs.existsSync(path.join(repo, 'main.tex')), true);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
+});
+
+test('Windows .git guard blocks trailing-dot/space aliases and 8.3 short names on NTFS', { skip: process.platform !== 'win32' }, async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'papilot-win-git-guard-'));
+  const repo = path.join(dir, 'paper');
+  fs.mkdirSync(repo, { recursive: true });
+  gitRepo(repo);
+  const originalConfig = fs.readFileSync(path.join(repo, '.git', 'config'), 'utf8');
+  try {
+    // Trailing dot/space aliases cannot delete, rename, create under, or overwrite `.git`.
+    for (const alias of ['.git.', '.git ', '.git..']) {
+      await assert.rejects(() => deleteRepositoryEntry(repo, alias), /\.git/);
+      await assert.rejects(() => renameRepositoryEntry(repo, alias, 'moved-git'), /\.git/);
+      await assert.rejects(() => renameRepositoryEntry(repo, 'main.tex', alias), /\.git/);
+      await assert.rejects(() => createRepositoryFolder(repo, `${alias}/sub`), /\.git/);
+      await assert.rejects(() => uploadRepositoryFiles(repo, uploadParts([{ filename: 'a.txt', content: 'x' }]), alias), /\.git/);
+      await assert.rejects(() => uploadRepositoryFiles(repo, uploadParts([{ filename: `${alias}/config`, content: 'pwn' }])), /\.git/);
+    }
+    await assert.rejects(() => createRepositoryFolder(repo, 'folder.'), /valid file path/);
+    await assert.rejects(() => createRepositoryFolder(repo, 'folder '), /valid file path/);
+
+    // When the volume assigns an 8.3 short name (e.g. GIT~1) to `.git`, native realPath expansion blocks it everywhere.
+    let shortName = '';
+    try {
+      shortName = execFileSync(
+        'powershell.exe',
+        ['-NoProfile', '-NonInteractive', '-Command', '(New-Object -ComObject Scripting.FileSystemObject).GetFolder($env:PAPILOT_GIT_DIR).ShortName'],
+        { cwd: repo, env: { ...process.env, PAPILOT_GIT_DIR: path.join(repo, '.git') }, encoding: 'utf8' },
+      ).trim();
+    } catch { shortName = ''; }
+    if (shortName && shortName.toLowerCase() !== '.git' && fs.existsSync(path.join(repo, shortName))) {
+      assert.throws(() => safeProjectPath(repo, shortName), /\.git/);
+      assert.throws(() => safeProjectPath(repo, `${shortName}/config`), /\.git/);
+      assert.throws(() => safeProjectPath(repo, shortName, { leafEntry: true }), /\.git/);
+      assert.throws(() => safeProjectPath(repo, `${shortName}/config`, { allowSymlink: true }), /\.git/);
+      assert.throws(() => readRepositoryRawFile(repo, `${shortName}/config`), /\.git/);
+      await assert.rejects(() => deleteRepositoryEntry(repo, shortName), /\.git/);
+      await assert.rejects(() => renameRepositoryEntry(repo, shortName, 'moved-git'), /\.git/);
+      await assert.rejects(() => renameRepositoryEntry(repo, 'main.tex', `${shortName}/hooks/pre-commit`), /\.git/);
+      await assert.rejects(() => createRepositoryFolder(repo, `${shortName}/sub`), /\.git/);
+      await assert.rejects(() => uploadRepositoryFiles(repo, uploadParts([{ filename: 'a.txt', content: 'x' }]), shortName), /\.git/);
+      await assert.rejects(() => uploadRepositoryFiles(repo, uploadParts([{ filename: `${shortName}/config`, content: 'pwn' }])), /\.git/);
+    }
+
+    assert.equal(fs.existsSync(path.join(repo, '.git')), true);
+    assert.equal(fs.readFileSync(path.join(repo, '.git', 'config'), 'utf8'), originalConfig);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
 });

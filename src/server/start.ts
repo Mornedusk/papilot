@@ -7,6 +7,8 @@ import { createRequire } from 'node:module';
 import { ROOT, DATA, PORT, PUBLIC_ORIGIN, OWNER, VERSION } from './paths.ts';
 import { buildApp, gitQueue } from './app.ts';
 import { readHostChromeConfig } from './host-chrome.ts';
+import { readConnectPublicConfig, readEnvWithFiles } from './connect/config.ts';
+import { ConnectService } from './connect/service.ts';
 import { Updates, type DesktopInstallerAsset, type DesktopInstallerBridge } from './updates.ts';
 import { readJson } from '../../bin/installation.mjs';
 import { DESKTOP_ASSET_SUFFIXES, UpdateCanceledError, type DesktopAssetKey } from '../../bin/update-download.mjs';
@@ -130,7 +132,18 @@ let sshLastRequest = Date.now();
 let sshLastRelay = 0;
 const localListener = { kind: 'local' as const, port: PORT, publicOrigin: PUBLIC_ORIGIN, owner: OWNER,
   ...(sshToken ? { ssh: { token: sshToken, touched: (heartbeat: boolean) => { sshLastRequest = Date.now(); if (heartbeat) sshLastRelay = sshLastRequest; } } } : {}) };
-const app = await buildApp({ ...shared, listener: localListener });
+const connectEnv = readEnvWithFiles(ROOT, process.env);
+const connect = !sshToken && !hostChrome && !singlePaperPath
+  ? new ConnectService({
+    dataDir: DATA,
+    version: VERSION,
+    label: connectEnv.PAPILOT_CONNECT_LABEL,
+    env: connectEnv,
+    config: readConnectPublicConfig(connectEnv),
+    getLocalOrigin: () => `http://127.0.0.1:${localListener.port}`,
+  })
+  : undefined;
+const app = await buildApp({ ...shared, ...(connect ? { connect } : {}), listener: localListener });
 const busy = () => workspace.busyForUpdate || manuscripts.busyForUpdate || changes.busyForUpdate || shared.serialGit.busy;
 if (sshToken) {
   app.post('/api/ssh/replace', { config: { csrf: false } }, (request, reply) => {
@@ -164,6 +177,7 @@ console.log(`Papilot is running at ${localUrl}${PUBLIC_ORIGIN ? `\nRemote: ${PUB
 if (!process.env.PAPILOT_UPDATE_PROBE) {
   if (fastStart) void manuscripts.warm().catch(() => undefined);
   void workspace.connect();
+  if (connect) void connect.startOnBoot().catch(() => undefined);
   updates.start();
 }
 resumeTasks(store, workspace);
@@ -173,8 +187,9 @@ else sshLockLost.signal.addEventListener('abort', shutdown, { once: true });
 function shutdown() {
   if (shuttingDown) return; shuttingDown = true; updates.close();
   const agentsClosed = workspace.close();
+  const connectClosed = connect ? connect.close() : Promise.resolve();
   void manuscripts.stop().catch(() => undefined);
-  void Promise.allSettled([agentsClosed, app.close()]).then(() => {
+  void Promise.allSettled([agentsClosed, connectClosed, app.close()]).then(() => {
     store.close();
     if (sshDescriptor) {
       // A replacement may already have published its own descriptor after a lost lease.
