@@ -102,6 +102,8 @@ export interface Round {
     date?: { SOURCE_DATE_EPOCH: string; FORCE_SOURCE_DATE?: string };
     renderer?: string;
     buildSettings?: string;
+    /** Local generated figures frozen together for both sides of this round. */
+    buildInputs?: string;
     /** Whether the round lists indirect changes; absent in older rounds,
      * which did. */
     indirect?: boolean;
@@ -543,6 +545,8 @@ export interface RoundDetail extends Omit<RenderedRound, "units"> {
   build?: { key: string; targets: string[] };
   /** Seed (when present), baseline and revised build keys. */
   builds?: string[];
+  /** Frozen compiler inputs used for this round's cached builds and variants. */
+  buildInputs?: string;
   /** While that PDF compiles, a host may show each TeX pass of it: this URL
    * answers `?after=N` with `{ pass }`, a later pass whose PDF is `pdf?pass=`
    * that number, `{ pass: null }` once `pdf` is complete, or `{}` to ask
