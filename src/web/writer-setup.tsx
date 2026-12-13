@@ -137,7 +137,7 @@ export function WriterSetup({ writer, online, runtime }: {
       {selectedProvider && selectedProvider.kind !== 'gateway' && selectedEditor}
     </section>}
     {error && selectedProvider?.kind !== 'custom' && <p className="runtime-agent-error writer-error" role="alert">{errorText(error)}</p>}
-    {!auth.gatewayOnly && <details className="writer-storage-note"><summary><Icon name="info" size={13}/>{t('Installation & setup')}<Icon name="chevronDown" size={13}/></summary><p>{t('Claude works with an Anthropic API key only. Papilot keeps these credentials in its own data folder, separate from any Pi installation.')}</p></details>}
+    {!auth.gatewayOnly && <details className="writer-storage-note"><summary><Icon name="info" size={13}/>{t('Installation & setup')}<Icon name="chevronDown" size={13}/></summary><p>{t('Claude works with an Anthropic API key only. Papilot keeps these credentials in its own data folder.')}</p></details>}
   </section>;
 }
 

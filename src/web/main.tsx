@@ -827,12 +827,17 @@ function TaskNotes({ notes, currentKey, actions, onShow, controller, cards }: { 
   </section>;
 }
 
+// A new publication may still have the previous round's job until its
+// first poll. Never display that job's progress, elapsed time, or queued state.
+function activeReviewJob(task: Task) {
+  const job = task.review?.job;
+  return job && ['queued', 'running'].includes(job.status)
+    && (!task.pendingBuild || task.pendingBuild.job === job.id) ? job : null;
+}
+
 function PendingComparison({ task, busy, onBuild, markdown = false }: { task: Task; busy: boolean; onBuild: () => void; markdown?: boolean }) {
   const answered = noManuscriptChanges(task);
-  // A new publication may still have the previous round's job until its
-  // first poll. Never display that job's progress or elapsed time.
-  const job = task.review?.job && ['queued', 'running'].includes(task.review.job.status)
-    && (!task.pendingBuild || task.pendingBuild.job === task.review.job.id) ? task.review.job : null;
+  const job = activeReviewJob(task);
   let title = answered ? t('No document changes') : markdown ? t('Changes') : t('PDF comparison');
   let detail = answered ? t('This task did not change the document. Read the answer in the chat.') : markdown ? '' : t('Only document changes need a PDF comparison. Answers to questions are in the chat.');
   if (task.status === 'building') {
@@ -2723,7 +2728,10 @@ function App() {
     ...sourceTab(manuscriptSource, SOURCE),
     ...task ? sourceTab(taskSource, TASK_SOURCE, taskSource.tab ? `${taskSource.tab.file} · ${task.title}` : undefined) : [],
     ...openChats.map(item => ({ id: chatTab(item.id), label: item.title, title: item.title, icon: 'chat', onClose: () => panels.close(chatTab(item.id)), 
-      badge: requestsByTask.has(item.id) ? <i className="attention-dot" aria-label={t('Needs your reply')}/> : ACTIVE.includes(item.status) ? <span className="panel-tab-working" aria-label={t('Running')}/> : undefined,
+      badge: requestsByTask.has(item.id) || item.status === 'waiting_input' ? <i className="attention-dot" role="img" aria-label={t('Needs your reply')}/>
+        : item.status === 'queued' || (item.status === 'building' && activeReviewJob(item)?.status === 'queued') ? <span className="panel-tab-queued" role="img" aria-label={t('Queued')}/>
+        : item.status === 'running' || item.status === 'preparing' || item.status === 'building' ? <span className="panel-tab-working" role="img" aria-label={t('Running')}/>
+        : undefined,
       content: chatContent(item) })),
   ] : [];
   // Beside the page's own tools: hiding the panels, and bringing their
@@ -2858,7 +2866,7 @@ function App() {
           middle={task ? <section id="review-panel" className="review-panel" aria-label={t('PDF review')}>
           {!mobile && !chatOnly && task.status === 'deleting' && <div className="review-placeholder-toolbar">{sidebarToggle}{manuscriptShortcut}<div className="panel-tools">{taskStateActions}{panelControls}</div></div>}
           {(task.review?.state === 'build_failed' || task.status === 'failed' && task.review?.job?.status === 'failed') && <div className="review-build-error" role="status"><Icon name="alert" size={15}/><span>{t('Could not generate the PDF comparison.')}</span><button className="button secondary compact" disabled={taskActionBusy} onClick={() => void action('/tasks/' + task.id + '/publish')}>{t('Retry build')}</button></div>}
-          {task.status === 'deleting' ? <div className="review-placeholder"><div className="placeholder-icon"><Icon name="trash" size={22}/></div><h2>{t('Deletion is in progress')}</h2><p>{t('This task is reserved until its worktree cleanup is confirmed. Use Retry deletion if the connection was interrupted.')}</p></div> : !task.preparation && task.mode === 'review' ? <AiReviewView key={task.id} task={task} api={api} onCopied={() => void loadManuscript(task.projectId)} lead={!mobile && !chatOnly && (sidebarToggle || manuscriptShortcut) ? <>{sidebarToggle}{manuscriptShortcut}</> : null} tools={!mobile ? <>{taskStateActions}{panelControls}</> : null}/> : <TaskDocument key={task.id} projectId={task.projectId} manuscript={manuscriptData.data} placeholder={task.preparation ? <PreparingTask task={task}/> : <PendingComparison task={task} busy={taskActionBusy} markdown={isMarkdownDoc} onBuild={() => void action('/tasks/' + task.id + '/publish')}/>} task={task} sources={taskReview} onOpenSource={openTaskSource} onRetryComparison={isPlayground ? undefined : () => void action('/tasks/' + task.id + '/publish')} retryBusy={comparisonRetryBusy} onChanges={next => setTaskChanges(current => JSON.stringify(current) === JSON.stringify(next) ? current : next)} onCurrentChange={change => { if (taskSource.editing && inFront(TASK_SOURCE)) void taskSource.follow(change, () => undefined); }} onDecided={() => void refresh(true)} lead={!mobile && !chatOnly && (sidebarToggle || manuscriptShortcut) ? <>{sidebarToggle}{manuscriptShortcut}</> : null} tools={<>{reviewTools}{!mobile && taskStateActions}{panelControls}</>} completion={chatOnly ? null : completion} onComment={() => { showChat(); }}/>}
+          {task.status === 'deleting' ? <div className="review-placeholder"><div className="placeholder-icon"><Icon name="trash" size={22}/></div><h2>{t('Deletion is in progress')}</h2><p>{t('This task is reserved until cleanup is confirmed. Use Retry deletion if the connection was interrupted.')}</p></div> : !task.preparation && task.mode === 'review' ? <AiReviewView key={task.id} task={task} api={api} onCopied={() => void loadManuscript(task.projectId)} lead={!mobile && !chatOnly && (sidebarToggle || manuscriptShortcut) ? <>{sidebarToggle}{manuscriptShortcut}</> : null} tools={!mobile ? <>{taskStateActions}{panelControls}</> : null}/> : <TaskDocument key={task.id} projectId={task.projectId} manuscript={manuscriptData.data} placeholder={task.preparation ? <PreparingTask task={task}/> : <PendingComparison task={task} busy={taskActionBusy} markdown={isMarkdownDoc} onBuild={() => void action('/tasks/' + task.id + '/publish')}/>} task={task} sources={taskReview} onOpenSource={openTaskSource} onRetryComparison={isPlayground ? undefined : () => void action('/tasks/' + task.id + '/publish')} retryBusy={comparisonRetryBusy} onChanges={next => setTaskChanges(current => JSON.stringify(current) === JSON.stringify(next) ? current : next)} onCurrentChange={change => { if (taskSource.editing && inFront(TASK_SOURCE)) void taskSource.follow(change, () => undefined); }} onDecided={() => void refresh(true)} lead={!mobile && !chatOnly && (sidebarToggle || manuscriptShortcut) ? <>{sidebarToggle}{manuscriptShortcut}</> : null} tools={<>{reviewTools}{!mobile && taskStateActions}{panelControls}</>} completion={chatOnly ? null : completion} onComment={() => { showChat(); }}/>}
         </section> : <ManuscriptView evidenceActions={evidenceActions} evidenceFocus={evidenceFocus} onEvidenceShown={() => setEvidenceFocus(null)} showsChecks={Boolean(state?.tasks.some(item => item.projectId === project.id && item.mode === 'citations' && item.citationCheck?.show))} onOpenTask={id => void switchWorkspace(id, true)} returnedPlace={returnedPlace} onPlaceShown={id => setReturnedPlace(current => id === current ? '' : current)} notesRequest={libraryRequest} key={project.id + project.path} navigationGuard={manuscriptNavigationGuard} navigation={!mobile ? sidebarToggle : null} project={project} data={shownManuscript} error={manuscriptData.error} setView={setManuscriptView} region={region} setRegion={setRegion} active={activeNote} setActive={setActiveNote} actions={noteActions} tools={!mobile ? manuscriptTools : null} share={!mobile ? manuscriptShare : null} panelControls={panelControls} onFixProblems={fixProblems} diagnoseBuild={isPlayground || !diagnosisAgent ? undefined : failureId => api<BuildRepairResult>(`/projects/${project.id}/manuscript/repair`, { failureId, agent: diagnosisAgent.agent, model: diagnosisAgent.model })} onGit={status => updateGit(project.id, status)} writer={commitWriter} reportError={reportError} pdf={manuscriptPdf} docView={manuscriptDoc} source={manuscriptSource} problems={manuscriptProblems} review={manuscriptReview} modeRef={manuscriptMode} showPanel={showManuscriptPanel}/>}
           show={mobile ? task ? taskChat : manuscriptView === 'source' ? SOURCE : NEW_TASK : undefined}
           className={(task ? 'task-view' : 'manuscript') + (mobile ? (task ? taskTab === 'conversation' : manuscriptView !== 'pdf') ? ' show-panel' : ' show-middle' : '')}

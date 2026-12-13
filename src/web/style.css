@@ -449,7 +449,7 @@ body.moving-panel{-webkit-user-select:none;user-select:none}
   .panel-tab .tab-label{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
   .panel-tab:is(:has(>.panel-tab-close),*)>[role=tab]{justify-content:center;padding-inline:6px}
   .panel-tab .panel-tab-close{margin-right:2px}
-  .panel-tab>[role=tab]>:is(.attention-dot,.panel-tab-working){align-self:flex-start;margin:6px 0 0 -10px;box-shadow:0 0 0 2px var(--bg)}
+  .panel-tab>[role=tab]>:is(.attention-dot,.panel-tab-working,.panel-tab-queued){align-self:flex-start;margin:6px 0 0 -10px;box-shadow:0 0 0 2px var(--bg)}
   .panel-tab>[role=tab]>.count{align-self:flex-start;margin:2px 0 0 -10px;box-shadow:0 0 0 2px var(--bg)}
 }
 /* New task: an icon ahead of the others, named by its tooltip, which
@@ -459,8 +459,19 @@ body.moving-panel{-webkit-user-select:none;user-select:none}
 .panel-tab[data-pinned]>[role=tab]{flex:none}
 /* The notes added to the task: a count badge, so it doesn't read as part of the name. */
 .panel-tab .count{display:inline-flex;align-items:center;justify-content:center;flex-shrink:0;min-width:16px;height:16px;padding:0 4px;border-radius:8px;background:var(--bg-active);color:var(--text-2);font-size:10px;font-weight:600;line-height:1}
-.panel-tab .attention-dot{flex-shrink:0}
-.panel-tab-working{width:6px;height:6px;flex-shrink:0;border-radius:50%;background:var(--accent);animation:pulse 1.4s ease-in-out infinite}
+.panel-tab .attention-dot{width:6px;height:6px;flex-shrink:0;border-radius:1px;transform:rotate(45deg);box-shadow:none}
+.panel-tab-working,.panel-tab-queued{width:6px;height:6px;flex-shrink:0;border-radius:50%;background:var(--accent)}
+.panel-tab-queued{width:7px;height:7px;background:var(--bg);border:1.5px solid var(--amber-text)}
+@media(prefers-reduced-motion:no-preference){.panel-tab-working{animation:pulse 1.4s ease-in-out infinite}}
+@media(forced-colors:active){
+  .attention-dot{border:3.5px solid LinkText;border-radius:1px;transform:rotate(45deg);background:LinkText;box-shadow:none}
+  .panel-tab .attention-dot{border-width:3px}
+  .panel-tab-working{border:3px solid Highlight;background:Highlight}
+  .panel-tab-queued{border:1.5px solid CanvasText;background:Canvas}
+  @container panel-tab (max-width:56px){
+    .panel-tab>[role=tab]>:is(.attention-dot,.panel-tab-working,.panel-tab-queued){outline:1.5px solid Canvas}
+  }
+}
 .panel-tab-close,.panel-tab-action{position:relative;display:grid;place-items:center;flex-shrink:0;width:20px;height:20px;margin-right:4px;border-radius:var(--r-sm);color:var(--text-3)}
 .panel-tab-action{margin-right:0}
 .panel-tab-close:hover,.panel-tab-close:focus-visible,.panel-tab-action:hover,.panel-tab-action:focus-visible{background:var(--bg-muted);color:var(--text)}
@@ -538,7 +549,7 @@ body.moving-panel{-webkit-user-select:none;user-select:none}
 .dock-handle{display:flex;flex:none}
 .dock-button{width:28px;height:28px;color:var(--text-3);cursor:grab;touch-action:none;-webkit-user-select:none;user-select:none}
 .dock-button:hover,.dock-button[aria-expanded=true]{color:var(--text)}
-@media(prefers-reduced-motion:reduce){.dock-preview{transition:none}.panel-tab-working{animation:none}}
+@media(prefers-reduced-motion:reduce){.dock-preview{transition:none}}
 
 /* Chat */
 .activity-panel{background:var(--bg);border-left:1px solid var(--line);min-width:0;display:flex;flex-direction:column;min-height:0}
@@ -640,7 +651,7 @@ button.collab-note-pill.is-linked:focus-visible{outline:2px solid var(--accent);
 .collab-dispatch-lane[data-tone="layout"]{color:var(--accent);background:var(--accent-soft)}
 .collab-dispatch-lane[data-tone="answer"]{color:var(--text-2);background:var(--bg-muted)}
 .collab-dispatch-agents{display:flex;align-items:center;flex-wrap:wrap;gap:5px 6px;min-width:0}
-.collab-dispatch-race{display:inline-flex;align-items:center;padding:1px 6px;border-radius:999px;font-size:10px;font-weight:600;letter-spacing:.02em;text-transform:uppercase;color:var(--purple);background:color-mix(in srgb,var(--purple) 12%,transparent);border:1px solid color-mix(in srgb,var(--purple) 26%,transparent)}
+.collab-dispatch-race{display:inline-flex;align-items:center;padding:1px 7px;border-radius:999px;font-size:11px;font-weight:500;color:var(--purple);background:color-mix(in srgb,var(--purple) 11%,transparent)}
 .collab-agent-slot{display:inline-flex;align-items:center;gap:5px;min-width:0;max-width:100%}
 .collab-dispatch-vs,.collab-arrow{font-size:11px;color:var(--text-3);flex-shrink:0}
 .collab-dispatch-vs{font-style:italic}
@@ -666,7 +677,7 @@ button.collab-note-pill.is-linked:focus-visible{outline:2px solid var(--accent);
 .collab-dispatch-count{margin-left:auto;font-size:11px;font-variant-numeric:tabular-nums;color:var(--text-3)}
 .collab-dispatch-details>.tool-group-items{margin:0 11px 8px 16px;padding-left:10px}
 @media (prefers-reduced-motion:reduce){.collab-dispatch-details>summary>svg,.collab-note-pill{transition:none}}
-@media (forced-colors:active){.collab-dispatch-card,.collab-agent-chip,.collab-note-pill,.collab-router-pill,.collab-dispatch-race{border-color:CanvasText}}
+@media (forced-colors:active){.collab-dispatch-card,.collab-agent-chip,.collab-note-pill,.collab-router-pill{border-color:CanvasText}.collab-dispatch-race{outline:1px solid CanvasText}}
 .tool-group{margin:0 0 4px;color:var(--text-2);align-self:stretch;max-width:100%}
 .tool-group>summary{list-style:none;display:flex;align-items:center;gap:8px;min-height:24px;padding:3px 8px;margin:0 -8px;border-radius:var(--r);font-size:12px;cursor:pointer;transition:background-color .12s}
 .tool-group>summary::-webkit-details-marker{display:none}

@@ -13,7 +13,7 @@ export function agentSetup(id: AgentId) {
   };
   if (id === 'workbuddy') return {
     summary: t('No WorkBuddy ACP launcher is configured.'),
-    reason: t('Uses a configured WorkBuddy ACP launcher. Its login must be available to the launcher.'),
+    reason: t('Uses a configured WorkBuddy launcher. Its login must be available to the launcher.'),
     steps: [t('Set {variable} to a WorkBuddy ACP launcher, then restart Papilot.', { variable: 'PAPILOT_WORKBUDDY_BIN' })],
     existing: t('The browser and the Papilot server may run on different computers. Background services can also use a different PATH or user account from your terminal.'),
   };

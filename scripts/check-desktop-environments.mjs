@@ -16,7 +16,7 @@ const launch = () => electron.launch({ executablePath, env, chromiumSandbox: tru
 try {
   app = await launch();
   const chooser = await app.firstWindow();
-  await expect(chooser.locator('h1')).toHaveText(/A good home|为论文/);
+  await expect(chooser.locator('h1')).toHaveText(/Choose a workspace environment|选择工作环境/);
   await expect(chooser.locator('input[value=wsl]')).toBeChecked();
   await chooser.locator('input[value=wsl]').check();
   await expect(chooser.locator('#wsl')).toBeVisible();
@@ -49,7 +49,7 @@ try {
   await main.evaluate(() => window.papilotDesktop.openEnvironment());
   const settings = await popup;
   await expect(settings.locator('input[value=native]')).toBeChecked();
-  await expect(settings.locator('h1')).toHaveText(/A good home|为论文/);
+  await expect(settings.locator('h1')).toHaveText(/Choose a workspace environment|选择工作环境/);
   await settings.close();
   console.log('PASS: first-launch environment selection, saved native mode, settings entry and IPC isolation.');
 } finally { await app?.close(); fs.rmSync(data, { recursive: true, force: true }); }

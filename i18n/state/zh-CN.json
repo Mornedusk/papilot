@@ -2080,21 +2080,6 @@
     "textHash": "f7ea020d823294dcbde6a3403139c551913489ddc3511ff391078ddbcc5b63a4",
     "model": "gemini-4-argon-medium"
   },
-  "Uses CodeBuddy CLI and its saved login through ACP.": {
-    "revision": "5cea796d77cbef6ea05da62abd110fe4646be44000726eda6ba72fddc518db05",
-    "textHash": "52ee065df2e1dcbd3c477e8fa4e56265a3733d0d5893b84f8182694dba131156",
-    "model": "manual"
-  },
-  "Uses Qoder CLI and its saved login through ACP.": {
-    "revision": "beb28e165fc28ca824dae86c59a6c069c2b3e105a27c682a77ec876c9edde100",
-    "textHash": "7570f7dee1f5fe8b7ca8b2ba7b942ff0badf686cca71ff9a3bc8ff8529a76efe",
-    "model": "manual"
-  },
-  "Uses a configured WorkBuddy ACP launcher. Its login must be available to the launcher.": {
-    "revision": "92e8558aebff5eea871003b16e031f96a454b08ea6efb3861d2a17e2af77599e",
-    "textHash": "5afaea8ea62bc02ee4ef235065218b02fdd1fe13fded9a76c69391a9a47949ab",
-    "model": "manual"
-  },
   "Uses the local ZCode CLI and its configured default model.": {
     "revision": "87c37dbda1d236923dac7e59e81a565082a618fe18aafa63660222a233b4c04c",
     "textHash": "b9ef55ff4e1044fbc7acc7a1d57404e516fa2d11c1de6687140ba23decb69cf9",
