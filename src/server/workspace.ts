@@ -51,7 +51,7 @@ import { taskCaptionFrom, taskCaptionInstructions } from '../task-caption.ts';
 import { noteOptionsSummary, preparedNoteOptionsInstructions, readPreparedNoteOptions, savePreparedNoteOptions, prepareNoteComparisons } from './prepared-note-options.ts';
 import { notesInstructions, reviewNotesInstructions, summarizeNotes } from '../notes.ts';
 import { canonicalGroup, groupsWithoutInstructions, parseGroupInstructions, type GroupInstructions } from '../note-groups.ts';
-import { commitChanges, conflictMarkers, gitCommit, gitRemote, gitStatus, mergeConflicts, mergeInProgress, recentCommitSubjects } from './manuscript.ts';
+import { commitChanges, gitCommit, gitRemote, gitStatus, mergeConflicts, mergeInProgress, recentCommitSubjects } from './manuscript.ts';
 import { Memory, memoryDigest, memoryUpdate } from './memory.ts';
 import { MEMORY_EVIDENCE, MEMORY_LANGUAGE, MEMORY_LEARNING, MEMORY_SINCE, acceptedSuggestions, dismissedKey, evidenceHash, hasEvidence, learningPrompt, memoryLearningInstructions, taskEvidence, type EvidenceRecord, type MemoryEvidence } from './memory-learning.ts';
 import { AGENT_IDS, COLLABORATION_WORKERS, DEFAULT_COLLABORATION_CONFIG, defaultTaskPermissions, isAgentId, isCollaborationStrategy, isManualAgent, usesCodex, effectiveServiceTier, modelServiceTier, isTaskReviewNote, collaborationConfig, collaborationRoutes, type ChatgptProSettings, type CollaborationConfig, type CollaborationRole, type CollaborationRoute, type CollaborationRoutes, type CollaborationSettings, type CollaborationWorkerAgent, type PreparedNoteOptions } from '../shared.ts';
@@ -340,6 +340,26 @@ export class Workspace extends EventEmitter {
       this.runtimes[id].error = errorText(error); this.runtimes[id].connected = false; this.emit('change');
     });
   }
+  /** Refreshes runtime visibility and connects newly enabled agents after Settings Sync updates server preferences. */
+  syncPreferenceRuntimes() {
+    if (this.closing) return;
+    this.runtimes.collaboration.hidden = !this.collaborationEnabled;
+    this.runtimes.chatgpt.hidden = !this.chatgptProEnabled;
+    this.syncCollaborationRuntime();
+    this.emit('change');
+    if (!this.hasConnected) return;
+    const toStart: AgentId[] = [];
+    for (const id of this.allowedAgents ?? AGENTS) {
+      if (id === 'collaboration') {
+        if (this.collaborationEnabled && !this.agents.collaboration.ready) toStart.push(id);
+      } else if (id === 'chatgpt') {
+        if (this.chatgptProEnabled && !this.agents.chatgpt.ready) toStart.push(id);
+      } else if (!this.agentOff(id) && !this.agents[id].ready) {
+        toStart.push(id);
+      }
+    }
+    if (toStart.length) this.startTurnedOn(toStart);
+  }
   // Agents that are off but started for a task that continued, until they disconnect.
   private woken = new Set<AgentId>();
   private wake(id: AgentId) {
@@ -534,6 +554,7 @@ export class Workspace extends EventEmitter {
   private messages = new Map<string, Promise<{ message: string; agent: AgentId }>>();
   private titles = new Map<string, Promise<Task | null>>();
   private helperStops = new Set<() => void>();
+  private activeHelpers = new Map<AgentId, number>();
   /** The author's writing memory; tests point it at a temporary home. */
   memory = new Memory();
   // Tasks whose finished review is being learned from (true: look again
@@ -708,6 +729,7 @@ export class Workspace extends EventEmitter {
       ...this.runtimes[id],
       ...(this.agents[id].supportsReadOnlyTasks === false ? { supportsReadOnlyTasks: false } : {}),
       ...(this.agents[id].refresh || usesCodex(id) ? { canRefresh: true } : {}),
+      ...(id === 'collaboration' ? { hidden: !this.collaborationEnabled } : id === 'chatgpt' ? { hidden: !this.chatgptProEnabled } : {}),
       ...(off.includes(id) ? { hidden: true } : {}),
       ...(hidden[id] ? { hiddenModels: hidden[id] } : {}),
     }])) as Partial<Record<AgentId, RuntimeStatus>>;
@@ -723,7 +745,10 @@ export class Workspace extends EventEmitter {
       try { if (agent.preload && (!agent.detect || await agent.detect()) && !this.closing) await agent.preload(); } catch { /* Connecting reports it. */ }
     }));
   }
+  private hasConnected = false;
+  private agentConnects = new Map<AgentId, { promise: Promise<unknown>; refresh: boolean; wake: boolean }>();
   async connect(refresh = false) {
+    this.hasConnected = true;
     if (this.connecting) return this.connecting;
     this.woken.clear();
     const real = (this.allowedAgents ?? AGENTS).filter(id => id !== 'collaboration');
@@ -742,7 +767,27 @@ export class Workspace extends EventEmitter {
     this.schedule();
     if (strict && error) throw error instanceof Error ? error : new Error(errorText(error));
   }
-  private async connectAgent(id: AgentId, wake = false, refresh = false): Promise<unknown> {
+  private agentBusy(id: AgentId) {
+    if ((this.activeHelpers.get(id) || 0) > 0) return true;
+    for (const request of this.requests.values()) if (request.agent === id) return true;
+    for (const taskId of this.active.keys()) {
+      const task = this.store.findTask(taskId);
+      if (task && this.runAgentOf(task) === id) return true;
+    }
+    return false;
+  }
+  private connectAgent(id: AgentId, wake = false, refresh = false): Promise<unknown> {
+    const active = this.agentConnects.get(id);
+    if (active && (!refresh || active.refresh) && (!wake || active.wake)) return active.promise;
+    const entry: { promise: Promise<unknown>; refresh: boolean; wake: boolean } = { promise: Promise.resolve(), refresh, wake };
+    const run = (active ? active.promise.catch(() => undefined) : Promise.resolve())
+      .then(() => this.runConnectAgent(id, wake, refresh))
+      .finally(() => { if (this.agentConnects.get(id) === entry) this.agentConnects.delete(id); });
+    entry.promise = run;
+    this.agentConnects.set(id, entry);
+    return run;
+  }
+  private async runConnectAgent(id: AgentId, wake = false, refresh = false): Promise<unknown> {
     if (this.closing || !this.isAgentAllowed(id)) return;
     if (id === 'collaboration' && !this.collaborationEnabled && !this.store.tasks().some(task => task.agent === 'collaboration')) return;
     if (isManualAgent(id) && !this.chatgptProEnabled && !this.store.tasks().some(task => isManualAgent(task.agent))) return;
@@ -753,15 +798,29 @@ export class Workspace extends EventEmitter {
     runtime.installed = agent.ready || !agent.detect || await agent.detect();
     if (this.closing) return;
     if (!runtime.installed) { Object.assign(runtime, blankRuntime(), { installed: false, ...(id === 'collaboration' ? { hidden: !this.collaborationEnabled } : isManualAgent(id) ? { hidden: !this.chatgptProEnabled } : {}) }); return; }
-    // Codex reads its sign-in once, when it starts. Refreshing a signed-out
-    // Codex starts it again, so it uses the host's current sign-in, such as
-    // one renewed by `codex login` or by another Codex sharing it. Its turns
-    // in progress were failing without a sign-in; they can be resumed.
-    // close() does not announce the disconnect, so it is announced here: the
-    // tasks (see disconnected) and helper turns waiting on it settle now.
-    if (usesCodex(id) && agent.ready && runtime.connected && !runtime.authenticated) {
+    // Codex reads its sign-in and executable once, when it starts. Refreshing
+    // a signed-out Codex always restarts it so it uses the host's current
+    // sign-in (such as one renewed by `codex login` or another Codex). When
+    // Codex is idle, an explicit Refresh also restarts it so a newly installed
+    // or upgraded Codex CLI, wedged child, and updated model catalog take
+    // effect without restarting Papilot. Running turns and helpers are never
+    // interrupted.
+    const restartCodex = usesCodex(id) && agent.ready
+      && ((runtime.connected && !runtime.authenticated) || (refresh && !this.agentBusy(id)));
+    if (restartCodex) {
+      clearTimeout(this.usageTimers.get(id));
+      this.usageTimers.delete(id);
+      this.noViewPdf = false;
       agent.close();
-      agent.emit('disconnected', new Error('Codex restarted to load the current sign-in.'));
+      if (runtime.connected && !runtime.authenticated) {
+        // close() does not announce the disconnect, so it is announced here: the
+        // tasks (see disconnected) and helper turns waiting on it settle now.
+        agent.emit('disconnected', new Error('Codex restarted to load the current sign-in.'));
+      } else {
+        this.connectionEpochs.set(id, (this.connectionEpochs.get(id) || 0) + 1);
+        this.loaded.clear();
+        this.codexUsage.clear();
+      }
     }
     const wasHealthy = agent.ready && runtime.connected && runtime.authenticated;
     try {
@@ -2946,17 +3005,26 @@ ${['antigravity', 'zcode'].includes(runAgent) ? 'Use file tools for manuscript e
   }
   private async helperTurn(id: AgentId, options: { cwd: string; sandbox: 'read-only' | 'workspace-write'; instructions: string; prompt: string; model?: AgentModel; effort?: string | null; serviceTier?: string; timeout?: number; signal?: AbortSignal; onText?: (text: string) => void; what: string; projectId?: string; taskId?: string }) {
     const agent = this.agents[id], name = AGENT_NAMES[id], codex = usesCodex(id);
-    // Codex unloads the thread as soon as it is released, not a minute later.
-    const thread = await agent.request('thread/start', { cwd: options.cwd, approvalPolicy: 'never', sandbox: options.sandbox, ephemeral: true, config: { thread_unload_delay_secs: 0 }, developerInstructions: options.instructions, ...(options.model ? { model: options.model.id } : {}) }, options.timeout);
-    const threadId = thread.thread.id;
-    const resolvedModel: string | null = thread.model || options.model?.id || null;
-    if (codex) this.codexUsage.seedThread(threadId);
+    this.activeHelpers.set(id, (this.activeHelpers.get(id) || 0) + 1);
+    let threadId = '';
     try {
+      // Codex unloads the thread as soon as it is released, not a minute later.
+      const thread = await agent.request('thread/start', { cwd: options.cwd, approvalPolicy: 'never', sandbox: options.sandbox, ephemeral: true, config: { thread_unload_delay_secs: 0 }, developerInstructions: options.instructions, ...(options.model ? { model: options.model.id } : {}) }, options.timeout);
+      threadId = thread.thread.id;
+      const resolvedModel: string | null = thread.model || options.model?.id || null;
+      if (codex) this.codexUsage.seedThread(threadId);
       if (this.closing) throw new Error('The server is shutting down.');
       return await this.helperReply(id, agent, name, threadId, resolvedModel, options);
     } finally {
-      this.codexUsage.forgetThread(threadId);
-      await releaseThread(agent, threadId);
+      try {
+        if (threadId) {
+          this.codexUsage.forgetThread(threadId);
+          await releaseThread(agent, threadId);
+        }
+      } finally {
+        const remaining = (this.activeHelpers.get(id) || 1) - 1;
+        if (remaining > 0) this.activeHelpers.set(id, remaining); else this.activeHelpers.delete(id);
+      }
     }
   }
   private helperReply(id: AgentId, agent: AgentRuntime, name: string, threadId: string, resolvedModel: string | null, options: { cwd: string; prompt: string; effort?: string | null; serviceTier?: string; timeout?: number; signal?: AbortSignal; onText?: (text: string) => void; what: string; projectId?: string; taskId?: string }) {
@@ -3130,7 +3198,7 @@ ${['antigravity', 'zcode'].includes(runAgent) ? 'Use file tools for manuscript e
     ]);
     return { files: paths.map(path => ({ path, status: 'M', from: undefined })), patch, recent };
   }
-  async applyTask(taskId: string, keepCurrent = false, commit?: { message?: string; confirmation?: string }, mergeAgent?: HelperChoice) {
+  async applyTask(taskId: string, keepCurrent = false, commit?: { message?: string; confirmation?: string }, mergeAgent?: HelperChoice, sync?: () => void) {
     const task = this.store.task(taskId), project = this.store.project(task.projectId);
     if (task.mode === 'review') throw new Error('AI review has no manuscript changes to apply.');
     if (!task.deferred) throw new Error('Accepted changes are already in the manuscript.');
@@ -3140,6 +3208,7 @@ ${['antigravity', 'zcode'].includes(runAgent) ? 'Use file tools for manuscript e
     // Kept with the task, so a merge suggestion prepared after a restart uses it too.
     this.store.updateTask(taskId, { mergeAgent: mergeAgent ?? null });
     const result = await this.exclusiveCommit(project.id, async () => {
+      sync?.();
       const retry = Boolean(commit && commit.message === undefined);
       this.reviewWrites.add(taskId);
       try {
@@ -3148,7 +3217,7 @@ ${['antigravity', 'zcode'].includes(runAgent) ? 'Use file tools for manuscript e
         if (result.delivery) this.store.updateTask(taskId, { delivery: result.delivery, reconciliation: null });
         if (result.reconciliation) this.store.updateTask(taskId, { reconciliation: result.reconciliation });
         return { ...result, git: await gitStatus(project.path) };
-      } finally { await this.refresh(taskId); this.reviewWrites.delete(taskId); }
+      } finally { await this.refresh(taskId); this.reviewWrites.delete(taskId); sync?.(); }
     }).catch(async error => {
       // A lost response is not a failed application. refresh above checks the
       // engine's persisted result before we retry or start the suggestion.
@@ -3227,7 +3296,8 @@ ${['antigravity', 'zcode'].includes(runAgent) ? 'Use file tools for manuscript e
       'Resolve every conflict in those files, then reply with a short summary for the author: how you resolved each conflict, and any place where you had to choose one side.',
     ].join('\n\n');
     const summary = await this.oneOff(id, { cwd: project.path, sandbox: 'workspace-write', instructions: mergeInstructions, prompt, model, effort, serviceTier, timeout: 600000, what: 'resolve the conflicts', projectId });
-    return { summary: summary.trim(), remaining: files.filter(file => conflictMarkers(project.path, file)), agent: id, git: await gitStatus(project.path) };
+    const git = await gitStatus(project.path);
+    return { summary: summary.trim(), remaining: git.merging?.conflicts ?? [], agent: id, git };
   }
   /** True while Papilot writes this paper's working tree itself. */
   writingPaper(projectId: string) {

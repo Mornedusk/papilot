@@ -242,6 +242,13 @@ test("side by side shows both versions' whole pages, paired with a blank page, a
     await expect(page.locator(".paper .change").first()).toBeVisible();
     const toggle = page.getByRole("button", { name: "Side by side", exact: true });
     await expect(toggle).toHaveAttribute("aria-pressed", "false");
+    // Commenting on the whole change from its card quotes the words it prints.
+    await page.evaluate(() => window.addEventListener("papilot:review:comment", (event) => {
+      event.preventDefault(); (window as unknown as { commented: unknown }).commented = (event as CustomEvent).detail;
+    }, { once: true }));
+    await page.locator('.paper .change[data-stop="0"]').getByRole("button", { name: "Comment", exact: true }).click();
+    const stackedQuote = await page.evaluate(() => (window as unknown as { commented: { whole: { quote: string } } }).commented.whole.quote);
+    expect(stackedQuote).toContain("NEW wording");
     // A review that stays stacked never asks for the old version.
     await expect.poll(() => page.locator(".paper-page canvas").count()).toBeGreaterThan(0);
     expect(oldRequests).toBe(0);
@@ -274,6 +281,14 @@ test("side by side shows both versions' whole pages, paired with a blank page, a
     await bar.click();
     for (const name of ["Accept", "Reject", "Comment", "Copy reference", "Show LaTeX source"])
       await expect(decisions.getByRole("button", { name, exact: true })).toBeVisible();
+    // A host that takes the comment over finds no change card in this view,
+    // so the event names the whole change's place and text itself.
+    // It quotes the words the stacked card's crops print.
+    await page.evaluate(() => window.addEventListener("papilot:review:comment", (event) => {
+      event.preventDefault(); (window as unknown as { commented: unknown }).commented = (event as CustomEvent).detail;
+    }, { once: true }));
+    await decisions.getByRole("button", { name: "Comment", exact: true }).click();
+    expect(await page.evaluate(() => (window as unknown as { commented: unknown }).commented)).toMatchObject({ stop: 0, whole: { where: expect.stringMatching(/^After · /), quote: stackedQuote } });
     await page.screenshot({ path: ".cache/browser-compare-pages.png" });
     await bar.click();
     await expect(page.locator(".compare-mark.current")).toHaveCount(0);

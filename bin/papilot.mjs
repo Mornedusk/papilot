@@ -9,14 +9,21 @@ import { agentPath, findExecutable, spawnSyncCommand, WINDOWS } from './agent-pa
 import { npmCli } from './npm-cli.mjs';
 import { activeInstallation, managedInstall } from './installation.mjs';
 
-const usage = `Usage: papilot [doctor | demo | codex <args> | service install | service stop] [--port <number>] [--data <folder>]
+const usage = `Usage: papilot [doctor | demo | connect <cmd> | codex <args> | service <cmd>] [options]
 
   papilot                  Start Papilot at http://127.0.0.1:7274
+  papilot --headless       Start in headless server mode (PAPILOT_HEADLESS=1)
+  papilot connect login    Sign in via browser device flow and link for remote access
+  papilot connect status   Show Papilot Connect account, tunnel, and cloudflared status
   papilot doctor           Check the environment; use doctor --help for options
   papilot demo             Add the example paper, then start
   papilot codex login      Sign in to Codex with the Codex that Papilot uses
-  papilot service install  Run Papilot in the background after login (macOS)
+  papilot service install  Run Papilot in the background (macOS launchd / Linux systemd)
   papilot service stop     Stop the background service
+  papilot service restart  Restart the background service
+  papilot service status   Show background service status
+  papilot service logs     Show recent background service logs
+  --label <name>           Computer label for Papilot Connect (PAPILOT_CONNECT_LABEL)
   --port <number>          Listen on another local port (PAPILOT_PORT)
   --data <folder>          Keep state in another folder (PAPILOT_DATA, default ~/.papilot)
   --version                Print the version`;
@@ -29,18 +36,55 @@ async function main() {
   const doctor = args[0] === 'doctor';
   // Doctor parses its own options and must never reach the installation/startup path.
   if (doctor && (args.includes('--help') || args.includes('-h'))) return (await import('./doctor.mjs')).doctor(args.slice(1));
-  let demo = false, service = '', codexArgs = null;
+  let demo = false, service = '', codexArgs = null, connectArgs = null;
+  const serviceActions = ['install', 'stop', 'restart', 'status', 'logs'];
+  const readOption = (index, flag) => {
+    const raw = args[index];
+    if (raw === flag) {
+      const next = args[index + 1];
+      if (!next || next.startsWith('--') || next === '-h' || next === '-v') return { value: null, nextIndex: index };
+      return { value: next, nextIndex: index + 1 };
+    }
+    return { value: raw.slice(flag.length + 1), nextIndex: index };
+  };
   for (let i = 0; !doctor && i < args.length; i++) {
     const arg = args[i];
     if (arg === 'demo') demo = true;
     else if (arg === 'codex') { codexArgs = args.slice(i + 1); break; }
-    else if (arg === 'service' && ['install', 'stop'].includes(args[i + 1])) service = args[++i];
-    else if (arg === '--port') {
-      const port = Number(args[++i]);
-      if (!Number.isInteger(port) || port < 1 || port > 65535) { console.error('--port needs a number from 1 to 65535.'); process.exit(1); }
+    else if (arg === 'connect') { connectArgs = args.slice(i + 1); break; }
+    else if (arg === 'service') {
+      const sub = args[++i];
+      if (!sub || sub === '--help' || sub === '-h') {
+        console.log('Usage: papilot service <install | stop | restart | status | logs> [--port <number>] [--data <folder>]');
+        process.exit(0);
+      }
+      if (!serviceActions.includes(sub)) {
+        console.error(`Unknown service command: ${sub}\nUse install, stop, restart, status, or logs.`);
+        process.exit(1);
+      }
+      service = sub;
+    }
+    else if (arg === '--headless') process.env.PAPILOT_HEADLESS = '1';
+    else if (arg === '--label' || arg.startsWith('--label=')) {
+      const opt = readOption(i, '--label');
+      i = opt.nextIndex;
+      const trimmed = (opt.value || '').trim().slice(0, 64);
+      if (!trimmed) { console.error('--label needs a non-empty computer name.'); process.exit(1); }
+      process.env.PAPILOT_CONNECT_LABEL = trimmed;
+    }
+    else if (arg === '--port' || arg.startsWith('--port=')) {
+      const opt = readOption(i, '--port');
+      i = opt.nextIndex;
+      const port = Number(opt.value);
+      if (!opt.value || !Number.isInteger(port) || port < 1 || port > 65535) { console.error('--port needs a number from 1 to 65535.'); process.exit(1); }
       process.env.PAPILOT_PORT = String(port);
     }
-    else if (arg === '--data' && args[i + 1]) process.env.PAPILOT_DATA = path.resolve(args[++i]);
+    else if (arg === '--data' || arg.startsWith('--data=')) {
+      const opt = readOption(i, '--data');
+      i = opt.nextIndex;
+      if (!opt.value || !opt.value.trim()) { console.error('--data needs a folder path.'); process.exit(1); }
+      process.env.PAPILOT_DATA = path.resolve(opt.value);
+    }
     else if (arg === '--version' || arg === '-v') {
       console.log(installedPackage().version);
       process.exit(0);
@@ -53,7 +97,10 @@ async function main() {
 
   // Papilot needs Node 22.22+. When an older Node runs this command, use a newer
   // one from nvm or PATH, preferring LTS releases, without changing the default.
-  const parse = version => version.replace(/^v/, '').split('.').map(Number);
+  const parse = version => {
+    const match = String(version || '').match(/(\d+)\.(\d+)\.(\d+)/);
+    return match ? [Number(match[1]), Number(match[2]), Number(match[3])] : [NaN, NaN, NaN];
+  };
   const supported = version => { const [major, minor] = parse(version); return major > 22 || (major === 22 && minor >= 22); };
   if (!supported(process.versions.node)) {
     const versions = path.join(process.env.NVM_DIR || path.join(os.homedir(), '.nvm'), 'versions/node');
@@ -78,7 +125,6 @@ async function main() {
     await new Promise(() => child.on('exit', code => process.exit(code ?? 1)));
   }
   if (doctor) return (await import('./doctor.mjs')).doctor(args.slice(1));
-  const tex = !spawnSyncCommand('latexmk', ['-v'], { stdio: 'ignore' }).error;
 
   // Node 22 marks node:sqlite as experimental; that notice is noise for users.
   const emitWarning = process.emitWarning;
@@ -93,8 +139,13 @@ async function main() {
   function findCodex() {
     if (process.env.PAPILOT_CODEX_BIN) return process.env.PAPILOT_CODEX_BIN;
     const tested = pkg.devDependencies['@openai/codex'];
+    const minimum = parse(tested);
     const version = file => (spawnSyncCommand(file, ['--version'], { encoding: 'utf8' }).stdout || '').match(/\d+\.\d+\.\d+/)?.[0] || '0.0.0';
-    const recent = file => { const [a, b] = [parse(version(file)), parse(tested)]; return (a[0] - b[0] || a[1] - b[1] || a[2] - b[2]) >= 0; };
+    const recent = file => {
+      const a = parse(version(file));
+      if (a.some(Number.isNaN) || minimum.some(Number.isNaN)) return false;
+      return (a[0] - minimum[0] || a[1] - minimum[1] || a[2] - minimum[2]) >= 0;
+    };
     const onPath = findExecutable('codex');
     if (onPath && recent(onPath)) return onPath;
     const prefix = path.join(process.env.PAPILOT_DATA, 'agents');
@@ -117,13 +168,27 @@ async function main() {
     const codex = findCodex();
     process.exit(codex ? spawnSyncCommand(codex, codexArgs, { stdio: 'inherit' }).status ?? 1 : 1);
   }
-  if (service !== 'stop') process.env.PAPILOT_CODEX_BIN = findCodex() || 'codex';
+  const needsCodex = !connectArgs && (!service || service === 'install');
+  if (needsCodex) {
+    const onPath = process.env.PAPILOT_CODEX_BIN ? null : findExecutable('codex');
+    const codex = findCodex();
+    // Only pin the data-folder copy when an older Codex on PATH would shadow it;
+    // otherwise let runtime lookup, background services, and Refresh discover
+    // newly installed or upgraded binaries dynamically.
+    if (!process.env.PAPILOT_CODEX_BIN && codex && onPath && codex !== onPath) {
+      process.env.PAPILOT_CODEX_BIN = codex;
+    }
+  }
   const { register } = await import('tsx/esm/api');
   register();
-  if (service) {
+  if (connectArgs) {
+    const { runConnectCli } = await import('../src/server/connect/cli.ts');
+    return await runConnectCli(connectArgs);
+  } else if (service) {
     process.argv.splice(2, Infinity, service);
     await import('../scripts/service.ts');
   } else {
+    const tex = !spawnSyncCommand('latexmk', ['-v'], { stdio: 'ignore' }).error;
     if (demo) await import('../scripts/demo.ts');
     try {
       await import('../src/server/main.ts');
@@ -135,4 +200,5 @@ async function main() {
     if (!tex) console.warn('\nlatexmk was not found, so PDFs cannot be built yet. Install MacTeX or TeX Live (the full distribution), open a new terminal and run papilot again.');
   }
 }
-process.exitCode = await main();
+const exitCode = await main();
+if (typeof exitCode === 'number') process.exitCode = exitCode;

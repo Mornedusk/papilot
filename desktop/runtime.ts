@@ -24,6 +24,20 @@ export function npmBinFolder(prefix: string, platform: NodeJS.Platform = process
   return platform === 'win32' ? path.win32.normalize(prefix) : path.posix.join(prefix, 'bin');
 }
 
+// Windows Portable extracts Electron into a temporary folder that is deleted on
+// exit, so app.relaunch() must point back to PORTABLE_EXECUTABLE_FILE.
+export function desktopRelaunchOptions(
+  platform: NodeJS.Platform = process.platform,
+  env: NodeJS.ProcessEnv = process.env,
+  argv: readonly string[] = process.argv,
+  exists: (file: string) => boolean = fs.existsSync,
+): { execPath: string; args: string[] } | undefined {
+  if (platform !== 'win32') return undefined;
+  const portableFile = env.PORTABLE_EXECUTABLE_FILE;
+  if (!portableFile || !path.win32.isAbsolute(portableFile) || !exists(portableFile)) return undefined;
+  return { execPath: portableFile, args: argv.slice(1) };
+}
+
 export function backendEnvironment(node: string, root: string, data: string, inherited = process.env) {
   // Windows may supply both Path and PATH. Keep every inherited directory
   // before emitting a single canonical key for the backend.
@@ -54,7 +68,7 @@ export function backendEnvironment(node: string, root: string, data: string, inh
     NODE_ENV: 'production', PAPILOT_DESKTOP: '1', PAPILOT_DATA: data, PAPILOT_PORT: '0',
     PAPILOT_PUBLIC_ORIGIN: '', PAPILOT_TAILSCALE_LOGIN: '' };
   // The backend is ordinary Node, even when Electron itself was started by a tool.
-  for (const key of ['ELECTRON_RUN_AS_NODE', 'NODE_OPTIONS', 'NODE_PATH', 'PAPILOT_REVIEW_ENGINE', 'PAPILOT_DESKTOP_SHELL', 'PAPILOT_DESKTOP_INSTALLER', 'PAPILOT_DESKTOP_CODEX',
+  for (const key of ['ELECTRON_RUN_AS_NODE', 'NODE_OPTIONS', 'NODE_PATH', 'PAPILOT_REVIEW_ENGINE', 'PAPILOT_DESKTOP_SHELL', 'PAPILOT_DESKTOP_INSTALLER', 'PAPILOT_DESKTOP_CODEX', 'PAPILOT_BUNDLED_CLOUDFLARED_PATH',
     'PAPILOT_DESKTOP_BUNDLE', 'PAPILOT_DESKTOP_FINGERPRINT', 'PAPILOT_DESKTOP_INSTALLER_MODE', 'PAPILOT_DESKTOP_ASSET_KEY', 'PAPILOT_DESKTOP_DIRECT_ASSET_KEY', 'PAPILOT_DESKTOP_INSTALLER_ERROR', 'PAPILOT_DESKTOP_INSTALLER_RESULT']) delete (env as NodeJS.ProcessEnv)[key];
   if (process.platform === 'win32') for (const key of Object.keys(env)) if (key !== 'PATH' && key.toLowerCase() === 'path') delete (env as NodeJS.ProcessEnv)[key];
   return env;

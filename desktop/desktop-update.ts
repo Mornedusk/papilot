@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { promisify } from 'node:util';
+import { BackendStopError } from './runtime.js';
 import {
   MAX_INSTALLER_BYTES,
   desktopAssetKeyFor,
@@ -351,16 +352,17 @@ export async function detectDesktopInstall(data: string, deps: DetectDependencie
     const location = await (deps.queryWindowsInstallLocation || (() => queryWindowsInstallLocation(execPath)))();
     if (location) {
       try {
-        const registeredExecutable = path.win32.join(location, 'Papilot.exe');
-        if (normalizeKey(execPath, 'win32') === normalizeKey(registeredExecutable, 'win32')) {
-          const [installPath, actualExecutable, dataPath, stagePath] = await Promise.all([
-            fsp.realpath(location),
-            fsp.realpath(registeredExecutable),
-            realLocation(data),
-            realLocation(path.resolve(data, 'updates', 'desktop', 'installer')),
-          ]);
-          const valid = normalizeKey(actualExecutable, 'win32') === normalizeKey(path.join(installPath, 'Papilot.exe'), 'win32')
-            && normalizeKey(stagePath, 'win32') === normalizeKey(path.join(dataPath, 'updates', 'desktop', 'installer'), 'win32')
+        const registeredExecutable = path.join(location, 'Papilot.exe');
+        const [actualExecPath, installPath, actualExecutable, dataPath, stagePath] = await Promise.all([
+          fsp.realpath(execPath),
+          fsp.realpath(location),
+          fsp.realpath(registeredExecutable),
+          realLocation(data),
+          realLocation(path.resolve(data, 'updates', 'desktop', 'installer')),
+        ]);
+        if (normalizeKey(actualExecPath, 'win32') === normalizeKey(actualExecutable, 'win32')) {
+          const valid = normalizeKey(actualExecutable, 'win32') === normalizeKey(path.win32.join(installPath, 'Papilot.exe'), 'win32')
+            && normalizeKey(stagePath, 'win32') === normalizeKey(path.win32.join(dataPath, 'updates', 'desktop', 'installer'), 'win32')
             && !containsPath(installPath, dataPath, 'win32')
             && !containsPath(installPath, stagePath, 'win32');
           if (valid) {
@@ -594,9 +596,10 @@ export async function prepareDesktopHandoff(
   if (capability.kind === 'win-nsis' || capability.kind === 'win-portable') {
     const targetExe = capability.targetPath;
     if (!targetExe) throw new Error('The Windows installation path could not be verified.');
+    const expectedArtifact = path.join(folder, 'installer', staged.target.name);
     const [file, realArtifact] = await Promise.all([fsp.lstat(staged.filePath), fsp.realpath(staged.filePath)]);
     if (!file.isFile() || file.isSymbolicLink() || file.size !== staged.target.size
-      || normalizeKey(staged.filePath, 'win32') !== normalizeKey(realArtifact, 'win32')) {
+      || normalizeKey(expectedArtifact, 'win32') !== normalizeKey(realArtifact, 'win32')) {
       throw new Error('The staged Windows installer could not be verified.');
     }
     const helper = await fsp.readFile(new URL('./windows-update.ps1', import.meta.url));
@@ -703,4 +706,79 @@ export async function prepareDesktopHandoff(
   }
 
   throw new Error('Automatic installer handoff is not supported for this installation.');
+}
+
+export interface ActivateDesktopInstallerOptions {
+  data: string;
+  capability: DesktopInstallCapability;
+  staged: StagedInstaller | null;
+  currentVersion: string;
+  request: Record<string, unknown>;
+  readStatus: () => Record<string, unknown> | null;
+  writeStatus: (value: Record<string, unknown>) => void;
+  removeLock: () => void;
+  stop: () => Promise<void>;
+  notifyError: (message: string) => boolean | void;
+  launch: () => Promise<void>;
+  isQuitting: () => boolean;
+  onHandoffStarted: () => void;
+  onFailureAfterStop?: (message: string) => void;
+  resultPath?: string;
+  prepareHandoff?: typeof prepareDesktopHandoff;
+}
+
+export async function activateDesktopInstaller(options: ActivateDesktopInstallerOptions): Promise<void> {
+  let stopAttempted = false;
+  let backendStopped = false;
+  const status = options.readStatus() || {
+    currentVersion: options.currentVersion,
+    latestVersion: options.staged?.target.version || null,
+    phase: 'restarting',
+    checkedAt: Date.now(),
+    error: null,
+    canUpdate: true,
+  };
+  try {
+    const target = options.request.target as Record<string, unknown> | undefined;
+    const staged = options.staged;
+    if (!staged || !target || target.version !== staged.target.version
+      || target.assetKey !== staged.target.assetKey || target.name !== staged.target.name
+      || target.size !== staged.target.size || target.sha256 !== staged.target.sha256) {
+      throw new Error('The staged desktop installer could not be verified.');
+    }
+    const handoff = await (options.prepareHandoff || prepareDesktopHandoff)(options.data, options.capability, staged, options.currentVersion, {
+      resultPath: options.resultPath,
+    });
+    if (options.isQuitting()) return;
+    stopAttempted = true;
+    await options.stop();
+    backendStopped = true;
+    if (options.isQuitting()) return;
+    const pid = await handoff();
+    options.writeStatus({
+      ...status,
+      phase: 'restarting',
+      latestVersion: staged.target.version,
+      checkedAt: Date.now(),
+      installerHandoff: true,
+      pid,
+    });
+    options.onHandoffStarted();
+  } catch (error) {
+    const message = error instanceof Error ? error.message : 'Could not start the desktop installer.';
+    if (!stopAttempted) {
+      if (options.notifyError(message) !== false) return;
+      options.writeStatus({ ...status, phase: 'failed', checkedAt: Date.now(), error: message, pid: process.pid });
+      options.removeLock();
+      return;
+    }
+    options.writeStatus({ ...status, phase: 'failed', checkedAt: Date.now(), error: message, pid: process.pid });
+    options.removeLock();
+    options.onFailureAfterStop?.(message);
+    if (!backendStopped || error instanceof BackendStopError) {
+      // Do not launch a duplicate backend while the previous server may still be running.
+      throw error;
+    }
+    if (!options.isQuitting()) await options.launch();
+  }
 }

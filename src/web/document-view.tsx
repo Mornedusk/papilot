@@ -5,6 +5,9 @@ import {
 import { canonicalGroup, type NoteGroup } from '../note-groups.ts';
 import { isTaskReviewNote, type Annotation, type InFlightMark, type MarkKind } from '../shared.ts';
 import { DocumentPage, blockLines, isLocalAssetPath, type Lines } from './document-page.tsx';
+import {
+  blockRange1Based, findQuoteRange, matchingLineBlocks, ownBlockLines, passageLineBlocks, revealLineTarget, selectionLines, visibleRangeText,
+} from './document-selection.ts';
 import { ActionMenu } from './action-menu.tsx';
 import { t } from './i18n.ts';
 import { Icon } from './icons.tsx';
@@ -78,21 +81,6 @@ export interface DocumentNoteCreate {
   reveal?: boolean;
 }
 
-function blockRange1Based(element: Element): Lines | null {
-  const match = /^(\d+)-(\d+)$/.exec(element.getAttribute('data-line') ?? '');
-  return match ? [Number(match[1]), Number(match[2])] : null;
-}
-
-function selectionLines(article: Element, range: Range): Lines | null {
-  const toElement = (node: Node | null) => node?.nodeType === Node.ELEMENT_NODE ? node as Element : node?.parentElement ?? null;
-  const startBlock = toElement(range.startContainer)?.closest('[data-line]');
-  const endBlock = toElement(range.endContainer)?.closest('[data-line]');
-  const a = startBlock && article.contains(startBlock) ? blockRange1Based(startBlock) : null;
-  const b = endBlock && article.contains(endBlock) ? blockRange1Based(endBlock) : null;
-  if (a && b) return [Math.min(a[0], b[0]), Math.max(a[1], b[1])];
-  return a ?? b;
-}
-
 function mergeRects(raw: Box[]): Box[] {
   const clean = raw.filter(r => r.width > 0.5 && r.height > 0.5).sort((a, b) => a.top - b.top || a.left - b.left);
   const merged: Box[] = [];
@@ -131,44 +119,6 @@ function rectRelativeTo(rect: DOMRect, origin: DOMRect): Box {
   return { left: rect.left - origin.left, top: rect.top - origin.top, width: rect.width, height: rect.height };
 }
 
-/** Finds a quote inside `blocks` using whitespace-collapsed text matching so
- *  highlights span across inline emphasis, links or code without touching the DOM. */
-function findQuoteRange(blocks: Element[], quote: string): Range | null {
-  const needle = quote.replace(/\s+/g, ' ').trim();
-  if (!needle) return null;
-  let flat = '';
-  const map: { node: Text; offset: number }[] = [];
-  let pendingSpace: { node: Text; offset: number } | null = null;
-  for (const block of blocks) {
-    const walker = document.createTreeWalker(block, NodeFilter.SHOW_TEXT);
-    for (let current = walker.nextNode() as Text | null; current; current = walker.nextNode() as Text | null) {
-      // Skip KaTeX's hidden MathML subtree so highlight rects align with visible glyphs.
-      if (current.parentElement?.closest('.katex-mathml')) continue;
-      const value = current.nodeValue ?? '';
-      for (let i = 0; i < value.length; i++) {
-        if (/\s/.test(value[i])) {
-          if (flat.length && !pendingSpace) pendingSpace = { node: current, offset: i };
-        } else {
-          if (pendingSpace) { flat += ' '; map.push(pendingSpace); pendingSpace = null; }
-          flat += value[i];
-          map.push({ node: current, offset: i });
-        }
-      }
-    }
-    if (flat.length && !pendingSpace && map.length) pendingSpace = map.at(-1)!;
-  }
-  let at = flat.indexOf(needle);
-  if (at < 0) at = flat.toLowerCase().indexOf(needle.toLowerCase());
-  if (at < 0 || at + needle.length > map.length) return null;
-  const start = map[at], end = map[at + needle.length - 1];
-  const range = document.createRange();
-  try {
-    range.setStart(start.node, start.offset);
-    range.setEnd(end.node, Math.min(end.node.length, end.offset + 1));
-    return range;
-  } catch { return null; }
-}
-
 interface PlacedNote {
   note: Annotation;
   number: number;
@@ -179,14 +129,7 @@ interface PlacedNote {
 
 function placeNote(article: HTMLElement, origin: DOMRect, note: Annotation): { rect: Rect; rects: Rect[] } | null {
   const span = note.source?.lines;
-  const blocks: Element[] = [];
-  if (span) {
-    for (const block of article.querySelectorAll('[data-line]')) {
-      if (block.querySelector('[data-line]')) continue;
-      const lines = blockRange1Based(block);
-      if (lines && lines[0] <= span[1] && lines[1] >= span[0]) blocks.push(block);
-    }
-  }
+  const blocks = span ? matchingLineBlocks(article, span) : [];
   const searchIn = blocks.length ? blocks : [article];
   const range = note.quote ? findQuoteRange(searchIn, note.quote) : null;
   let boxes: Box[] = [];
@@ -303,11 +246,7 @@ export const DocumentView = forwardRef<DocumentViewHandle, {
     if (!root) return;
     for (const block of root.querySelectorAll('.source-passage')) block.classList.remove('source-passage');
     if (!passage) return;
-    const [start, end] = passage;
-    for (const block of root.querySelectorAll('[data-line]')) {
-      const lines = blockLines(block);
-      if (lines && lines[0] < end && lines[1] > start && !block.querySelector('[data-line]')) block.classList.add('source-passage');
-    }
+    for (const block of passageLineBlocks(root, passage)) block.classList.add('source-passage');
   }, [shownText, passage?.[0], passage?.[1]]);
 
   const currentNotes = useMemo(() => notes.filter(({ note }) => note.key === buildKey), [notes, buildKey]);
@@ -377,13 +316,7 @@ export const DocumentView = forwardRef<DocumentViewHandle, {
   const revealLine = useCallback((line: number) => {
     const root = article.current, scroller = scroll.current;
     if (!root || !scroller) return;
-    let target: Element | null = null;
-    for (const block of root.querySelectorAll('[data-line]')) {
-      const span = blockLines(block);
-      if (!span || block.querySelector('[data-line]')) continue;
-      if (span[0] <= line && line < span[1]) { target = block; break; }
-      if (span[0] <= line) target = block;
-    }
+    const target = revealLineTarget(root, line);
     if (!target) return;
     const view = scroller.getBoundingClientRect(), box = target.getBoundingClientRect();
     if (box.top >= view.top + 16 && box.bottom <= view.bottom - 16) return;
@@ -421,7 +354,7 @@ export const DocumentView = forwardRef<DocumentViewHandle, {
     if (!sel || sel.isCollapsed || !sel.rangeCount) return null;
     const range = sel.getRangeAt(0);
     if (!root.contains(range.startContainer) || !root.contains(range.endContainer)) return null;
-    const quote = range.toString().replace(/\s+/g, ' ').trim();
+    const quote = visibleRangeText(range);
     if (!quote) return null;
     const lines = selectionLines(root, range);
     if (!lines) return null;
@@ -663,7 +596,8 @@ export const DocumentView = forwardRef<DocumentViewHandle, {
                 const target = event.target as Element;
                 if (target.closest('a[href],.pdf-note-card,.add-note,.add-source,.note-tag,.in-flight-tag') || !window.getSelection()?.isCollapsed) return;
                 if (editing || activePlaced || wheel) return;
-                const lines = blockLines(target);
+                const clicked = target.closest('[data-line]');
+                const lines = clicked ? ownBlockLines(clicked, target) : blockLines(target);
                 if (!lines) { setPassage(null); return; }
                 if (passage && passage[0] === lines[0] && passage[1] === lines[1]) { setPassage(null); return; }
                 if (!onSource || (tool !== 'select' && tool !== 'source')) { setPassage(null); return; }

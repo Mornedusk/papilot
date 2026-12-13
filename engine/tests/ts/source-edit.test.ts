@@ -170,3 +170,24 @@ it("places the round's changes in a file whose rejected changes came back", asyn
   fs.appendFileSync(path.join(task.worktree, METHOD), "Typed.\n");
   expect(app.sourceEdits.readFile(task.name, METHOD)).toMatchObject({ reviewed: false, reverted: [] });
 });
+it("preserves UTF-8 BOM in line-1 excerpt saves and avoids shifted inline overlays in readFile", async () => {
+  f.write(METHOD, "\uFEFFFirst sentence.\nSecond sentence.\n");
+  const bomTask = app.tasks.create("bom-source", "BOM source", [], ["paper"], true);
+  f.write(METHOD, "\uFEFFRevised first sentence.\nSecond sentence.\n", bomTask.worktree);
+  const round = fakeRound(app, bomTask.name);
+
+  const excerpt = app.sourceEdits.read(bomTask.name, round.number, "c001");
+  expect(excerpt.text).toBe("Revised first sentence.\n");
+  await app.sourceEdits.save(bomTask.name, { id: "bom-excerpt", round: round.number, change: "c001", revision: excerpt.revision, text: "Handwritten first sentence." });
+  await app.publisher.join();
+  expect(fs.readFileSync(path.join(bomTask.worktree, METHOD))).toEqual(Buffer.from("\uFEFFHandwritten first sentence.\nSecond sentence.\n"));
+
+  const next = fakeRound(app, bomTask.name);
+  const whole = app.sourceEdits.readFile(bomTask.name, METHOD);
+  expect(whole.text).toBe("Handwritten first sentence.\nSecond sentence.\n");
+  expect(whole.base).toBe("First sentence.\nSecond sentence.\n");
+  expect(whole.before).toBe("First sentence.\nSecond sentence.\n");
+  expect(whole.reviewed).toBe(false);
+  await app.sourceEdits.saveFile(bomTask.name, { id: "bom-whole", round: next.number, file: METHOD, revision: whole.revision, text: "Updated first sentence.\nSecond sentence.\n" });
+  expect(fs.readFileSync(path.join(bomTask.worktree, METHOD))).toEqual(Buffer.from("\uFEFFUpdated first sentence.\nSecond sentence.\n"));
+});

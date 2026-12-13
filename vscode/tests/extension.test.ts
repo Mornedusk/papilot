@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { build } from 'esbuild';
 
 // Run the actual extension commands and message handlers with disposable files
@@ -303,6 +303,188 @@ test('review actions use the current task and protect aliased unsaved buffers', 
     assert.match((await send(manualActions[0])).error, /not available in this view/);
     assert.match((await send({ ...manualActions[0], route: '/api/tasks/local-task/manual-prompt' })).error, /not available in this view/);
     assert.equal(requests.length, manualActions.length);
+  } finally {
+    for (const item of subscriptions.toReversed()) item.dispose();
+    delete fixture.papilotTest;
+    await fs.rm(directory, { recursive: true, force: true });
+  }
+});
+
+test('review round loads leave pdfBefore lazy and resource requests preserve query parameters', async () => {
+  const directory = await fs.mkdtemp(path.join(await fs.realpath(os.tmpdir()), 'papilot-review-pdfbefore-'));
+  const subscriptions: { dispose(): void }[] = [], commands = new Map<string, (...args: any[]) => any>();
+  const responses: any[] = [], requests: string[] = [];
+  const disposable = () => ({ dispose() {} });
+  const uri = (file: string) => ({ fsPath: file, scheme: 'file', toString: () => pathToFileURL(file).href });
+  const manuscript = path.join(directory, 'paper'), slidesDir = path.join(manuscript, 'slides');
+  await fs.mkdir(slidesDir, { recursive: true });
+  await fs.writeFile(path.join(manuscript, 'main.tex'), 'main');
+  await fs.writeFile(path.join(slidesDir, 'main.tex'), 'slides');
+  const project = { id: 'project', path: manuscript, name: 'Paper' };
+  const mainPaper = { project, document: 'main.tex', key: 'project:main.tex' };
+  const slidesPaper = { project, document: 'slides/main.tex', key: 'project:slides/main.tex' };
+  const discovered = [mainPaper, slidesPaper];
+  const task = { id: 'task', projectId: project.id, name: 'task', title: 'Revise', document: mainPaper.document, worktree: manuscript, agent: 'codex', status: 'reviewing', review: { round: 1 } };
+  const snapshot = { projects: [project], tasks: [task], requests: [] };
+  let receive: (message: any) => Promise<void> = async () => assert.fail('Review webview was not wired');
+  let failBefore = true;
+  const taskDetail = {
+    task: 'task',
+    round: 1,
+    files: '/review/project/files/1/',
+    pdf: '/review/project/pdf/task/1',
+    pdfBefore: '/review/project/pdf/task/1?version=before',
+    passes: '/review/project/pdf/task/1/passes',
+    sections: [],
+    loose: [],
+  };
+  const changesDetail = {
+    task: 'changes',
+    round: 1,
+    files: '/review/project/changes/files/1/',
+    pdf: '/review/project/changes/pdf/1',
+    pdfBefore: '/review/project/changes/pdf/1?version=before',
+    sections: [],
+    loose: [],
+  };
+  const backend = {
+    dispose() {},
+    async api(route: string) {
+      if (route === '/api/state') return snapshot;
+      if (route === '/api/projects/register') return { project };
+      if (route === `/api/projects/${project.id}/files`) return { files: discovered.map(paper => ({ path: paper.document, root: true })) };
+      return {};
+    },
+    async request(route: string) {
+      requests.push(route);
+      if (route === '/review/project/api/tasks/task/rounds/1') {
+        return { status: 200, headers: { 'content-type': 'application/json' }, body: Buffer.from(JSON.stringify(taskDetail)).toString('base64') };
+      }
+      if (route === '/review/project/api/changes/rounds/1?document=slides%2Fmain.tex') {
+        return { status: 200, headers: { 'content-type': 'application/json' }, body: Buffer.from(JSON.stringify(changesDetail)).toString('base64') };
+      }
+      if (route.includes('version=before')) {
+        if (failBefore) return { status: 500, headers: { 'content-type': 'application/json' }, body: Buffer.from(JSON.stringify({ error: 'baseline compile failed' })).toString('base64') };
+        return { status: 200, headers: { 'content-type': 'application/pdf' }, body: Buffer.from(`%PDF-before:${route}`).toString('base64') };
+      }
+      if (route.startsWith('/review/project/pdf/task/1') || route.startsWith('/review/project/changes/pdf/1')) {
+        return { status: 200, headers: { 'content-type': 'application/pdf' }, body: Buffer.from(`%PDF-after:${route}`).toString('base64') };
+      }
+      return { status: 404, headers: {}, body: '' };
+    },
+  };
+  const git = {
+    state: 'initialized', git: { path: 'git' }, repositories: [],
+    getRepository: () => ({ rootUri: uri(project.path), status: async () => {} }),
+    onDidOpenRepository: disposable, onDidCloseRepository: disposable,
+  };
+  const vscode = {
+    env: { language: 'en' },
+    l10n: { t: (source: string, args: Record<string, string> = {}) => source.replace(/\{(\w+)\}/g, (_, key) => args[key]) },
+    Uri: { file: uri, joinPath: (base: any, ...parts: string[]) => uri(path.join(base.fsPath, ...parts)) },
+    EventEmitter: class { event = disposable; fire() {} dispose() {} },
+    TabInputText: class {}, Range: class {}, ViewColumn: { Beside: -2, Two: 2 }, ProgressLocation: { Notification: 15 },
+    TreeItem: class {}, TreeItemCollapsibleState: { Expanded: 2 }, ThemeIcon: class {}, Diagnostic: class {}, DiagnosticSeverity: {},
+    extensions: { getExtension: () => ({ activate: async () => ({ getAPI: () => git }) }) },
+    languages: { createDiagnosticCollection: () => ({ ...disposable(), clear() {}, set() {} }) },
+    commands: {
+      registerCommand(name: string, fn: any) { commands.set(name, fn); return disposable(); },
+      async executeCommand(name: string, ...args: any[]) { return commands.get(name)?.(...args); },
+    },
+    workspace: {
+      isTrusted: true, textDocuments: [], findFiles: async () => discovered.map(paper => uri(path.join(paper.project.path, paper.document))),
+      createFileSystemWatcher: () => ({ ...disposable(), onDidCreate: disposable, onDidDelete: disposable, onDidChange: disposable }),
+      onDidSaveTextDocument: disposable, onDidChangeWorkspaceFolders: disposable,
+      openTextDocument: async (doc: any) => ({ uri: doc, lineCount: 1 }),
+    },
+    window: {
+      createOutputChannel: () => ({ ...disposable(), append() {}, appendLine() {} }),
+      registerTreeDataProvider: disposable, registerWebviewViewProvider: disposable,
+      activeTextEditor: undefined as any, showQuickPick: async (options: any[]) => options[0],
+      withProgress: (_: unknown, run: (...args: any[]) => unknown) => run({}, { isCancellationRequested: false }),
+      showErrorMessage: () => {}, tabGroups: { all: [] }, showTextDocument: () => {},
+      createWebviewPanel: () => {
+        let handler: (message: any) => Promise<void>;
+        return {
+          ...disposable(), visible: false, onDidDispose: disposable, onDidChangeViewState: disposable,
+          reveal() { receive = handler; },
+          webview: {
+            set html(_value: string) {},
+            asWebviewUri: (resource: ReturnType<typeof uri>) => ({ toString: () => 'webview:' + resource.toString() }),
+            onDidReceiveMessage: (listener: any) => { handler = receive = listener; return disposable(); },
+            postMessage: async (message: any) => responses.push(message),
+          },
+        };
+      },
+    },
+  };
+  const fixture = globalThis as typeof globalThis & { papilotTest?: unknown };
+  fixture.papilotTest = { vscode, backend };
+  try {
+    const outfile = path.join(directory, 'extension.mjs');
+    await build({ entryPoints: [new URL('../src/extension.ts', import.meta.url).pathname], outfile, bundle: true, platform: 'node', format: 'esm', plugins: [{
+      name: 'host-fixture', setup(build) {
+        build.onResolve({ filter: /^(?:vscode|\.\/backend\.ts)$/ }, args => ({ path: args.path, namespace: 'fixture' }));
+        build.onLoad({ filter: /.*/, namespace: 'fixture' }, args => ({ contents: args.path === 'vscode'
+          ? `export const {${Object.keys(vscode).join(',')}} = globalThis.papilotTest.vscode;`
+          : 'export class Backend { constructor() { return globalThis.papilotTest.backend; } }' }));
+      },
+    }] });
+    const { activate } = await import(pathToFileURL(outfile).href);
+    await activate({ subscriptions, storageUri: uri(directory), extensionPath: directory, extensionUri: uri(directory) });
+    const send = async (message: any) => { await receive({ id: responses.length + 1, ...message }); return responses.at(-1); };
+
+    // Task review round load must not eagerly fetch/compile pdfBefore (even if it would 500)
+    // and must return pdfBefore verbatim so Side-by-Side can request it lazily via `resource`.
+    await commands.get('papilot.openTask')!(task);
+    await commands.get('papilot.review')!();
+    requests.length = 0;
+    const round = await send({ type: 'api', route: '/review/project/api/tasks/task/rounds/1' });
+    assert.equal(round.error, undefined);
+    assert.equal(round.value.pdf, taskDetail.pdf);
+    assert.equal(round.value.pdfBefore, taskDetail.pdfBefore);
+    assert.equal(round.value.passes, taskDetail.passes);
+    assert.deepEqual(requests, ['/review/project/api/tasks/task/rounds/1'], 'round load must not eagerly request pdf, pdfBefore, or passes');
+
+    failBefore = false;
+    const beforePdf = await send({ type: 'resource', route: round.value.pdfBefore });
+    const afterPdf = await send({ type: 'resource', route: round.value.pdf });
+    assert.equal(beforePdf.error, undefined);
+    assert.equal(afterPdf.error, undefined);
+    assert.match(beforePdf.value, /^webview:file:\/\/.*\.pdf$/);
+    assert.match(afterPdf.value, /^webview:file:\/\/.*\.pdf$/);
+    assert.notEqual(beforePdf.value, afterPdf.value, 'before and after PDFs must cache separately');
+    assert.equal(await fs.readFile(fileURLToPath(beforePdf.value.slice('webview:'.length)), 'utf8'), '%PDF-before:/review/project/pdf/task/1?version=before');
+    assert.equal(await fs.readFile(fileURLToPath(afterPdf.value.slice('webview:'.length)), 'utf8'), '%PDF-after:/review/project/pdf/task/1');
+    assert.deepEqual(requests, [
+      '/review/project/api/tasks/task/rounds/1',
+      '/review/project/pdf/task/1?version=before',
+      '/review/project/pdf/task/1',
+    ]);
+
+    // Multi-document scoped review (`papilot.changes`) must also defer pdfBefore and preserve
+    // both `version=before` and `document=...` when requested as a resource.
+    await commands.get('papilot.changes')!(slidesPaper);
+    requests.length = 0;
+    failBefore = true;
+    const changesRound = await send({ type: 'api', route: '/review/project/api/changes/rounds/1' });
+    assert.equal(changesRound.error, undefined);
+    assert.equal(changesRound.value.pdf, changesDetail.pdf);
+    assert.equal(changesRound.value.pdfBefore, changesDetail.pdfBefore);
+    assert.deepEqual(requests, ['/review/project/api/changes/rounds/1?document=slides%2Fmain.tex']);
+
+    failBefore = false;
+    const scopedBefore = await send({ type: 'resource', route: changesRound.value.pdfBefore });
+    assert.equal(scopedBefore.error, undefined);
+    assert.match(scopedBefore.value, /^webview:file:\/\/.*\.pdf$/);
+    assert.equal(
+      await fs.readFile(fileURLToPath(scopedBefore.value.slice('webview:'.length)), 'utf8'),
+      '%PDF-before:/review/project/changes/pdf/1?version=before&document=slides%2Fmain.tex',
+    );
+    assert.deepEqual(requests, [
+      '/review/project/api/changes/rounds/1?document=slides%2Fmain.tex',
+      '/review/project/changes/pdf/1?version=before&document=slides%2Fmain.tex',
+    ]);
   } finally {
     for (const item of subscriptions.toReversed()) item.dispose();
     delete fixture.papilotTest;

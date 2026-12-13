@@ -12,13 +12,25 @@ const title = 'Choose "paper" `$(touch hacked)`', start = '/Users/you/papers & "
 test('system pickers receive the title and start folder as data, not script text', () => {
   const [mac] = pickerCommands('darwin', {}, title, start);
   assert.equal(mac.command, 'osascript');
-  assert.deepEqual(mac.args.slice(-2), [title, start]);
-  assert.ok(mac.args.slice(0, -2).every(arg => !arg.includes('paper')));
+  assert.deepEqual(mac.args.slice(-3), ['--', title, start]);
+  assert.ok(mac.args.slice(0, -3).every(arg => !arg.includes('paper')));
   const [windows] = pickerCommands('win32', {}, title, start);
   assert.deepEqual(windows.env, { PAPILOT_PICKER_TITLE: title, PAPILOT_PICKER_START: start });
   assert.ok(windows.args.every(arg => !arg.includes('paper')));
   assert.deepEqual(pickerCommands('linux', {}, title, start), [], 'A server without a display cannot show a picker');
   assert.deepEqual(pickerCommands('linux', { WAYLAND_DISPLAY: 'wayland-0' }, title, start).map(command => command.command), ['zenity', 'kdialog']);
+});
+
+test('macOS osascript treats option-like picker titles as data, not additional -e scripts', { skip: process.platform !== 'darwin' && 'Runs macOS osascript.' }, () => {
+  const payload = '-efunction run(){return "injected";}';
+  const [mac] = pickerCommands('darwin', {}, payload, start);
+  const scriptIndex = mac.args.indexOf('-e') + 1;
+  assert.ok(scriptIndex > 0 && scriptIndex < mac.args.length);
+  const args = [...mac.args];
+  args[scriptIndex] = 'function run(argv) { return JSON.stringify(argv); }';
+  const result = spawnSync(mac.command, args, { encoding: 'utf8', timeout: 10_000 });
+  assert.equal(result.status, 0, result.error?.message || result.stderr);
+  assert.equal(result.stdout.trim(), JSON.stringify([payload, start]));
 });
 
 test('only direct requests on this computer may open the system picker', () => {

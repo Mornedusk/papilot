@@ -66,6 +66,11 @@ jobs:
             ~/AppData/Local/electron-builder/Cache
           key: electron-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('package-lock.json') }}
           restore-keys: electron-${{ runner.os }}-${{ runner.arch }}-
+      - name: Cache cloudflared binary
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/papilot-cloudflared
+          key: cloudflared-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('bin/cloudflared-assets.mjs') }}
       # The image has most of the packages the Linux smoke test needs. The rest
       # come from a cache of their .deb files per image, like TeX's, so a run
       # needs Ubuntu's mirror only on a new image: the runners sometimes cannot

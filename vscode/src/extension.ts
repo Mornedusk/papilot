@@ -168,7 +168,7 @@ export async function activate(context: vscode.ExtensionContext) {
             await fs.writeFile(target, Buffer.from(response.body, 'base64'));
           }));
           result[key] = webview.asWebviewUri(vscode.Uri.file(folder)).toString() + '/';
-        } else if ((key === 'pdf' || key === 'passes') && typeof item === 'string') result[key] = item;
+        } else if ((key === 'pdf' || key === 'pdfBefore' || key === 'passes') && typeof item === 'string') result[key] = item;
         else result[key] = await mapAssets(webview, item, view);
       }
       return result;

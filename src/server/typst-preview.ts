@@ -2,9 +2,11 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import type { BuildProblem } from '../shared.ts';
 import { typstProblems } from './build-problems.ts';
 import { relativeInside } from './note-location.ts';
+import { ENGINE } from './paths.ts';
 
 const MAX_TEXT_BYTES = 2_000_000;
 const MAX_PDF_BYTES = 64 * 1024 * 1024;
@@ -12,6 +14,7 @@ const MAX_OVERLAY_FILES = 5_000;
 const MAX_OVERLAY_COPY_BYTES = 128 * 1024 * 1024;
 const SKIP_OVERLAY_DIRS = new Set(['.git', 'node_modules', 'build', '.venv', 'venv', 'dist', '.cache', 'target']);
 const TIMEOUT_MS = 15_000;
+const EXIT_WAIT_MS = 2_000;
 
 export type TypstPreviewResult =
   | { ok: true; pdf: Buffer }
@@ -36,16 +39,54 @@ function safeProjectRelative(root: string, file: string): string {
   return rel;
 }
 
+/** Resolves `source_dir`, `doc_dir` and main basename matching `Builder.compileTypst`. */
+export async function typstPreviewLayout(root: string, main: string): Promise<{ sourceDir: string; docDir: string; mainBase: string }> {
+  const defaultDocDir = path.posix.dirname(main) === '.' ? '' : path.posix.dirname(main);
+  try {
+    const { loadProject } = await import(pathToFileURL(path.join(ENGINE, 'src/core/config.ts')).href) as typeof import('../../engine/src/core/config.ts');
+    const project = loadProject(root, undefined, main);
+    return {
+      sourceDir: project.source_dir || '',
+      docDir: project.doc_dir || '',
+      mainBase: path.posix.basename(project.main),
+    };
+  } catch {
+    return {
+      sourceDir: defaultDocDir,
+      docDir: defaultDocDir,
+      mainBase: path.posix.basename(main),
+    };
+  }
+}
+
 /** Builds a lightweight overlay of `root` where only `relFile` holds `text`,
  *  using hard links (zero extra bytes, valid inside Typst's `--root` sandbox)
- *  with a bounded copy fallback across devices. Multi-file Typst projects
- *  (#include / #import) compile unsaved edits without touching the repository. */
-async function makeOverlay(root: string, relFile: string, text: string, signal: AbortSignal): Promise<string | null> {
+ *  with a bounded copy fallback across devices. Safe in-root symlinks are
+ *  materialized into the overlay while escaping or cyclic symlinks are skipped. */
+export async function makeOverlay(root: string, relFile: string, text: string, signal: AbortSignal): Promise<string | null> {
   const overlay = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'papilot-typst-live-'));
   try {
+    const realRoot = await fs.promises.realpath(root);
     const targetRel = relFile.split('/');
     let fileCount = 0;
     let copiedBytes = 0;
+    const activeDirs = new Set<string>([realRoot]);
+
+    const linkOrCopy = async (from: string, to: string) => {
+      if (++fileCount > MAX_OVERLAY_FILES) {
+        throw Object.assign(new Error('This project has too many files for live preview.'), { statusCode: 400 });
+      }
+      try { await fs.promises.link(from, to); }
+      catch {
+        try {
+          const stat = await fs.promises.stat(from);
+          if (copiedBytes + stat.size > MAX_OVERLAY_COPY_BYTES) return;
+          await fs.promises.copyFile(from, to);
+          copiedBytes += stat.size;
+        } catch { /* ignore unreadable */ }
+      }
+    };
+
     const populate = async (srcDir: string, dstDir: string, depth: number, onPath: boolean): Promise<boolean> => {
       if (signal.aborted) return false;
       let entries: fs.Dirent[] = [];
@@ -58,20 +99,31 @@ async function makeOverlay(root: string, relFile: string, text: string, signal: 
         const matchesSegment = onPath && entry.name === targetRel[depth];
         if (matchesSegment && depth === targetRel.length - 1) continue;
         if (entry.isDirectory()) {
-          await fs.promises.mkdir(to, { recursive: true });
-          if (!(await populate(from, to, depth + 1, matchesSegment))) return false;
-        } else if (entry.isFile()) {
-          if (++fileCount > MAX_OVERLAY_FILES) {
-            throw Object.assign(new Error('This project has too many files for live preview.'), { statusCode: 400 });
+          const realDir = await fs.promises.realpath(from).catch(() => null);
+          if (!realDir || activeDirs.has(realDir)) continue;
+          activeDirs.add(realDir);
+          try {
+            await fs.promises.mkdir(to, { recursive: true });
+            if (!(await populate(from, to, depth + 1, matchesSegment))) return false;
+          } finally {
+            activeDirs.delete(realDir);
           }
-          try { await fs.promises.link(from, to); }
-          catch {
+        } else if (entry.isFile()) {
+          await linkOrCopy(from, to);
+        } else if (entry.isSymbolicLink()) {
+          const realTarget = await fs.promises.realpath(from).catch(() => null);
+          if (!realTarget || relativeInside(realRoot, realTarget) === null) continue;
+          const stat = await fs.promises.stat(realTarget).catch(() => null);
+          if (stat?.isFile()) {
+            await linkOrCopy(realTarget, to);
+          } else if (stat?.isDirectory() && !activeDirs.has(realTarget)) {
+            activeDirs.add(realTarget);
             try {
-              const stat = await fs.promises.stat(from);
-              if (copiedBytes + stat.size > MAX_OVERLAY_COPY_BYTES) continue;
-              await fs.promises.copyFile(from, to);
-              copiedBytes += stat.size;
-            } catch { /* ignore unreadable */ }
+              await fs.promises.mkdir(to, { recursive: true });
+              if (!(await populate(realTarget, to, depth + 1, matchesSegment))) return false;
+            } finally {
+              activeDirs.delete(realTarget);
+            }
           }
         }
       }
@@ -101,8 +153,9 @@ export async function compileTypstPreview(options: {
   file: string;
   text: string;
   signal?: AbortSignal;
+  spawnProcess?: typeof spawn;
 }): Promise<TypstPreviewResult> {
-  const { projectId, root, text, signal } = options;
+  const { projectId, root, text, signal, spawnProcess = spawn } = options;
   if (signal?.aborted) return { ok: false, aborted: true };
   if (typeof text !== 'string' || Buffer.byteLength(text, 'utf8') > MAX_TEXT_BYTES) {
     throw Object.assign(new Error('This source file is too large for live preview.'), { statusCode: 400 });
@@ -119,21 +172,40 @@ export async function compileTypstPreview(options: {
   const onAbort = () => controller.abort();
   signal?.addEventListener('abort', onAbort, { once: true });
 
-  const useStdin = file === main && !main.includes('/');
   let overlay: string | null = null;
+  let waitForExit: Promise<void> | null = null;
   try {
     if (controller.signal.aborted) return { ok: false, aborted: true };
-    let compileRoot = root;
-    if (!useStdin) {
-      overlay = await makeOverlay(root, file, text, controller.signal);
+    const { sourceDir, docDir, mainBase } = await typstPreviewLayout(root, main);
+    if (controller.signal.aborted) return { ok: false, aborted: true };
+    const sourceRoot = sourceDir ? path.resolve(root, ...sourceDir.split('/')) : path.resolve(root);
+    const rawDocRel = path.posix.relative(sourceDir || '.', docDir || '.');
+    const docRel = rawDocRel === '.' ? '' : rawDocRel;
+    const fileRel = relativeInside(sourceRoot, path.resolve(root, ...file.split('/')));
+    const useStdin = file === main && docRel === '';
+    let compileRoot = sourceRoot;
+    if (!useStdin && fileRel !== null) {
+      overlay = await makeOverlay(sourceRoot, fileRel, text, controller.signal);
       if (!overlay || controller.signal.aborted) return { ok: false, aborted: true };
       compileRoot = overlay;
     }
-    const inputArg = useStdin ? '-' : (main.startsWith('-') ? './' + main : main);
+    if (controller.signal.aborted) return { ok: false, aborted: true };
+    const compileCwd = docRel ? path.join(compileRoot, ...docRel.split('/')) : compileRoot;
+    const inputArg = useStdin ? '-' : (mainBase.startsWith('-') ? './' + mainBase : mainBase);
     const args = ['compile', '--root', compileRoot, '--diagnostic-format', 'short', '-f', 'pdf', inputArg, '-'];
 
     return await new Promise<TypstPreviewResult>(resolve => {
       let settled = false;
+      let closed = false;
+      let markClosed!: () => void;
+      const childClosed = new Promise<void>(resolveClose => {
+        markClosed = () => {
+          if (!closed) {
+            closed = true;
+            resolveClose();
+          }
+        };
+      });
       const done = (result: TypstPreviewResult) => {
         if (settled) return;
         settled = true;
@@ -142,10 +214,13 @@ export async function compileTypstPreview(options: {
         resolve(result);
       };
 
-      const child = spawn('typst', args, {
-        cwd: compileRoot,
+      const child = spawnProcess('typst', args, {
+        cwd: compileCwd,
         stdio: ['pipe', 'pipe', 'pipe'],
       });
+      // Only wait for child close in `finally` once spawn succeeded so synchronous
+      // spawn errors clean up the overlay immediately without stalling EXIT_WAIT_MS.
+      waitForExit = childClosed;
       const killChild = () => {
         try { child.kill('SIGKILL'); } catch { /* already exited */ }
         done({ ok: false, aborted: true });
@@ -170,19 +245,21 @@ export async function compileTypstPreview(options: {
         if (stderr.length < 64_000) stderr += chunk.toString('utf8');
       });
       child.on('error', err => {
+        markClosed();
         if (controller.signal.aborted) { done({ ok: false, aborted: true }); return; }
         const missing = (err as NodeJS.ErrnoException).code === 'ENOENT';
         done({ ok: false, error: missing ? 'Typst was not found.' : err.message });
       });
       child.on('close', code => {
+        markClosed();
         if (controller.signal.aborted) { done({ ok: false, aborted: true }); return; }
         if (overflowed) { done({ ok: false, error: 'Preview PDF exceeded the size limit.' }); return; }
         if (code === 0 && chunks.length > 0) {
           done({ ok: true, pdf: Buffer.concat(chunks) });
           return;
         }
-        const rawLines = stderr.split(/\r?\n/).map(line => useStdin ? line.replace(/^<stdin>:/, `${main}:`) : line);
-        const problems = typstProblems(rawLines, { cwd: compileRoot, root: compileRoot, sourceDir: '' })
+        const rawLines = stderr.split(/\r?\n/).map(line => useStdin ? line.replace(/^<stdin>:/, `${mainBase}:`) : line);
+        const problems = typstProblems(rawLines, { cwd: compileCwd, root: compileRoot, sourceDir })
           .map(({ source: _source, ...problem }) => problem);
         done({
           ok: false,
@@ -202,6 +279,14 @@ export async function compileTypstPreview(options: {
     signal?.removeEventListener('abort', onAbort);
     if (inFlight.get(projectId) === controller) inFlight.delete(projectId);
     if (overlay) {
+      if (waitForExit) {
+        let exitTimer: NodeJS.Timeout | undefined;
+        await Promise.race([
+          waitForExit,
+          new Promise<void>(resolve => { exitTimer = setTimeout(resolve, EXIT_WAIT_MS); exitTimer.unref?.(); }),
+        ]);
+        clearTimeout(exitTimer);
+      }
       await fs.promises.rm(overlay, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }).catch(() => undefined);
     }
   }

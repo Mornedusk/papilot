@@ -493,11 +493,95 @@ test('doctor marks a timeout before process cleanup reports a plain exit code', 
         probe.emit('close', 1, null);
       }
     `);
-    const timedOut = await f.run(['--json'], { PAPILOT_AGY_BIN: agy });
+    const timedOut = await f.run(['--json'], { PAPILOT_AGY_BIN: agy }, 30_000);
     assert.equal(timedOut.code, 0, timedOut.stdout);
     assert.equal(item(timedOut.report, 'agent.antigravity').ok, false);
     assert.match(item(timedOut.report, 'agent.antigravity').detail, /timed out/);
     assert.equal(fs.readFileSync(killed, 'utf8'), 'SIGKILL', 'the deadline must still clean up the process tree');
+  } finally { f.cleanup(); }
+});
+
+test('doctor checks the AGY structured catalog with extended budget, legacy retry, and safe exhausted-timeout diagnostics', async () => {
+  const f = fixture();
+  const timeoutsFile = path.join(f.dir, 'agy-timeouts');
+  const attemptsFile = path.join(f.dir, 'agy-attempts');
+  const readTimeouts = () => {
+    const values = fs.existsSync(timeoutsFile) ? fs.readFileSync(timeoutsFile, 'utf8').trim().split('\n').filter(Boolean).map(Number) : [];
+    fs.rmSync(timeoutsFile, { force: true });
+    return values;
+  };
+  try {
+    f.baseTools();
+    // Record per-attempt command timeouts and advance the monotonic clock between
+    // attempts so budget and retry tests run deterministically without sleeping.
+    const paths = path.join(f.app, 'bin/agent-paths.mjs');
+    fs.renameSync(paths, path.join(f.app, 'bin/agent-paths-real.mjs'));
+    fs.writeFileSync(paths, `
+      import fs from 'node:fs';
+      import * as real from './agent-paths-real.mjs';
+      export * from './agent-paths-real.mjs';
+      const baseNow = performance.now(), realSetTimeout = globalThis.setTimeout;
+      let elapsed = 0, recordTimeout = false;
+      performance.now = () => baseNow + elapsed;
+      globalThis.setTimeout = (callback, timeout, ...rest) => {
+        if (recordTimeout) {
+          recordTimeout = false;
+          fs.appendFileSync(${JSON.stringify(timeoutsFile)}, String(Math.round(timeout)) + '\\n');
+        }
+        return realSetTimeout(callback, timeout, ...rest);
+      };
+      export function spawnCommand(file, args, options = {}) {
+        const child = real.spawnCommand(file, args, options);
+        if (file === process.env.PAPILOT_AGY_BIN) {
+          recordTimeout = true;
+          child.once('close', () => { elapsed += Number(process.env.AGY_ELAPSED || 0); });
+        }
+        return child;
+      }
+    `);
+
+    const agy = f.tool('agy', `
+      if (process.argv.slice(2).join(' ') !== '--output-format json models') process.exit(2);
+      console.log(JSON.stringify({
+        status: 'SUCCESS',
+        command: { name: 'models', data: { models: [{ id: 'gemini-4-hydrogen', label: 'Gemini 4 Hydrogen' }] } },
+      }));
+    `);
+    const structured = await f.run(['--json'], { PAPILOT_AGY_BIN: agy });
+    assert.equal(item(structured.report, 'agent.antigravity').ok, true);
+    assert.deepEqual(readTimeouts(), [20000], 'AGY lookup receives an extended per-attempt timeout');
+
+    // Legacy CLI rejects --output-format, then hits a transient internal timeout on plain `agy models`.
+    f.tool('agy', `
+      const count = (fs.existsSync(${JSON.stringify(attemptsFile)}) ? Number(fs.readFileSync(${JSON.stringify(attemptsFile)}, 'utf8')) : 0) + 1;
+      fs.writeFileSync(${JSON.stringify(attemptsFile)}, String(count));
+      if (count === 1) { console.error('Error: unknown flag: --output-format'); process.exit(1); }
+      if (count === 2) { console.error('Error: timed out waiting for available models'); process.exit(1); }
+      if (process.argv.slice(2).join(' ') !== 'models') process.exit(2);
+      console.log('gemini-4-hydrogen\\tGemini 4 Hydrogen');
+    `);
+    const legacyRetried = await f.run(['--json'], { PAPILOT_AGY_BIN: agy, AGY_ELAPSED: '8000' });
+    assert.equal(item(legacyRetried.report, 'agent.antigravity').ok, true);
+    assert.deepEqual(readTimeouts(), [20000, 17000, 9000], 'retries stay bounded by the shared 25s doctor deadline');
+
+    // Exhausted internal catalog timeouts report a clear diagnostic without leaking raw stderr.
+    f.tool('agy', `
+      console.error('Error: timed out waiting for available models\\naccount-secret-value');
+      process.exit(1);
+    `);
+    const exhausted = await f.run(['--json'], { PAPILOT_AGY_BIN: agy });
+    const exhaustedCheck = item(exhausted.report, 'agent.antigravity');
+    assert.equal(exhaustedCheck.ok, false);
+    assert.match(exhaustedCheck.detail, /model catalog lookup timed out after retry/);
+    assert.equal(exhaustedCheck.detail.includes('account-secret-value'), false, 'raw stderr must remain withheld');
+    assert.deepEqual(readTimeouts(), [20000, 20000]);
+
+    // When the overall deadline is already spent, doctor stops retrying instead of launching another probe.
+    const deadlineExceeded = await f.run(['--json'], { PAPILOT_AGY_BIN: agy, AGY_ELAPSED: '26000' });
+    const deadlineCheck = item(deadlineExceeded.report, 'agent.antigravity');
+    assert.equal(deadlineCheck.ok, false);
+    assert.match(deadlineCheck.detail, /timed out$/);
+    assert.deepEqual(readTimeouts(), [20000]);
   } finally { f.cleanup(); }
 });
 
@@ -559,5 +643,34 @@ test('doctor detects Grok in its installer folder and checks only the isolated s
     assert.equal(item(incompatible.report, 'agent.grok').ok, false);
     assert.equal(item(incompatible.report, 'agent.grok').severity, 'warn');
     assert.match(item(incompatible.report, 'agent.grok').fix!, /Update Grok Build CLI/);
+  } finally { f.cleanup(); }
+});
+
+test('doctor and papilot CLI accept Codex 1.0.0 against caret devDependency ranges while rejecting older versions', async () => {
+  const f = fixture();
+  try {
+    f.baseTools();
+    const pkgPath = path.join(f.app, 'package.json');
+    const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
+    pkg.devDependencies = { ...pkg.devDependencies, '@openai/codex': '^0.171.0' };
+    fs.writeFileSync(pkgPath, JSON.stringify(pkg, null, 2));
+
+    const v1 = f.tool('codex', 'if (process.argv.includes("--version")) console.log("codex-cli 1.0.0"); else console.log("Logged in");');
+    const docOk = await f.run(['--json'], { PAPILOT_CODEX_BIN: v1 });
+    assert.equal(item(docOk.report, 'agent.codex').ok, true, JSON.stringify(item(docOk.report, 'agent.codex')));
+
+    // papilot codex --version accepts 1.0.0 from PATH without attempting to reinstall.
+    const cliOut = execFileSync(process.execPath, [path.join(f.app, 'bin/papilot.mjs'), 'codex', '--version'], {
+      env: { ...f.env, PAPILOT_INSTALL_METHOD: 'managed' },
+      cwd: f.dir,
+      encoding: 'utf8',
+    });
+    assert.match(cliOut, /codex-cli 1\.0\.0/);
+
+    // Older versions below the caret range are still rejected.
+    const old = f.tool('old-codex', 'if (process.argv.includes("--version")) console.log("codex-cli 0.1.0"); else console.log("Logged in");');
+    const docOld = await f.run(['--json'], { PAPILOT_CODEX_BIN: old });
+    assert.equal(item(docOld.report, 'agent.codex').ok, false);
+    assert.doesNotMatch(item(docOld.report, 'agent.codex').fix || '', /\^/);
   } finally { f.cleanup(); }
 });

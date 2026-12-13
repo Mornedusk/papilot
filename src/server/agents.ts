@@ -9,6 +9,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import type { AccountInfo, ModelInfo, Options, PermissionResult, SDKMessage, SDKRateLimitInfo, SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
+import { agyEnvironment, listAgyModels, type AgyModel } from '../../bin/agy-cli.mjs';
 import { AGENT_NAMES, type TaskPermissions, type TaskPermissionOption } from '../shared.ts';
 import { DATA, ROOT } from './paths.ts';
 import { readInlineImage } from './attachments.ts';
@@ -683,19 +684,15 @@ export class AntigravityAgent extends Adapter {
     try { this.conversations = JSON.parse(fs.readFileSync(this.file, 'utf8')); } catch { /* None yet. */ }
   }
   detect() { return Boolean(findExecutable(this.binary)); }
-  // Some regions need a proxy for Antigravity; PAPILOT_AGY_PROXY applies only to agy.
-  private env() {
-    const proxy = process.env.PAPILOT_AGY_PROXY;
-    const env = { ...process.env, PATH: agentPath() };
-    return proxy ? { ...env, HTTPS_PROXY: proxy, HTTP_PROXY: proxy, https_proxy: proxy, http_proxy: proxy, NO_PROXY: '127.0.0.1,localhost' } : env;
-  }
   private async loadModels() {
     if (this.modelsRead) return this.modelsRead;
     this.modelsRead = (async () => {
-      const stdout = await this.execute(findExecutable(this.binary) || this.binary, ['models'], { env: this.env(), timeout: 60000 });
+      const executable = findExecutable(this.binary) || this.binary;
+      const env = agyEnvironment();
+      const models = await listAgyModels(args => this.execute(executable, args, { env, timeout: 60000 }));
       let preferred = '';
       try { preferred = JSON.parse(fs.readFileSync(path.join(os.homedir(), '.gemini/antigravity-cli/settings.json'), 'utf8')).model || ''; } catch { /* No saved choice. */ }
-      this.catalog = groupModels(stdout, preferred);
+      this.catalog = groupModels(models, preferred);
       this.ready = true;
     })();
     try { await this.modelsRead; }
@@ -716,7 +713,7 @@ export class AntigravityAgent extends Adapter {
     if (this.quota && Date.now() - this.quota.at < 30_000) return this.quota.result;
     const revision = this.quotaRevision;
     this.quotaRead = (async () => {
-      const stdout = await this.execute(findExecutable(this.binary) || this.binary, ['--print', '/usage', '--output-format', 'json'], { env: this.env(), timeout: 20_000 });
+      const stdout = await this.execute(findExecutable(this.binary) || this.binary, ['--print', '/usage', '--output-format', 'json'], { env: agyEnvironment(), timeout: 20_000 });
       const result = antigravityLimits(JSON.parse(stdout));
       if (revision === this.quotaRevision) this.quota = { at: Date.now(), result };
       return result;
@@ -793,7 +790,7 @@ export class AntigravityAgent extends Adapter {
     const model = entry ? entry.ids[effort || entry.defaultEffort || ''] || Object.values(entry.ids)[0] : thread.model;
     // agy has no separate system prompt: the first turn carries Papilot's instructions.
     const prompt = conversation ? text : `${thread.instructions}\n\n---\n\n${text}`;
-    const child = this.launch(findExecutable(this.binary) || this.binary, ['--input-format', 'stream-json', '--output-format', 'stream-json', '--mode', permissions === 'plan' ? 'plan' : 'accept-edits', '--settings', JSON.stringify(settings), ...(model ? ['--model', model] : []), ...(conversation ? ['--conversation', conversation] : [])], { cwd: thread.cwd, env: this.env() });
+    const child = this.launch(findExecutable(this.binary) || this.binary, ['--input-format', 'stream-json', '--output-format', 'stream-json', '--mode', permissions === 'plan' ? 'plan' : 'accept-edits', '--settings', JSON.stringify(settings), ...(model ? ['--model', model] : []), ...(conversation ? ['--conversation', conversation] : [])], { cwd: thread.cwd, env: agyEnvironment() });
     let stopped = false, result: { status?: string; error?: string; denied_actions?: { display_name?: string; action?: string }[] } | null = null, stderr = '';
     turn.stop = () => { stopped = true; child.kill('SIGINT'); setTimeout(() => child.kill('SIGKILL'), 5000).unref(); };
     const texts = new Map<number, string>();
@@ -872,12 +869,10 @@ export class AntigravityAgent extends Adapter {
 
 // `agy models` lists effort variants as separate models ("Gemini 4 Argon (High)");
 // group them so effort is chosen like other agents' reasoning effort.
-export function groupModels(listing: string, preferred = '') {
+export function groupModels(models: AgyModel[], preferred = '') {
   const order = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
   const groups = new Map<string, { model: string; displayName: string; efforts: string[]; ids: Record<string, string>; isDefault: boolean; defaultEffort: string | null }>();
-  for (const line of listing.split('\n')) {
-    const [id, name] = line.split('\t').map(part => part?.trim());
-    if (!id || !name || id.includes(' ')) continue;
+  for (const { id, label: name } of models) {
     const variant = /^(.*) \((Minimal|Low|Medium|High|XHigh|Max)\)$/.exec(name), level = variant?.[2].toLowerCase();
     const base = variant && id.endsWith('-' + level) ? id.slice(0, -level!.length - 1) : id;
     const group = groups.get(base) || { model: base, displayName: variant && id !== base ? variant[1] : name, efforts: [], ids: {}, isDefault: false, defaultEffort: null };

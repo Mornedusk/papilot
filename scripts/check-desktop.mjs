@@ -8,6 +8,7 @@ import { execFileSync } from 'node:child_process';
 import { createServer } from 'node:net';
 import http from 'node:http';
 import { buildLayer } from './desktop-layer.mjs';
+import { CLOUDFLARED_VERSION, cloudflaredAssetFor, cloudflaredBinaryName } from '../bin/cloudflared-assets.mjs';
 import { findCommand } from '../engine/src/core/platform.mjs';
 import { _electron as electron, expect } from './playwright.mjs';
 import { selectOption, selectedValue } from './select.mjs';
@@ -20,6 +21,18 @@ const data = fs.mkdtempSync(path.join(os.tmpdir(), 'papilot-desktop-test-'));
 if (process.platform === 'win32') fs.writeFileSync(path.join(data, 'environment.json'), JSON.stringify({ kind: 'native' }));
 const env = { ...process.env, PAPILOT_DESKTOP_DATA: data, PAPILOT_DESKTOP_NODE: process.execPath, PAPILOT_UPDATE_PROBE: '1', LANG: 'en_US.UTF-8' };
 delete env.ELECTRON_RUN_AS_NODE;
+for (const key of [
+  'PAPILOT_CONNECT_DISABLED', 'VITE_PAPILOT_CONNECT_DISABLED',
+  'PAPILOT_CONNECT_ENABLED', 'VITE_PAPILOT_CONNECT_ENABLED',
+  'PAPILOT_CLERK_PUBLISHABLE_KEY', 'VITE_PAPILOT_CLERK_PUBLISHABLE_KEY',
+  'PAPILOT_RELAY_URL', 'VITE_PAPILOT_RELAY_URL',
+  'PAPILOT_CLERK_OAUTH_CLIENT_ID', 'VITE_PAPILOT_CLERK_OAUTH_CLIENT_ID',
+  'PAPILOT_CLERK_JWT_TEMPLATE', 'VITE_PAPILOT_CLERK_JWT_TEMPLATE',
+  'PAPILOT_HOSTED_APP_URL', 'VITE_PAPILOT_HOSTED_APP_URL',
+  'PAPILOT_CLOUDFLARED_PATH',
+]) {
+  delete env[key];
+}
 // Linux window buttons follow the desktop's layout. Give the app a known one
 // (KDE's kwinrc: close, minimize, maximize on the left) so the checks below
 // cover reading it.
@@ -56,6 +69,11 @@ if (packaged) {
   assert.match(execFileSync(node, ['--version'], { encoding: 'utf8' }), /^v\d+\./);
   assert.equal(execFileSync(node, ['-p', 'process.arch'], { encoding: 'utf8' }).trim(), process.arch);
   assert.match(execFileSync(node, [path.join(resources, 'runtime/lib/node_modules/npm/bin/npm-cli.js'), '--version'], { encoding: 'utf8' }), /^\d+\./);
+  if (cloudflaredAssetFor()) {
+    const bundledCloudflared = path.join(resources, 'runtime/bin', cloudflaredBinaryName());
+    assert.ok(fs.existsSync(bundledCloudflared), 'the installer bundles cloudflared');
+    assert.ok(execFileSync(bundledCloudflared, ['--version'], { encoding: 'utf8' }).includes(CLOUDFLARED_VERSION), 'the bundled cloudflared matches the pinned version');
+  }
   // Codex is a host tool; the installer does not carry it.
   assert.ok(!fs.existsSync(path.join(server, 'node_modules/@openai/codex')), 'the installer does not bundle Codex');
   const help = execFileSync(node, ['--import', pathToFileURL(path.join(server, 'node_modules/tsx/dist/loader.mjs')).href, path.join(server, 'engine/src/cli.ts'), '--help'], { encoding: 'utf8', cwd: data, env });
@@ -90,6 +108,13 @@ try {
   const state = await (await fetch(`${origin}/api/state`)).json();
   assert.ok(state.csrf); assert.equal('viewer' in state, false, 'Desktop uses the single-user workspace');
   assert.equal(state.projects.length, 1, 'First launch includes the demo paper');
+  if (packaged && cloudflaredAssetFor()) {
+    const connectStatus = await (await fetch(`${origin}/api/connect/status`)).json();
+    assert.equal(connectStatus.enabled, true, 'Papilot Connect uses production defaults out of the box');
+    assert.equal(connectStatus.tunnel?.cloudflared?.available, true, 'Packaged desktop detects bundled cloudflared');
+    assert.equal(connectStatus.tunnel?.cloudflared?.source, 'bundled', 'Packaged desktop reports bundled cloudflared source');
+    assert.equal(connectStatus.tunnel?.cloudflared?.version, CLOUDFLARED_VERSION);
+  }
   await dismissInitialSetup(page);
   const demo = state.projects[0];
   const manuscript = await (await fetch(`${origin}/api/projects/${demo.id}/manuscript`)).json();

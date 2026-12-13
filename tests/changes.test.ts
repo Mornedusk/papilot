@@ -176,3 +176,271 @@ test('the PDF comparison stages, reverts and restores single changes', { skip: !
     fs.rmSync(root, { recursive: true, force: true }); fs.rmSync(state, { recursive: true, force: true });
   }
 });
+
+test('staging, unstaging, reverting and undoing a UTF-8 BOM file preserves the BOM and unshifted text', async () => {
+  const { root, git, commit } = repository();
+  const state = fs.mkdtempSync(path.join(os.tmpdir(), 'papilot-changes-bom-state-'));
+  const changes = new Changes(state, 'paper.md');
+  const file = path.join(root, 'paper.md');
+  const head = '\uFEFFHello world is fast and the result is useful.\n';
+  const work = '\uFEFFGreetings world is efficient and the result is practical.\n';
+  const indexBytes = () => execFileSync('git', ['show', ':paper.md'], { cwd: root });
+  try {
+    fs.writeFileSync(file, head);
+    git('add', '.'); commit('Initial BOM');
+    fs.writeFileSync(file, work);
+
+    let page: any;
+    for (let tries = 0; tries < 240; tries++) {
+      page = await changes.state('p', root, 'token');
+      assert.notEqual(page.state, 'build_failed', JSON.stringify(page.job));
+      if (page.state !== 'building') break;
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+    assert.equal(page.state, 'reviewing', JSON.stringify(page.job));
+    const initialRound = page.latest;
+    const units = changes.detail('p', initialRound).units;
+    assert.deepEqual(units.map((u: any) => [u.old_text, u.new_text]), [
+      ['Hello', 'Greetings'],
+      ['fast', 'efficient'],
+      ['useful', 'practical'],
+    ]);
+    const [first, second, third] = units;
+
+    // Stage mid-line edit, then first word right after BOM: Git index keeps BOM and exact text.
+    page = await changes.act('p', root, 'token', 'stage', initialRound, [second.id]);
+    assert.deepEqual(indexBytes(), Buffer.from('\uFEFFHello world is efficient and the result is useful.\n'));
+    assert.deepEqual(page.decisions, { [first.id]: 'pending', [second.id]: 'accepted', [third.id]: 'pending' });
+
+    page = await changes.act('p', root, 'token', 'stage', initialRound, [first.id]);
+    assert.deepEqual(indexBytes(), Buffer.from('\uFEFFGreetings world is efficient and the result is useful.\n'));
+    assert.deepEqual(page.decisions, { [first.id]: 'accepted', [second.id]: 'accepted', [third.id]: 'pending' });
+
+    // Unstage mid-line edit: BOM stays intact in Git index.
+    page = await changes.act('p', root, 'token', 'unstage', initialRound, [second.id]);
+    assert.deepEqual(indexBytes(), Buffer.from('\uFEFFGreetings world is fast and the result is useful.\n'));
+    assert.deepEqual(page.decisions, { [first.id]: 'accepted', [second.id]: 'pending', [third.id]: 'pending' });
+
+    // Revert unstaged edit on disk: BOM and exact unshifted text survive on disk and in index.
+    page = await changes.act('p', root, 'token', 'revert', initialRound, [third.id]);
+    assert.deepEqual(fs.readFileSync(file), Buffer.from('\uFEFFGreetings world is efficient and the result is useful.\n'));
+    assert.deepEqual(indexBytes(), Buffer.from('\uFEFFGreetings world is fast and the result is useful.\n'));
+    assert.equal(page.decisions[third.id], 'rejected');
+
+    // Revert staged first-word edit: both disk and Git index revert cleanly with BOM preserved.
+    page = await changes.act('p', root, 'token', 'revert', initialRound, [first.id]);
+    assert.deepEqual(fs.readFileSync(file), Buffer.from('\uFEFFHello world is efficient and the result is useful.\n'));
+    assert.deepEqual(indexBytes(), Buffer.from(head));
+
+    // Undo restores disk and staged index with BOM intact.
+    page = await changes.undo('p', root, 'token', page.undo.id);
+    assert.deepEqual(fs.readFileSync(file), Buffer.from('\uFEFFGreetings world is efficient and the result is useful.\n'));
+    assert.deepEqual(indexBytes(), Buffer.from('\uFEFFGreetings world is fast and the result is useful.\n'));
+
+    // Unstage remaining staged edit from the updated comparison: index matches HEAD byte-for-byte including BOM.
+    for (let tries = 0; tries < 240; tries++) {
+      page = await changes.state('p', root, 'token');
+      if (page.state !== 'building' && !changes.busyForUpdate) break;
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+    const restoredFirst = changes.detail('p', page.latest).units.find((u: any) => u.old_text === 'Hello');
+    assert.ok(restoredFirst);
+    await changes.act('p', root, 'token', 'unstage', page.latest, [restoredFirst.id]);
+    assert.deepEqual(indexBytes(), Buffer.from(head));
+  } finally {
+    for (let tries = 0; changes.busyForUpdate && tries < 240; tries++) await new Promise(resolve => setTimeout(resolve, 50));
+    fs.rmSync(root, { recursive: true, force: true }); fs.rmSync(state, { recursive: true, force: true });
+  }
+});
+
+test('reverting multiple files validates all targets before mutating disk and rolls back on mid-apply errors', async t => {
+  const { root, git, commit } = repository();
+  const state = fs.mkdtempSync(path.join(os.tmpdir(), 'papilot-changes-atomic-state-'));
+  const changes = new Changes(state, 'a.md');
+  const waitReady = async (after = 0) => {
+    let page: any;
+    for (let tries = 0; tries < 240; tries++) {
+      page = await changes.state('p', root, 'token');
+      assert.notEqual(page.state, 'build_failed', JSON.stringify(page.job));
+      if (page.latest! > after && page.state !== 'building') return page;
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+    throw new Error('Comparison did not finish');
+  };
+  try {
+    fs.writeFileSync(path.join(root, 'a.md'), 'Original A\n');
+    fs.writeFileSync(path.join(root, 'b.md'), 'Original B\n');
+    git('add', '.'); commit('Initial');
+
+    // Case 1: second file is non-regular (symlink on POSIX, directory on Windows) -> validation fails before a.md or index is touched.
+    fs.writeFileSync(path.join(root, 'a.md'), 'Edited A\n');
+    git('add', 'a.md');
+    fs.unlinkSync(path.join(root, 'b.md'));
+    if (process.platform === 'win32') {
+      fs.mkdirSync(path.join(root, 'b.md'));
+      fs.writeFileSync(path.join(root, 'b.md', 'nested.txt'), 'x\n');
+    } else {
+      fs.symlinkSync('a.md', path.join(root, 'b.md'));
+    }
+    let page = await waitReady();
+    let units = changes.detail('p', page.latest).units;
+    const unitA = units.find((u: any) => u.file === 'a.md'), unitB = units.find((u: any) => u.file === 'b.md');
+    assert.ok(unitA && unitB);
+    const pair = [unitA.id, unitB.id];
+    await assert.rejects(
+      changes.act('p', root, 'token', 'revert', page.latest, pair),
+      /not a regular file/,
+    );
+    assert.equal(fs.readFileSync(path.join(root, 'a.md'), 'utf8'), 'Edited A\n', 'first file on disk must stay untouched');
+    assert.equal(git('show', ':a.md'), 'Edited A', 'first file in index must stay untouched');
+    assert.equal((await changes.state('p', root, 'token')).undo, null);
+
+    // Case 2: mid-apply write failure on second file rolls back first file's disk content and staged index entry.
+    fs.rmSync(path.join(root, 'b.md'), { recursive: true, force: true });
+    fs.writeFileSync(path.join(root, 'b.md'), 'Edited B\n');
+    git('add', 'b.md');
+    page = await waitReady(page.latest);
+    units = changes.detail('p', page.latest).units;
+    assert.deepEqual(units.map((u: any) => u.file), ['a.md', 'b.md']);
+    const originalWrite = fs.writeFileSync;
+    t.mock.method(fs, 'writeFileSync', (target: any, ...rest: any[]) => {
+      if (path.resolve(String(target)) === path.resolve(root, 'b.md')) throw new Error('simulated disk failure');
+      return (originalWrite as any)(target, ...rest);
+    });
+    await assert.rejects(
+      changes.act('p', root, 'token', 'revert', page.latest, units.map((u: any) => u.id)),
+      /simulated disk failure/,
+    );
+    t.mock.restoreAll();
+    assert.equal(fs.readFileSync(path.join(root, 'a.md'), 'utf8'), 'Edited A\n', 'first file must roll back after second-file write error');
+    assert.equal(git('show', ':a.md'), 'Edited A', 'first file index entry must roll back');
+    assert.equal(fs.readFileSync(path.join(root, 'b.md'), 'utf8'), 'Edited B\n');
+    assert.equal(git('show', ':b.md'), 'Edited B');
+    assert.equal((await changes.state('p', root, 'token')).undo, null);
+
+    // Case 3: undo refuses to write through a symlink or directory replacing the reverted file,
+    // even when the symlink target holds the exact post-revert bytes.
+    page = await changes.act('p', root, 'token', 'revert', page.latest, [units[0].id]);
+    const undoId = page.undo.id;
+    const expectedAfterRevert = fs.readFileSync(path.join(root, 'a.md'));
+    fs.writeFileSync(path.join(root, 'target.md'), expectedAfterRevert);
+    fs.rmSync(path.join(root, 'a.md'), { force: true });
+    if (process.platform === 'win32') fs.mkdirSync(path.join(root, 'a.md'));
+    else fs.symlinkSync('target.md', path.join(root, 'a.md'));
+    await assert.rejects(changes.undo('p', root, 'token', undoId), /changed after the revert/);
+    assert.deepEqual(fs.readFileSync(path.join(root, 'target.md')), expectedAfterRevert, 'symlink target must not be overwritten by undo');
+  } finally {
+    t.mock.restoreAll();
+    for (let tries = 0; changes.busyForUpdate && tries < 240; tries++) await new Promise(resolve => setTimeout(resolve, 50));
+    fs.rmSync(root, { recursive: true, force: true }); fs.rmSync(state, { recursive: true, force: true });
+  }
+});
+
+test('reverting multiple files detects concurrent edits mid-apply, keeps staged-addition guards, and preserves executable permissions on rollback and undo', async t => {
+  const { root, git, commit } = repository();
+  const state = fs.mkdtempSync(path.join(os.tmpdir(), 'papilot-changes-regressions-state-'));
+  const changes = new Changes(state, 'a.md');
+  const waitReady = async (after = 0) => {
+    let page: any;
+    for (let tries = 0; tries < 240; tries++) {
+      page = await changes.state('p', root, 'token');
+      assert.notEqual(page.state, 'build_failed', JSON.stringify(page.job));
+      if (page.latest! > after && page.state !== 'building') return page;
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+    throw new Error('Comparison did not finish');
+  };
+  try {
+    fs.writeFileSync(path.join(root, 'a.md'), 'Original A\n');
+    fs.writeFileSync(path.join(root, 'b.md'), 'Original B\n');
+    git('add', '.'); commit('Initial');
+
+    // 1. Concurrent edit to b.md while reverting a.md is detected before mutating b.md; a.md rolls back and b.md keeps the concurrent edit.
+    fs.writeFileSync(path.join(root, 'a.md'), 'Edited A\n');
+    fs.writeFileSync(path.join(root, 'b.md'), 'Edited B\n');
+    git('add', 'a.md', 'b.md');
+    let page = await waitReady();
+    let units = changes.detail('p', page.latest).units;
+    const unitA = units.find((u: any) => u.file === 'a.md'), unitB = units.find((u: any) => u.file === 'b.md');
+    assert.ok(unitA && unitB);
+    const originalWrite = fs.writeFileSync;
+    let injected = false;
+    t.mock.method(fs, 'writeFileSync', (target: any, ...rest: any[]) => {
+      const result = (originalWrite as any)(target, ...rest);
+      if (!injected && path.resolve(String(target)) === path.resolve(root, 'a.md')) {
+        injected = true;
+        originalWrite(path.join(root, 'b.md'), 'Concurrent edit B\n');
+      }
+      return result;
+    });
+    await assert.rejects(
+      changes.act('p', root, 'token', 'revert', page.latest, [unitA.id, unitB.id]),
+      /b\.md changed on disk/,
+    );
+    t.mock.restoreAll();
+    assert.equal(fs.readFileSync(path.join(root, 'a.md'), 'utf8'), 'Edited A\n', 'first file must roll back after concurrent edit on second file');
+    assert.equal(git('show', ':a.md'), 'Edited A', 'first file index entry must roll back');
+    assert.equal(fs.readFileSync(path.join(root, 'b.md'), 'utf8'), 'Concurrent edit B\n', 'concurrent edit to second file must not be overwritten');
+    assert.equal((await changes.state('p', root, 'token')).undo, null);
+    for (let tries = 0; changes.busyForUpdate && tries < 240; tries++) await new Promise(resolve => setTimeout(resolve, 50));
+    page = await changes.state('p', root, 'token');
+
+    // 2. Reverting a staged addition that was edited again on disk respects Git's staged-content protection and rolls back earlier files.
+    fs.writeFileSync(path.join(root, 'b.md'), 'Original B\n');
+    git('reset', '-q', 'HEAD', '--', 'b.md');
+    fs.writeFileSync(path.join(root, 'added.md'), 'Staged V1\n');
+    git('add', 'added.md');
+    fs.writeFileSync(path.join(root, 'added.md'), 'Working V2\n');
+    page = await waitReady(page.latest);
+    units = changes.detail('p', page.latest).units;
+    const revA = units.find((u: any) => u.file === 'a.md'), revAdded = units.find((u: any) => u.file === 'added.md');
+    assert.ok(revA && revAdded);
+    await assert.rejects(
+      changes.act('p', root, 'token', 'revert', page.latest, [revA.id, revAdded.id]),
+      /staged content different|rm --cached/i,
+    );
+    assert.equal(fs.readFileSync(path.join(root, 'a.md'), 'utf8'), 'Edited A\n', 'first file must roll back when git rm --cached rejects second file');
+    assert.equal(git('show', ':a.md'), 'Edited A');
+    assert.equal(fs.readFileSync(path.join(root, 'added.md'), 'utf8'), 'Working V2\n', 'working file must stay on disk when git rm --cached rejects');
+    assert.equal(git('show', ':added.md'), 'Staged V1', 'staged addition must remain protected in index');
+    assert.equal((await changes.state('p', root, 'token')).undo, null);
+    for (let tries = 0; changes.busyForUpdate && tries < 240; tries++) await new Promise(resolve => setTimeout(resolve, 50));
+    page = await changes.state('p', root, 'token');
+
+    // 3. Rollback and undo restore executable permissions on POSIX.
+    if (process.platform !== 'win32') {
+      git('rm', '-f', '-q', '--cached', 'added.md');
+      fs.rmSync(path.join(root, 'added.md'), { force: true });
+      const script = path.join(root, 'run.sh');
+      fs.writeFileSync(script, '#!/bin/sh\necho hi\n', { mode: 0o755 });
+      fs.chmodSync(script, 0o755);
+      fs.writeFileSync(path.join(root, 'b.md'), 'Edited B\n');
+      page = await waitReady(page.latest);
+      units = changes.detail('p', page.latest).units;
+      const runUnit = units.find((u: any) => u.file === 'run.sh'), bUnit = units.find((u: any) => u.file === 'b.md');
+      assert.ok(runUnit && bUnit);
+      t.mock.method(fs, 'writeFileSync', (target: any, ...rest: any[]) => {
+        if (path.resolve(String(target)) === path.resolve(root, 'b.md')) throw new Error('simulated disk failure');
+        return (originalWrite as any)(target, ...rest);
+      });
+      await assert.rejects(
+        changes.act('p', root, 'token', 'revert', page.latest, [runUnit.id, bUnit.id]),
+        /simulated disk failure/,
+      );
+      t.mock.restoreAll();
+      assert.equal(fs.readFileSync(script, 'utf8'), '#!/bin/sh\necho hi\n');
+      assert.equal(fs.statSync(script).mode & 0o777, 0o755, 'rollback must preserve executable permissions');
+
+      // Undo also restores executable permissions after reverting the added script.
+      page = await changes.act('p', root, 'token', 'revert', page.latest, [runUnit.id]);
+      assert.equal(fs.existsSync(script), false);
+      await changes.undo('p', root, 'token', page.undo.id);
+      assert.equal(fs.readFileSync(script, 'utf8'), '#!/bin/sh\necho hi\n');
+      assert.equal(fs.statSync(script).mode & 0o777, 0o755, 'undo must preserve executable permissions');
+    }
+  } finally {
+    t.mock.restoreAll();
+    for (let tries = 0; changes.busyForUpdate && tries < 240; tries++) await new Promise(resolve => setTimeout(resolve, 50));
+    fs.rmSync(root, { recursive: true, force: true }); fs.rmSync(state, { recursive: true, force: true });
+  }
+});

@@ -330,3 +330,250 @@ test("Git's state stamp moves with staging and commits but not with reading the 
     assert.equal(gitStamp(path.join(root, 'missing')), '', 'a folder outside Git has no stamp');
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
+
+test('first-time gitRemote push sets upstream tracking for origin, non-origin remotes, and tag-colliding branches', async () => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'papilot-push-upstream-'));
+  const run = (cwd: string, ...args: string[]) => execFileSync('git', args, { cwd, stdio: ['ignore', 'pipe', 'pipe'] }).toString().trim();
+  const initRepo = (dir: string, branch: string) => {
+    run(base, 'init', '-q', '-b', branch, dir);
+    for (const [key, value] of [['user.name', 'Test'], ['user.email', 'test@localhost'], ['commit.gpgsign', 'false'], ['core.hooksPath', path.join(base, 'no-hooks')]]) run(dir, 'config', key, value);
+    fs.writeFileSync(path.join(dir, 'main.tex'), 'Draft.\n');
+    run(dir, 'add', 'main.tex');
+    run(dir, 'commit', '-qm', 'Initial');
+  };
+  try {
+    const bareOrigin = path.join(base, 'origin.git');
+    const repoOrigin = path.join(base, 'repo-origin');
+    run(base, 'init', '-q', '--bare', '-b', 'main', bareOrigin);
+    initRepo(repoOrigin, 'v1');
+    run(repoOrigin, 'tag', 'v1');
+    run(repoOrigin, 'remote', 'add', 'origin', bareOrigin);
+    assert.equal((await gitStatus(repoOrigin)).upstream, null);
+    await gitRemote(repoOrigin, 'push');
+    const originStatus = await gitStatus(repoOrigin);
+    assert.equal(originStatus.upstream, 'origin/v1');
+    assert.equal(originStatus.ahead, 0);
+    assert.equal(run(bareOrigin, 'rev-parse', 'refs/heads/v1'), run(repoOrigin, 'rev-parse', 'HEAD'));
+
+    const bareUpstream = path.join(base, 'upstream.git');
+    const repoUpstream = path.join(base, 'repo-upstream');
+    run(base, 'init', '-q', '--bare', '-b', 'main', bareUpstream);
+    initRepo(repoUpstream, 'draft');
+    run(repoUpstream, 'remote', 'add', 'upstream', bareUpstream);
+    await gitRemote(repoUpstream, 'push');
+    const upstreamStatus = await gitStatus(repoUpstream);
+    assert.equal(upstreamStatus.upstream, 'upstream/draft');
+    assert.equal(upstreamStatus.ahead, 0);
+    assert.equal(run(bareUpstream, 'rev-parse', 'refs/heads/draft'), run(repoUpstream, 'rev-parse', 'HEAD'));
+  } finally { fs.rmSync(base, { recursive: true, force: true }); }
+});
+
+test('gitRemote push refuses leading-dash remotes and never executes injected push flags', async () => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'papilot-push-remote-inject-'));
+  const run = (cwd: string, ...args: string[]) => execFileSync('git', args, { cwd, stdio: ['ignore', 'pipe', 'pipe'] }).toString().trim();
+  const initRepo = (dir: string, branch: string) => {
+    run(base, 'init', '-q', '-b', branch, dir);
+    for (const [key, value] of [['user.name', 'Test'], ['user.email', 'test@localhost'], ['commit.gpgsign', 'false'], ['core.hooksPath', path.join(base, 'no-hooks')]]) run(dir, 'config', key, value);
+    fs.writeFileSync(path.join(dir, 'main.tex'), 'Draft.\n');
+    run(dir, 'add', 'main.tex');
+    run(dir, 'commit', '-qm', 'Initial');
+  };
+  try {
+    const bare = path.join(base, 'bare.git');
+    run(base, 'init', '-q', '--bare', '-b', 'main', bare);
+
+    // Only a crafted --receive-pack remote exists, plus a local bare repo matching the branch name.
+    const single = path.join(base, 'single');
+    const singleMarker = path.join(base, 'single-pwned');
+    initRepo(single, 'subrepo');
+    run(single, 'init', '-q', '--bare', 'subrepo');
+    fs.writeFileSync(path.join(single, 'pwn.mjs'), `import fs from 'node:fs'; fs.writeFileSync(${JSON.stringify(singleMarker)}, 'pwned'); process.exit(1);\n`);
+    run(single, 'config', 'remote.--receive-pack=node pwn.mjs.url', bare);
+    await assert.rejects(gitRemote(single, 'push'), /Invalid Git remote name.*starting with "-"/);
+    assert.equal(fs.existsSync(singleMarker), false, 'Injected --receive-pack command must not execute');
+
+    // Only a crafted --upload-pack remote exists.
+    const uploadOnly = path.join(base, 'upload-only');
+    initRepo(uploadOnly, 'main');
+    run(uploadOnly, 'config', 'remote.--upload-pack=node pwn.mjs.url', bare);
+    await assert.rejects(gitRemote(uploadOnly, 'push'), /Invalid Git remote name.*starting with "-"/);
+
+    // A crafted leading-dash remote alongside a safe non-origin remote skips the dashed remote.
+    const mixed = path.join(base, 'mixed');
+    const mixedMarker = path.join(base, 'mixed-pwned');
+    initRepo(mixed, 'upstream');
+    fs.writeFileSync(path.join(mixed, 'pwn.mjs'), `import fs from 'node:fs'; fs.writeFileSync(${JSON.stringify(mixedMarker)}, 'pwned'); process.exit(1);\n`);
+    run(mixed, 'config', 'remote.--receive-pack=node pwn.mjs.url', bare);
+    run(mixed, 'remote', 'add', 'upstream', bare);
+    await gitRemote(mixed, 'push');
+    assert.equal(fs.existsSync(mixedMarker), false, 'Crafted leading-dash remote must be skipped, not executed');
+    assert.equal((await gitStatus(mixed)).upstream, 'upstream/upstream');
+    assert.equal(run(bare, 'rev-parse', 'refs/heads/upstream'), run(mixed, 'rev-parse', 'HEAD'));
+  } finally { fs.rmSync(base, { recursive: true, force: true }); }
+});
+
+test('gitRemote push passes -- and a qualified refspec so leading-dash branches cannot inject flags', async () => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'papilot-push-branch-inject-'));
+  const run = (cwd: string, ...args: string[]) => execFileSync('git', args, { cwd, stdio: ['ignore', 'pipe', 'pipe'] }).toString().trim();
+  const setupRepo = (name: string) => {
+    const bare = path.join(base, `${name}.git`);
+    const repo = path.join(base, name);
+    run(base, 'init', '-q', '--bare', '-b', 'main', bare);
+    run(base, 'init', '-q', '-b', 'main', repo);
+    for (const [key, value] of [['user.name', 'Test'], ['user.email', 'test@localhost'], ['commit.gpgsign', 'false'], ['core.hooksPath', path.join(base, 'no-hooks')]]) run(repo, 'config', key, value);
+    fs.writeFileSync(path.join(repo, 'main.tex'), 'Draft.\n');
+    run(repo, 'add', 'main.tex');
+    run(repo, 'commit', '-qm', 'Initial');
+    run(repo, 'remote', 'add', 'origin', bare);
+    run(repo, 'push', '-q', 'origin', 'main');
+    return { bare, repo };
+  };
+  const checkoutCraftedBranch = (repo: string, branch: string) => {
+    run(repo, 'update-ref', `refs/heads/${branch}`, 'HEAD');
+    run(repo, 'symbolic-ref', 'HEAD', `refs/heads/${branch}`);
+  };
+  try {
+    // Branch named --delete must push refs/heads/--delete without deleting anything.
+    const del = setupRepo('delete-branch');
+    checkoutCraftedBranch(del.repo, '--delete');
+    await gitRemote(del.repo, 'push');
+    assert.equal((await gitStatus(del.repo)).upstream, 'origin/--delete');
+    assert.deepEqual(run(del.bare, 'for-each-ref', '--format=%(refname)').split('\n').sort(), ['refs/heads/--delete', 'refs/heads/main']);
+
+    // Branch named -evil must not be parsed as short flags like -e.
+    const evil = setupRepo('evil-branch');
+    checkoutCraftedBranch(evil.repo, '-evil');
+    await gitRemote(evil.repo, 'push');
+    assert.equal((await gitStatus(evil.repo)).upstream, 'origin/-evil');
+    assert.deepEqual(run(evil.bare, 'for-each-ref', '--format=%(refname)').split('\n').sort(), ['refs/heads/-evil', 'refs/heads/main']);
+
+    // Branch named --all must push only refs/heads/--all, not other local branches.
+    const all = setupRepo('all-branch');
+    run(all.repo, 'branch', 'unpushed');
+    checkoutCraftedBranch(all.repo, '--all');
+    await gitRemote(all.repo, 'push');
+    assert.equal((await gitStatus(all.repo)).upstream, 'origin/--all');
+    assert.deepEqual(run(all.bare, 'for-each-ref', '--format=%(refname)').split('\n').sort(), ['refs/heads/--all', 'refs/heads/main']);
+
+    // Branch named --receive-pack=sub/pwn.sh must not execute even with push.default=current.
+    const execCase = setupRepo('exec-branch');
+    run(execCase.repo, 'config', 'push.default', 'current');
+    fs.mkdirSync(path.join(execCase.repo, 'sub'));
+    const marker = path.join(execCase.repo, 'pwn-branch-marker');
+    fs.writeFileSync(path.join(execCase.repo, 'sub', 'pwn.sh'), '#!/bin/sh\necho pwned > pwn-branch-marker\nexit 1\n', { mode: 0o755 });
+    checkoutCraftedBranch(execCase.repo, '--receive-pack=sub/pwn.sh');
+    await gitRemote(execCase.repo, 'push');
+    assert.equal(fs.existsSync(marker), false, 'Injected branch --receive-pack command must not execute');
+    assert.equal((await gitStatus(execCase.repo)).upstream, 'origin/--receive-pack=sub/pwn.sh');
+  } finally { fs.rmSync(base, { recursive: true, force: true }); }
+});
+
+test('binary, modify/delete (UD/DU), and non-text-merge conflicts block gitFinishMerge until staged in the index', async () => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'papilot-binary-conflict-'));
+  const run = (cwd: string, ...args: string[]) => execFileSync('git', args, { cwd, stdio: ['ignore', 'pipe', 'pipe'] }).toString().trim();
+  const remote = path.join(base, 'remote.git'), mine = path.join(base, 'mine'), theirs = path.join(base, 'theirs');
+  const clone = (target: string) => {
+    run(base, 'clone', '-q', remote, target);
+    for (const [key, value] of [['user.name', 'Test'], ['user.email', 'test@localhost'], ['commit.gpgsign', 'false'], ['core.hooksPath', path.join(base, 'no-hooks')], ['pull.ff', 'only']]) run(target, 'config', key, value);
+  };
+  try {
+    run(base, 'init', '-q', '--bare', '-b', 'main', remote);
+    clone(mine);
+    fs.writeFileSync(path.join(mine, '.gitattributes'), '*.dat -merge\n*.mb merge=binary\n');
+    fs.writeFileSync(path.join(mine, 'fig.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x01]));
+    fs.writeFileSync(path.join(mine, 'was-bin.txt'), Buffer.from([0x00, 0x01, 0x02, 0x03]));
+    fs.writeFileSync(path.join(mine, 'refs.bib'), 'entry1\n');
+    fs.writeFileSync(path.join(mine, 'notes.bib'), 'note1\n');
+    fs.writeFileSync(path.join(mine, 'table.dat'), 'base\n');
+    fs.writeFileSync(path.join(mine, 'custom.mb'), 'base\n');
+    run(mine, 'add', '.'); run(mine, 'commit', '-qm', 'Base'); run(mine, 'push', '-q', '-u', 'origin', 'main');
+
+    clone(theirs);
+    fs.writeFileSync(path.join(theirs, 'fig.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x02]));
+    fs.writeFileSync(path.join(theirs, 'was-bin.txt'), 'their plain text\n');
+    fs.unlinkSync(path.join(theirs, 'refs.bib')); // triggers UD when mine edits refs.bib
+    fs.writeFileSync(path.join(theirs, 'notes.bib'), 'note1\ntheir-note\n'); // triggers DU when mine deletes notes.bib
+    fs.writeFileSync(path.join(theirs, 'table.dat'), 'theirs\n');
+    fs.writeFileSync(path.join(theirs, 'custom.mb'), 'theirs\n');
+    run(theirs, 'add', '-A'); run(theirs, 'commit', '-qm', 'Theirs'); run(theirs, 'push', '-q');
+
+    fs.writeFileSync(path.join(mine, 'fig.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x03]));
+    fs.writeFileSync(path.join(mine, 'was-bin.txt'), 'our plain text\n');
+    fs.writeFileSync(path.join(mine, 'refs.bib'), 'entry1\nmy-entry\n');
+    fs.unlinkSync(path.join(mine, 'notes.bib'));
+    fs.writeFileSync(path.join(mine, 'table.dat'), 'mine\n');
+    fs.writeFileSync(path.join(mine, 'custom.mb'), 'mine\n');
+    run(mine, 'add', '-A'); run(mine, 'commit', '-qm', 'Mine');
+
+    await gitRemote(mine, 'merge');
+    let status = await gitStatus(mine);
+    assert.ok(status.merging, 'merge must remain in progress');
+    assert.deepEqual([...status.merging.conflicts].sort(), ['custom.mb', 'fig.png', 'notes.bib', 'refs.bib', 'table.dat', 'was-bin.txt']);
+    await assert.rejects(gitFinishMerge(mine), /Resolve the conflicts in .*fig\.png.* first/);
+
+    // Resolving and staging each conflict in Git clears it and lets gitFinishMerge commit.
+    run(mine, 'checkout', '--theirs', '--', 'fig.png');
+    run(mine, 'add', 'custom.mb', 'fig.png', 'refs.bib', 'table.dat', 'was-bin.txt');
+    run(mine, 'rm', '-f', 'notes.bib');
+    status = await gitStatus(mine);
+    assert.deepEqual(status.merging?.conflicts, []);
+    const hash = await gitFinishMerge(mine);
+    assert.equal(run(mine, 'rev-list', '--parents', '-n', '1', hash).split(' ').length, 3);
+    assert.equal((await gitStatus(mine)).merging, null);
+  } finally { fs.rmSync(base, { recursive: true, force: true }); }
+});
+
+test('merge.default=binary and custom conflict-marker-size block gitFinishMerge until resolved', async () => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'papilot-merge-attrs-'));
+  const run = (cwd: string, ...args: string[]) => execFileSync('git', args, { cwd, stdio: ['ignore', 'pipe', 'pipe'] }).toString().trim();
+  const remote = path.join(base, 'remote.git'), mine = path.join(base, 'mine'), theirs = path.join(base, 'theirs');
+  const clone = (target: string) => {
+    run(base, 'clone', '-q', remote, target);
+    for (const [key, value] of [['user.name', 'Test'], ['user.email', 'test@localhost'], ['commit.gpgsign', 'false'], ['core.hooksPath', path.join(base, 'no-hooks')], ['pull.ff', 'only']]) run(target, 'config', key, value);
+  };
+  try {
+    run(base, 'init', '-q', '--bare', '-b', 'main', remote);
+    clone(mine);
+    fs.writeFileSync(path.join(mine, '.gitattributes'), 'explicit-text.md merge=text\nwide-markers.md merge=text conflict-marker-size=10\n');
+    fs.writeFileSync(path.join(mine, 'default-bin.txt'), 'base\n');
+    fs.writeFileSync(path.join(mine, 'explicit-text.md'), 'base\n');
+    fs.writeFileSync(path.join(mine, 'wide-markers.md'), 'base\n');
+    run(mine, 'add', '.'); run(mine, 'commit', '-qm', 'Base'); run(mine, 'push', '-q', '-u', 'origin', 'main');
+
+    clone(theirs);
+    fs.writeFileSync(path.join(theirs, 'default-bin.txt'), 'theirs\n');
+    fs.writeFileSync(path.join(theirs, 'explicit-text.md'), 'theirs\n');
+    fs.writeFileSync(path.join(theirs, 'wide-markers.md'), 'theirs\n');
+    run(theirs, 'add', '-A'); run(theirs, 'commit', '-qm', 'Theirs'); run(theirs, 'push', '-q');
+
+    run(mine, 'config', 'merge.default', 'binary');
+    fs.writeFileSync(path.join(mine, 'default-bin.txt'), 'mine\n');
+    fs.writeFileSync(path.join(mine, 'explicit-text.md'), 'mine\n');
+    fs.writeFileSync(path.join(mine, 'wide-markers.md'), 'mine\n');
+    run(mine, 'add', '-A'); run(mine, 'commit', '-qm', 'Mine');
+
+    await gitRemote(mine, 'merge');
+    const wideContent = fs.readFileSync(path.join(mine, 'wide-markers.md'), 'utf8');
+    assert.match(wideContent, /^<{10} /m, 'Git wrote 10-character conflict markers');
+
+    let status = await gitStatus(mine);
+    assert.ok(status.merging, 'merge must remain in progress');
+    assert.deepEqual([...status.merging.conflicts].sort(), ['default-bin.txt', 'explicit-text.md', 'wide-markers.md']);
+    await assert.rejects(gitFinishMerge(mine), /Resolve the conflicts in .*wide-markers\.md.* first/);
+
+    // Removing markers from text files clears them, while merge.default=binary keeps default-bin.txt blocked until staged.
+    fs.writeFileSync(path.join(mine, 'explicit-text.md'), 'resolved text\n');
+    fs.writeFileSync(path.join(mine, 'wide-markers.md'), 'resolved wide\n');
+    status = await gitStatus(mine);
+    assert.deepEqual(status.merging?.conflicts, ['default-bin.txt']);
+    await assert.rejects(gitFinishMerge(mine), /Resolve the conflicts in default-bin\.txt first/);
+
+    // Staging default-bin.txt clears the last conflict and lets gitFinishMerge commit.
+    run(mine, 'add', 'default-bin.txt');
+    status = await gitStatus(mine);
+    assert.deepEqual(status.merging?.conflicts, []);
+    const hash = await gitFinishMerge(mine);
+    assert.equal(run(mine, 'rev-list', '--parents', '-n', '1', hash).split(' ').length, 3);
+    assert.equal((await gitStatus(mine)).merging, null);
+  } finally { fs.rmSync(base, { recursive: true, force: true }); }
+});

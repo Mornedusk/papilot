@@ -4,10 +4,13 @@
 
 ```sh
 papilot                         # 启动本地服务：http://127.0.0.1:7274
+papilot --headless              # 以无头服务器模式启动（PAPILOT_HEADLESS=1）
+papilot connect login           # 终端设备码登录并绑定远程访问
+papilot connect status          # 查看 Papilot Connect 账号、隧道与 cloudflared 状态
 papilot demo                    # 复制一份可随意试验的 26 页示例论文并启动
-papilot doctor --json           # 诊断环境、TeX、智能体与 Tailscale 配置
-papilot service install         # macOS：注册 launchd 后台服务（含 caffeinate -i 防休眠）
-papilot service stop            # macOS：停止后台服务
+papilot doctor --json           # 诊断环境、TeX、智能体与后台服务配置
+papilot service install         # macOS（launchd）/ Linux（systemd --user）注册后台服务
+papilot service status          # 查看后台服务状态（亦支持 restart / logs / stop）
 ```
 
 - **数据目录位置**：CLI 将 SQLite 数据库、上传附件与导入副本保存在 `~/.papilot`（Windows 为 `%USERPROFILE%\.papilot`），与桌面端数据目录（macOS 为 `~/Library/Application Support/Papilot`，Linux 为 `~/.config/Papilot`，Windows 为 `%APPDATA%\Papilot`，WSL 内为 `~/.local/share/papilot-desktop/data`）相互独立。
@@ -35,7 +38,9 @@ papilot service stop            # macOS：停止后台服务
 | `PAPILOT_MEMORY` | `~/.papilot/memory.md` | 自定义全局（**All papers**）写作记忆文件路径。 |
 | `PAPILOT_PUBLIC_ORIGIN` | 未设置 | 允许远程浏览器访问的精确 Tailscale 地址（`协议://域名:端口`）。 |
 | `PAPILOT_TAILSCALE_LOGIN` | 未设置 | 允许访问远程工作区的 Tailscale 登录账号。 |
-| `PAPILOT_SERVICE_PATH` | 未设置 | 为 macOS `papilot service install` 后台服务优先注入的工具 `PATH` 目录。 |
+| `PAPILOT_HEADLESS` | 无图形界面的 Linux 自动开启 | 设为 `1`（`--headless`）强制启用无头模式并关闭系统桌面目录弹窗；设为 `0` 关闭自动检测。 |
+| `PAPILOT_CONNECT_LABEL` | 主机名 | 在 Papilot Connect 中显示的电脑名称（`--label <名称>`）。 |
+| `PAPILOT_SERVICE_PATH` | 未设置 | 为 `papilot service install`（macOS `launchd` 与 Linux `systemd --user`）后台服务优先注入的工具 `PATH` 目录。 |
 | `PAPILOT_INSTALL_METHOD` | 未设置 | 容器镜像或系统包固定版本时设为 `managed`（Nix 自动设为 `nix`），禁用应用内更新与运行时下载。 |
 | `PAPILOT_*_BIN` | `PATH` 中的同名命令 | 显式指定任意 CLI 智能体的可执行文件路径（`CODEX`、`CLAUDE`、`COPILOT`、`GROK`、`AGY`、`KIMI`、`DSH`、`QWEN`、`OPENCODE`、`PI`、`ZCODE`、`QODER`、`CODEBUDDY`、`WORKBUDDY`）。 |
 | `ANTHROPIC_API_KEY`、`ANTHROPIC_BASE_URL`、`ANTHROPIC_AUTH_TOKEN`、`CURSOR_API_KEY`、`ZHIPU_API_KEY`、`ZAI_API_KEY`、`XAI_API_KEY` | 未设置 | 各模型服务商 API 密钥及自定义 Anthropic 兼容网关配置。 |

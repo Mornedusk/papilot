@@ -6,6 +6,7 @@ export type FolderChoice = { path: string | null } | { unavailable: true };
 // The title and starting folder reach each picker as arguments or environment
 // values, never as script text.
 export function pickerCommands(platform: NodeJS.Platform, env: NodeJS.ProcessEnv, title: string, start: string): Command[] {
+  if (env.PAPILOT_HEADLESS === '1') return [];
   if (platform === 'darwin') return [{
     command: 'osascript',
     // AppleScript's `choose folder` stays behind the browser when started by a
@@ -20,7 +21,7 @@ export function pickerCommands(platform: NodeJS.Platform, env: NodeJS.ProcessEnv
       '  panel.message = argv[0]; panel.directoryURL = $.NSURL.fileURLWithPath(argv[1]);',
       "  return panel.runModal == $.NSModalResponseOK ? panel.URL.path.js : '';",
       '}',
-    ].join('\n'), title, start],
+    ].join('\n'), '--', title, start],
     cancelled: () => false,
   }];
   if (platform === 'win32') return [{

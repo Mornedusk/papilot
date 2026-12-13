@@ -5,6 +5,9 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import { ROOT, DATA, PORT, PUBLIC_ORIGIN, OWNER, VERSION } from './paths.ts';
 import { buildApp, gitQueue } from './app.ts';
 import { readHostChromeConfig } from './host-chrome.ts';
+import { isHeadlessEnvironment, readConnectPublicConfig, readEnvWithFilesAndData } from './connect/config.ts';
+import { acquireConnectOwnershipLock } from './connect/lock.ts';
+import { ConnectService } from './connect/service.ts';
 import { Updates, type DesktopInstallerAsset, type DesktopInstallerBridge } from './updates.ts';
 import { readJson } from '../../bin/installation.mjs';
 import { DESKTOP_ASSET_SUFFIXES, UpdateCanceledError, type DesktopAssetKey } from '../../bin/update-download.mjs';
@@ -102,7 +105,70 @@ const shared = {
   dist: fs.existsSync(path.join(ROOT, 'dist/index.html')) ? path.join(ROOT, 'dist') : null, version: VERSION,
 };
 const localListener = { kind: 'local' as const, port: PORT, publicOrigin: PUBLIC_ORIGIN, owner: OWNER };
-const app = await buildApp({ ...shared, listener: localListener });
+const headless = isHeadlessEnvironment(process.env);
+if (headless && process.env.PAPILOT_HEADLESS !== '1') {
+  process.env.PAPILOT_HEADLESS = '1';
+}
+const serverRuntimeFile = path.join(DATA, 'server.json');
+const writeServerRuntimeFile = (port: number, environmentId: string | null) => {
+  if (process.env.PAPILOT_UPDATE_PROBE) return;
+  const tmp = `${serverRuntimeFile}.${randomUUID()}.tmp`;
+  try {
+    fs.mkdirSync(DATA, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(tmp, JSON.stringify({
+      pid: process.pid,
+      port,
+      environmentId,
+      startedAt: new Date().toISOString(),
+    }, null, 2) + '\n', { mode: 0o600 });
+    fs.renameSync(tmp, serverRuntimeFile);
+  } catch {
+    // Non-fatal runtime metadata.
+  } finally {
+    fs.rmSync(tmp, { force: true });
+  }
+};
+const clearServerRuntimeFile = () => {
+  try {
+    const existing = JSON.parse(fs.readFileSync(serverRuntimeFile, 'utf8')) as { pid?: unknown };
+    if (existing?.pid === process.pid) fs.rmSync(serverRuntimeFile, { force: true });
+  } catch {
+    // Already removed or replaced by another process.
+  }
+};
+// Acquire shared Connect ownership lock before ConnectService reads Connect files so
+// server startup and offline CLI mutations (`papilot connect login|link|unlink|logout`)
+// never race on the same data folder.
+let connectOwnerLock: { release: () => void } | null = null;
+if (!process.env.PAPILOT_UPDATE_PROBE && !hostChrome && !singlePaperPath) {
+  const lockAttempt = acquireConnectOwnershipLock(DATA, { kind: 'server', port: PORT });
+  if (!lockAttempt.ok) {
+    if (lockAttempt.error) {
+      console.error(`Cannot start Papilot: could not acquire Connect ownership lock for ${DATA} (${lockAttempt.error}).`);
+    } else {
+      const holder = lockAttempt.holder;
+      const detail = holder?.kind === 'cli'
+        ? `a \`papilot connect ${holder.command || 'command'}\` process (pid ${holder.pid})`
+        : holder?.pid ? `another Papilot process (pid ${holder.pid})` : 'another Papilot Connect operation';
+      console.error(`Cannot start Papilot: ${detail} currently holds Connect ownership for ${DATA}. Wait for it to finish and try again.`);
+    }
+    process.exit(1);
+  }
+  connectOwnerLock = lockAttempt.lock;
+}
+writeServerRuntimeFile(PORT, null);
+const connectEnv = readEnvWithFilesAndData(ROOT, DATA, process.env);
+const connect = !hostChrome && !singlePaperPath
+  ? new ConnectService({
+    dataDir: DATA,
+    version: VERSION,
+    label: connectEnv.PAPILOT_CONNECT_LABEL,
+    env: connectEnv,
+    config: readConnectPublicConfig(connectEnv),
+    getLocalOrigin: () => `http://127.0.0.1:${localListener.port}`,
+  })
+  : undefined;
+const app = await buildApp({ ...shared, ...(connect ? { connect } : {}), listener: localListener });
 
 // Agent SDKs and the PDF engine load before the first request, not in the
 // middle of one. Managed web hosts and single-paper sessions bind immediately
@@ -110,17 +176,35 @@ const app = await buildApp({ ...shared, listener: localListener });
 const fastStart = Boolean(hostChrome || singlePaperPath || process.env.PAPILOT_FAST_START === '1');
 if (!process.env.PAPILOT_UPDATE_PROBE && !fastStart) await Promise.race([Promise.all([workspace.preload(), manuscripts.warm()]), new Promise(resolve => setTimeout(resolve, 5000).unref())]);
 const localUrl = await app.listen({ host: '127.0.0.1', port: PORT }).catch(error => {
-  if (!desktop || error.code !== 'EADDRINUSE') throw error;
-  return app.listen({ host: '127.0.0.1', port: 0 });
+  if (!desktop || error.code !== 'EADDRINUSE') {
+    clearServerRuntimeFile();
+    connectOwnerLock?.release();
+    throw error;
+  }
+  return app.listen({ host: '127.0.0.1', port: 0 }).catch(inner => {
+    clearServerRuntimeFile();
+    connectOwnerLock?.release();
+    throw inner;
+  });
 });
 // Desktop requests an OS-assigned port. Keep Host/Origin checks exact after bind.
 localListener.port = Number(new URL(localUrl).port);
+writeServerRuntimeFile(localListener.port, connect?.identity.environmentId ?? null);
 
 store.recover();
 console.log(`Papilot is running at ${localUrl}${PUBLIC_ORIGIN ? `\nRemote: ${PUBLIC_ORIGIN}` : ''}`);
+if (headless && !process.env.PAPILOT_UPDATE_PROBE) {
+  const status = connect?.status();
+  if (status?.linked && status.tunnelUrl) {
+    console.log(`Headless mode · Papilot Connect: ${status.label} (${status.tunnelUrl})`);
+  } else if (connect) {
+    console.log('Headless mode · Run "papilot connect login" to link this computer for remote access.');
+  }
+}
 if (!process.env.PAPILOT_UPDATE_PROBE) {
   if (fastStart) void manuscripts.warm().catch(() => undefined);
   void workspace.connect();
+  if (connect) void connect.startOnBoot().catch(() => undefined);
   updates.start();
 }
 resumeTasks(store, workspace);
@@ -128,9 +212,15 @@ let shuttingDown = false;
 function shutdown() {
   if (shuttingDown) return; shuttingDown = true; updates.close();
   const agentsClosed = workspace.close();
+  const connectClosed = connect ? connect.close() : Promise.resolve();
   void manuscripts.stop().catch(() => undefined);
-  void Promise.allSettled([agentsClosed, app.close()]).then(() => { store.close(); process.exit(0); });
-  setTimeout(() => process.exit(0), RUNTIME_SHUTDOWN_TIMEOUT_MS).unref();
+  const releaseAndExit = () => {
+    clearServerRuntimeFile();
+    connectOwnerLock?.release();
+    process.exit(0);
+  };
+  void Promise.allSettled([agentsClosed, connectClosed, app.close()]).then(() => { store.close(); releaseAndExit(); });
+  setTimeout(() => releaseAndExit(), RUNTIME_SHUTDOWN_TIMEOUT_MS).unref();
 }
 for (const signal of ['SIGINT', 'SIGTERM']) process.on(signal, shutdown);
 if (process.platform !== 'win32') process.on('SIGHUP', shutdown);

@@ -10,7 +10,7 @@ export function textOf(data: Buffer | null): string | null {
   if (data === null) return "";
   if (data.includes(0)) return null;
   try {
-    return new TextDecoder("utf-8", { fatal: true }).decode(data);
+    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(data);
   } catch {
     return null;
   }

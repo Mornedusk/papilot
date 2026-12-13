@@ -45,3 +45,31 @@ test('service paths keep the selected Node, exclude relative entries and do not 
   assert.equal(env.PRIVATE_TOKEN, undefined);
   assert.equal(env.HOME, '/user');
 });
+
+test('service PATH keeps checkout devDependencies behind host PATH and Homebrew and only persists explicit PAPILOT_CODEX_BIN', { skip: process.platform === 'win32' && 'the background service is macOS-only' }, () => {
+  const previous = { PAPILOT_CODEX_BIN: '/old/nvm/bin/codex', PAPILOT_SERVICE_PATH: '/python/bin' };
+  // Simulates `npm run service:install` / `npx`, which prepend `<root>/node_modules/.bin` to PATH.
+  const reinstalled = serviceEnvironment('/app', '/user', '/node/bin/node', { PATH: '/app/node_modules/.bin/:/custom/bin:/usr/bin:/bin' }, previous);
+  const entries = reinstalled.PATH.split(path.delimiter);
+  assert.ok(entries.indexOf('/custom/bin') < entries.indexOf('/app/node_modules/.bin'), 'installing shell PATH must beat checkout devDependencies');
+  const expectedFallback = process.platform === 'linux' ? '/usr/local/bin' : '/opt/homebrew/bin';
+  assert.ok(entries.indexOf(expectedFallback) >= 0 && entries.indexOf(expectedFallback) < entries.indexOf('/app/node_modules/.bin'), 'platform fallback bin must beat checkout devDependencies even when absent from inherited PATH');
+  assert.equal(reinstalled.PAPILOT_CODEX_BIN, undefined, 'reinstalling without an explicit PAPILOT_CODEX_BIN drops stale overrides');
+  const explicit = serviceEnvironment('/app', '/user', '/node/bin/node', { PATH: '/custom/bin:/usr/bin:/bin', PAPILOT_CODEX_BIN: '/explicit/codex' }, previous);
+  assert.equal(explicit.PAPILOT_CODEX_BIN, '/explicit/codex', 'an explicit PAPILOT_CODEX_BIN is preserved');
+
+  // Symlinked checkout paths (e.g. npm run service:install via a symlinked directory) must still demote node_modules/.bin.
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'papilot-service-symlink-'));
+  try {
+    const realRoot = path.join(tmp, 'real-app');
+    const linkRoot = path.join(tmp, 'link-app');
+    fs.mkdirSync(path.join(realRoot, 'node_modules/.bin'), { recursive: true });
+    fs.symlinkSync(realRoot, linkRoot, 'dir');
+    const envWithSymlink = serviceEnvironment(fs.realpathSync(realRoot), '/user', '/node/bin/node', {
+      PATH: `${path.join(linkRoot, 'node_modules/.bin')}:/custom/bin:/usr/bin:/bin`,
+    });
+    const symlinkEntries = envWithSymlink.PATH.split(path.delimiter);
+    assert.equal(symlinkEntries.includes(path.join(linkRoot, 'node_modules/.bin')), false, 'symlinked checkout node_modules/.bin must be stripped from inherited PATH');
+    assert.ok(symlinkEntries.indexOf('/custom/bin') < symlinkEntries.indexOf(path.join(fs.realpathSync(realRoot), 'node_modules/.bin')));
+  } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
+});
