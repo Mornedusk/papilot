@@ -2,8 +2,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
-import { afterEach, beforeEach, expect, it } from "vitest";
-import { Builder } from "../../src/core/build.ts";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { Builder, BuildError } from "../../src/core/build.ts";
 import { loadProject } from "../../src/core/config.ts";
 import { Lease } from "../../src/core/pool.ts";
 import { Cancelled } from "../../src/core/process.ts";
@@ -63,6 +63,12 @@ if [ -n "$PAPILOT_PASS_DIR" ] && [ -e "${gates}/preview" ]; then
   echo "Run number 2 of rule 'pdflatex'"
 fi
 i=0; while [ ! -e "${gates}/go-$key" ] && [ $i -lt 1200 ]; do sleep 0.05; i=$((i+1)); done
+if [ -e "${gates}/fail-$key" ]; then
+  mkdir -p build
+  printf '! Undefined control sequence.\\nl.1 \\\\bad\\n' > build/main.log
+  kill $(cat "${gates}/child-$key") 2>/dev/null
+  exit 1
+fi
 mkdir -p build && echo pdf > build/main.pdf
 kill $(cat "${gates}/child-$key") 2>/dev/null
 exit 0
@@ -226,4 +232,120 @@ it.skipIf(!posix)("stops the xdvipdfmx that shows a pass", async () => {
   await expect(build).rejects.toBeInstanceOf(Cancelled);
   await until(() => !alive(viewer));
   await leftNothing(started()[0]);
+}, 30000);
+
+it.skipIf(!posix)("propagates BuildError to all concurrent waiters without launching duplicate builds", async () => {
+  const first = builder.build(revisions[0], ["full"], null);
+  await until(() => started().length === 1);
+  const [key] = started();
+  let attached = 0;
+  const second = builder.build(revisions[0], ["full"], null, { onKey: () => { attached++; } });
+  const third = builder.build(revisions[0], ["full"], null, { onKey: () => { attached++; } });
+  await until(() => attached === 2);
+  fs.writeFileSync(path.join(gates, `fail-${key}`), "");
+  go(key);
+  const results = await Promise.all([
+    first.catch((err) => err),
+    second.catch((err) => err),
+    third.catch((err) => err),
+  ]);
+  for (const result of results) expect(result).toBeInstanceOf(BuildError);
+  await sleep(150);
+  expect(runs()).toBe(1);
+  await slotsFree();
+}, 30000);
+
+it.skipIf(!posix)("scopes in-process build coalescing by cache directory so failures do not propagate across checkouts", async () => {
+  const other = new Fixture();
+  try {
+    const otherBuilder = new Builder(loadProject(other.root), other.repo);
+    const otherRev = other.repo.rev("HEAD");
+    const [resolvedA, resolvedB] = await Promise.all([
+      builder.resolve(revisions[0], ["full"], null),
+      otherBuilder.resolve(otherRev, ["full"], null),
+    ]);
+    expect(resolvedA.cacheKey).toBe(resolvedB.cacheKey);
+    // Warm checkout B's cache so it has a valid cached build for the shared key.
+    go(resolvedB.cacheKey);
+    const cached = await otherBuilder.build(otherRev, ["full"], null);
+    expect(cached.pdf.startsWith(otherBuilder.cache)).toBe(true);
+
+    // Pause checkout A mid-export and then fail it; checkout B must still get its own cached build.
+    let exportStarted!: () => void, failExport!: () => void;
+    const enteredExport = new Promise<void>((resolve) => { exportStarted = resolve; });
+    const exportGate = new Promise<void>((resolve) => { failExport = resolve; });
+    const exportSpy = vi.spyOn(f.repo, "export").mockImplementation(async () => {
+      exportStarted();
+      await exportGate;
+      throw new Error("checkout A export failed");
+    });
+    try {
+      const buildA = builder.build(revisions[0], ["full"], null);
+      await enteredExport;
+      const resultB = await otherBuilder.build(otherRev, ["full"], null);
+      expect(resultB.key).toBe(cached.key);
+      expect(resultB.pdf).toBe(cached.pdf);
+      failExport();
+      await expect(buildA).rejects.toThrow(/checkout A export failed/);
+    } finally {
+      failExport();
+      exportSpy.mockRestore();
+    }
+  } finally {
+    await other.close();
+  }
+}, 30000);
+
+it.skipIf(!posix)("coalesces concurrent waiters retrying a cancelling build and preserves cancellation handles", async () => {
+  const firstStop = new AbortController();
+  const first = builder.build(revisions[0], ["full"], null, { signal: firstStop.signal });
+  await until(() => started().length === 1);
+  const [key] = started(), firstPid = pidOf(key);
+  // Hold abandon()'s cache-folder cleanup until both retrying waiters have
+  // finished resolve() and attached to the still-unwinding first attempt.
+  let enteredCleanup!: () => void, releaseCleanup!: () => void;
+  const cleanupStarted = new Promise<void>((resolve) => { enteredCleanup = resolve; });
+  const cleanupGate = new Promise<void>((resolve) => { releaseCleanup = resolve; });
+  const realRm = fs.promises.rm.bind(fs.promises);
+  let held = false;
+  const rmSpy = vi.spyOn(fs.promises, "rm").mockImplementation(async (target, options) => {
+    if (!held && path.basename(String(target)) === key && path.basename(path.dirname(String(target))) === "builds") {
+      held = true;
+      enteredCleanup();
+      await cleanupGate;
+    }
+    return realRm(target, options);
+  });
+  try {
+    firstStop.abort();
+    await expect(first).rejects.toBeInstanceOf(Cancelled);
+    await cleanupStarted;
+    let attached = 0;
+    const secondStop = new AbortController(), thirdStop = new AbortController();
+    const second = builder.build(revisions[0], ["full"], null, { signal: secondStop.signal, onKey: () => { attached++; } });
+    const third = builder.build(revisions[0], ["full"], null, { signal: thirdStop.signal, onKey: () => { attached++; } });
+    await until(() => attached === 2);
+    // Yield one microtask turn so both callers are suspended on `ongoing = attempt1`.
+    await sleep(20);
+    releaseCleanup();
+    // Wait for the single coalesced retry to start, then verify no duplicate third run spawns.
+    await until(() => runs() >= 2 && pidOf(key) !== firstPid);
+    await sleep(150);
+    expect(runs()).toBe(2);
+    const retryPid = pidOf(key), retryChild = pidOf(key, "child");
+    expect(alive(retryPid)).toBe(true);
+    // Cancelling both waiters must stop the coalesced retry cleanly (stops handle was never overwritten).
+    secondStop.abort();
+    thirdStop.abort();
+    await Promise.all([
+      expect(second).rejects.toBeInstanceOf(Cancelled),
+      expect(third).rejects.toBeInstanceOf(Cancelled),
+    ]);
+    await until(() => !alive(retryPid) && !alive(retryChild));
+    await leftNothing(key);
+    await slotsFree();
+  } finally {
+    releaseCleanup();
+    rmSpy.mockRestore();
+  }
 }, 30000);

@@ -365,3 +365,22 @@ describe("compiler diagnostics and source diff", () => {
     ]);
   });
 });
+
+describe("Repo.treeWithAsync", () => {
+  it("preserves paths with leading quotes, internal quotes, and newlines via NUL-terminated index-info", async () => {
+    const names = process.platform === "win32"
+      ? ["paper/plain.tex"]
+      : ['"quoted".tex', 'paper/with "quotes".tex', "paper/line1\nline2.tex", "paper/back\\slash.tex", "paper/with\ttab.tex"];
+    const contents = Object.fromEntries(names.map((name) => [name, Buffer.from(`content of ${name}\n`)]));
+    const tree = await f.repo.treeWithAsync("HEAD", contents);
+    const listed = f.repo.run(["ls-tree", "-r", "-z", "--name-only", tree]).toString("utf8").split("\0").filter(Boolean);
+    for (const name of names) {
+      expect(listed).toContain(name);
+      expect(f.repo.blob(tree, name)?.toString("utf8")).toBe(`content of ${name}\n`);
+    }
+    // Deleting those paths via null removes them cleanly from the resulting tree.
+    const removed = await f.repo.treeWithAsync(tree, Object.fromEntries(names.map((name) => [name, null])));
+    const remaining = f.repo.run(["ls-tree", "-r", "-z", "--name-only", removed]).toString("utf8").split("\0").filter(Boolean);
+    for (const name of names) expect(remaining).not.toContain(name);
+  });
+});
