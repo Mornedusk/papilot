@@ -45,7 +45,11 @@ export function FolderField({ id, name = 'path', api, label, value, onChange, ti
   return <>
     <label htmlFor={id}>{label}</label>
     <div className="folder-field-row">
-      <div className="folder-field">
+      <div className="folder-field" onKeyDown={event => {
+        if (target && event.key === 'Escape' && !event.nativeEvent.isComposing) {
+          event.preventDefault(); event.stopPropagation(); setTarget(null);
+        }
+      }}>
         <input id={id} name={name} value={value} required disabled={disabled} maxLength={4000} placeholder={placeholder} aria-describedby={describedBy} autoComplete="off" autoCapitalize="none" autoCorrect="off" spellCheck={false}
           onChange={event => {
             const path = event.target.value;
@@ -69,7 +73,7 @@ function FolderBrowser({ id, api, target, action, disabled, onPath, onNavigate, 
   id: string; api: Api; target: FolderTarget; action: string; disabled: boolean; onPath: (path: string) => void; onNavigate: (path: string) => void;
   onChoose: (path: string) => void; onCancel: () => void;
 }) {
-  const [listing, setListing] = useState<FolderListing | null>(null), [loading, setLoading] = useState(false), [error, setError] = useState('');
+  const [listing, setListing] = useState<FolderListing | null>(null), [loading, setLoading] = useState(true), [error, setError] = useState('');
   const current = useRef<HTMLDivElement>(null);
   const callbacks = useRef({ api, onPath }); callbacks.current = { api, onPath };
   useEffect(() => {
@@ -84,17 +88,22 @@ function FolderBrowser({ id, api, target, action, disabled, onPath, onNavigate, 
           callbacks.current.onPath(value.path);
           requestAnimationFrame(() => { if (!signal.aborted) current.current?.focus(); });
         }
-      } catch (failure) { if (!signal.aborted) setError(failure instanceof Error ? failure.message : String(failure)); }
+      } catch (failure) {
+        if (!signal.aborted) {
+          setListing(null);
+          setError(failure instanceof Error ? failure.message : String(failure));
+        }
+      }
       finally { if (!signal.aborted) setLoading(false); }
     }, target.navigate ? 0 : 180);
     return () => { clearTimeout(timer); controller.abort(); };
   }, [target]);
   const name = listing ? listing.path.split(/[\\/]/).filter(Boolean).at(-1) || listing.path : '';
   return <div id={id} className="folder-browser" role="group" aria-labelledby={id + '-where'} onKeyDown={event => { if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); onCancel(); } }}>
-    <div className="folder-browser-head">
+    {!error && <div className="folder-browser-head">
       <button type="button" className="icon-button" aria-label={t('Parent folder')} title={t('Parent folder')} disabled={disabled || !listing?.parent || loading} onClick={() => onNavigate(listing!.parent!)}><Icon name="arrowUp" size={16}/></button>
-      <div ref={current} className="folder-browser-current" tabIndex={-1}>{listing ? <><strong>{name}</strong><span>{listing.path}</span></> : <span>{t('Loading folders…')}</span>}</div>
-    </div>
+      <div ref={current} className="folder-browser-current" tabIndex={-1}>{listing ? <><strong>{name}</strong><span>{listing.path}</span></> : loading ? <span>{t('Loading folders…')}</span> : null}</div>
+    </div>}
     <div className="folder-browser-body">
       {error ? <p className="inline-error" role="alert">{error}</p>
         : !listing ? null
