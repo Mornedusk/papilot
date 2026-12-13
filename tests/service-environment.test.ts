@@ -52,7 +52,8 @@ test('service PATH keeps checkout devDependencies behind host PATH and Homebrew 
   const reinstalled = serviceEnvironment('/app', '/user', '/node/bin/node', { PATH: '/app/node_modules/.bin/:/custom/bin:/usr/bin:/bin' }, previous);
   const entries = reinstalled.PATH.split(path.delimiter);
   assert.ok(entries.indexOf('/custom/bin') < entries.indexOf('/app/node_modules/.bin'), 'installing shell PATH must beat checkout devDependencies');
-  assert.ok(entries.indexOf('/opt/homebrew/bin') < entries.indexOf('/app/node_modules/.bin'), 'fallback Homebrew must beat checkout devDependencies even when absent from inherited PATH');
+  const expectedFallback = process.platform === 'linux' ? '/usr/local/bin' : '/opt/homebrew/bin';
+  assert.ok(entries.indexOf(expectedFallback) >= 0 && entries.indexOf(expectedFallback) < entries.indexOf('/app/node_modules/.bin'), 'platform fallback bin must beat checkout devDependencies even when absent from inherited PATH');
   assert.equal(reinstalled.PAPILOT_CODEX_BIN, undefined, 'reinstalling without an explicit PAPILOT_CODEX_BIN drops stale overrides');
   const explicit = serviceEnvironment('/app', '/user', '/node/bin/node', { PATH: '/custom/bin:/usr/bin:/bin', PAPILOT_CODEX_BIN: '/explicit/codex' }, previous);
   assert.equal(explicit.PAPILOT_CODEX_BIN, '/explicit/codex', 'an explicit PAPILOT_CODEX_BIN is preserved');

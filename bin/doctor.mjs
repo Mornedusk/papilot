@@ -21,12 +21,15 @@ const help = `Usage: papilot doctor [--repo <folder>] [--json] [--data <folder>]
   --port <number>  Check this local server port (default: PAPILOT_PORT or 7274)
   --help           Show this help
 
-Checks the current environment and, on macOS, installed service tool paths.
+Checks the current environment and, on macOS/Linux, installed service tool paths.
 Does not install software, start Papilot, compile papers or send model prompts.
 Exit codes: 0 = no blocking errors (warnings may remain), 1 = blocking errors,
 2 = invalid command-line options. Agent configuration is not a live API test.`;
 
-const expand = value => path.resolve(value.startsWith('~/') ? path.join(os.homedir(), value.slice(2)) : value);
+const expand = (value, base = process.cwd()) => {
+  if (value.startsWith('~/')) return path.resolve(path.join(os.homedir(), value.slice(2)));
+  return path.isAbsolute(value) ? path.resolve(value) : path.resolve(base, value);
+};
 const supportedNode = version => { const [major, minor] = version.split('.').map(Number); return major > 22 || (major === 22 && minor >= 22); };
 const parseSemver = value => {
   const match = String(value || '').match(/(\d+)\.(\d+)\.(\d+)/);
@@ -351,9 +354,68 @@ export async function doctor(args) {
         const node = settings.ProgramArguments?.[2];
         const validNode = typeof node === 'string' && executable(node, env);
         check('service.tools', !missing.length && !different.length && validNode, 'warn', !validNode ? 'The service Node executable is missing.' : missing.length ? `The saved service PATH is missing: ${missing.join(', ')}.` : different.length ? `Service and terminal resolve different tools: ${different.join(', ')}.` : 'The saved service paths match the terminal tools.', 'Reinstall with papilot service install from the intended environment; use PAPILOT_SERVICE_PATH for your TeX/Python directory.');
-        const serviceData = expand(env.PAPILOT_DATA || path.join(settings.WorkingDirectory || root, '.papilot'));
+        const serviceData = expand(env.PAPILOT_DATA || path.join(settings.WorkingDirectory || root, '.papilot'), settings.WorkingDirectory || root);
         check('service.data', serviceData === data, 'warn', serviceData === data ? 'The service data folder matches this diagnostic target.' : `The service uses a different data folder: ${serviceData}`, 'Run doctor with the service data folder (--data), or reinstall the service with the intended PAPILOT_DATA.');
       } catch { check('service', false, 'warn', 'The installed service configuration could not be read.', 'Run papilot service install to recreate the service configuration.'); }
+    }
+  } else if (process.platform === 'linux') {
+    const xdg = (process.env.XDG_CONFIG_HOME || '').trim();
+    const unitFile = path.join(xdg && path.isAbsolute(xdg) ? xdg : path.join(os.homedir(), '.config'), 'systemd', 'user', 'papilot.service');
+    if (!fs.existsSync(unitFile)) check('service', true, 'info', 'Linux systemd user service is not installed (optional).');
+    else {
+      try {
+        const unitText = fs.readFileSync(unitFile, 'utf8');
+        let workingDirectory = '';
+        let envFile = '';
+        let envFileOptional = false;
+        let node = '';
+        const unescapeExec = s => s.replace(/%%/g, '%').replace(/\$\$/g, '$');
+        for (const rawLine of unitText.split(/\r?\n/)) {
+          const line = rawLine.trim();
+          if (line.startsWith('WorkingDirectory=')) workingDirectory = line.slice('WorkingDirectory='.length).trim().replace(/%%/g, '%');
+          else if (line.startsWith('EnvironmentFile=')) {
+            let raw = line.slice('EnvironmentFile='.length).trim();
+            if (raw.startsWith('-')) { envFileOptional = true; raw = raw.slice(1); }
+            envFile = raw.replace(/%%/g, '%');
+          } else if (line.startsWith('ExecStart=')) {
+            const cmd = line.slice('ExecStart='.length).trim();
+            if (cmd.startsWith('"')) {
+              let token = '';
+              for (let i = 1; i < cmd.length; i++) {
+                if (cmd[i] === '\\' && i + 1 < cmd.length) token += cmd[++i];
+                else if (cmd[i] === '"') break;
+                else token += cmd[i];
+              }
+              node = unescapeExec(token);
+            } else node = unescapeExec(cmd.split(/\s+/)[0] || '');
+          }
+        }
+        if (envFile && !envFileOptional && !fs.existsSync(envFile)) {
+          check('service', false, 'warn', `The systemd service environment file is missing: ${envFile}`, 'Run papilot service install to recreate the service configuration.');
+        } else {
+          const env = {};
+          if (envFile && fs.existsSync(envFile)) {
+            for (const rawLine of fs.readFileSync(envFile, 'utf8').split(/\r?\n/)) {
+              const line = rawLine.trim();
+              if (!line || line.startsWith('#') || line.startsWith(';')) continue;
+              const eq = line.indexOf('=');
+              if (eq <= 0) continue;
+              const key = line.slice(0, eq).trim();
+              let value = line.slice(eq + 1).trim();
+              if (value.startsWith('"') && value.endsWith('"') && value.length >= 2) value = value.slice(1, -1).replace(/\\(["\\])/g, '$1');
+              else if (value.startsWith("'") && value.endsWith("'") && value.length >= 2) value = value.slice(1, -1);
+              env[key] = value;
+            }
+          }
+          const tools = ['git', 'latexmk', 'synctex', ...availableEngines];
+          const missing = tools.filter(name => !executable(name, env));
+          const different = tools.filter(name => executable(name, env) !== executable(name));
+          const validNode = Boolean(node) && executable(node, env);
+          check('service.tools', !missing.length && !different.length && validNode, 'warn', !validNode ? 'The service Node executable is missing.' : missing.length ? `The saved service PATH is missing: ${missing.join(', ')}.` : different.length ? `Service and terminal resolve different tools: ${different.join(', ')}.` : 'The saved service paths match the terminal tools.', 'Reinstall with papilot service install from the intended environment; use PAPILOT_SERVICE_PATH for your TeX/Python directory.');
+          const serviceData = expand(env.PAPILOT_DATA || path.join(workingDirectory || root, '.papilot'), workingDirectory || root);
+          check('service.data', serviceData === data, 'warn', serviceData === data ? 'The service data folder matches this diagnostic target.' : `The service uses a different data folder: ${serviceData}`, 'Run doctor with the service data folder (--data), or reinstall the service with the intended PAPILOT_DATA.');
+        }
+      } catch { check('service', false, 'warn', 'The installed systemd service configuration could not be read.', 'Run papilot service install to recreate the service configuration.'); }
     }
   }
   // Keep reports stable even though independent probes finish in any order.
