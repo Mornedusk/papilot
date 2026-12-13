@@ -1740,7 +1740,7 @@
     "model": "gemini-4-argon-medium"
   },
   "Stop": {
-    "revision": "c67e6d0df96b8de523a246c0e76177690573f2df37ac2e7bd4b9cebd0f4a77c5",
+    "revision": "5f042e1886c3de6ca49b49f6f58600e589b6ea43dc9dfe8af3208eeaeecfbe74",
     "textHash": "ca4d973c0b006b758c0766235c74abca876c5c7842200234aebb2af0fa69a7c4",
     "model": "gemini-4-argon-medium"
   },

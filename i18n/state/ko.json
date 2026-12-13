@@ -6412,7 +6412,7 @@
     "model": "gemini-4-argon-medium"
   },
   "Stop": {
-    "revision": "f74a94c905e613f76a9fc7e87a8f214ad7ead5671565ea992d56b485a8ad03f0",
+    "revision": "9b47beabbe1e73f648763fb60ec271f3427a88aa3ef24040412d104be8e820ec",
     "textHash": "92cdef3c5bc09f842a88991dc306d5fdcc015dcbadb3b675c19f7a3f7f6ccee5",
     "model": "gemini-4-argon-medium"
   },
@@ -6437,7 +6437,7 @@
     "model": "gemini-4-argon-medium"
   },
   "Stopped": {
-    "revision": "0aea5e7e27c9b7800cd3e1df19fb49e3dc3efe8e688430c45b622945f5e81122",
+    "revision": "b75e2f6edaeb38086a4769fe770c1aff66298ffc098a58fe3f69483eba097236",
     "textHash": "1fc7b158412783a0465482114d8c7b57c0d070672362d08eea3940ac1d702b51",
     "model": "gemini-4-argon-medium"
   },

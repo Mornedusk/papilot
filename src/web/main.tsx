@@ -927,7 +927,8 @@ function ManuscriptView({ evidenceActions, evidenceFocus, onEvidenceShown, shows
   useEffect(() => { if (notesRequest) { showMode('pdf'); setReadingNotes(true); } }, [notesRequest]);
   useEffect(() => { if (returnedPlace) showMode('pdf'); }, [returnedPlace]);
   const notesPanel = useRef<NotesHandle>(null);
-  const markdownDoc = Boolean(project.origin || (build?.document && isMarkdown(build.document)));
+  const doc = manuscriptDocument(data);
+  const markdownDoc = Boolean(project.origin || (doc && isMarkdown(doc)));
   const typstLiveUrl = useTypstLivePreview({ projectId: project.id, document: build?.document, buildKey: build?.key, draft: source.draft, token });
   useImperativeHandle(navigationGuard, () => ({ save: async () => {
     if (pdf.current && !await pdf.current.save()) return false;
@@ -964,7 +965,7 @@ function ManuscriptView({ evidenceActions, evidenceFocus, onEvidenceShown, shows
   // The last build's problems sit beside Recompile and open only when asked;
   // in Changes, moving to a changed line in the editor shows its change.
   modeRef.current = mode;
-  const problemsButton = !markdownDoc && <ProblemsButton ref={problems} counts={build?.problems} status={build?.status} failureId={build?.failureId} pdfKey={build?.key} logUrl={`/api/projects/${project.id}/manuscript/log`} diagnose={!build?.document || /\.tex$/i.test(build.document) ? diagnoseBuild : undefined}
+  const problemsButton = !markdownDoc && <ProblemsButton ref={problems} counts={build?.problems} status={build?.status} failureId={build?.failureId} pdfKey={build?.key} logUrl={`/api/projects/${project.id}/manuscript/log`} diagnose={!doc || /\.tex$/i.test(doc) ? diagnoseBuild : undefined}
     load={() => api<ManuscriptProblems>(`/projects/${project.id}/manuscript/problems`)}
     onJump={problem => { if (problem.page === undefined || !problem.rect) return; if (phone()) setView('pdf'); const { page, rect } = problem; requestAnimationFrame(() => pdf.current?.showPlace(page, rect)); }}
     onFix={onFixProblems && ((list, diagnosis) => {
@@ -998,6 +999,8 @@ function ManuscriptView({ evidenceActions, evidenceFocus, onEvidenceShown, shows
     if (!await closeReadingNotes()) return;
     showPanel('task', true);
   }
+  const [buildSummary = '', ...buildLog] = (build?.error || '').split('\n');
+  const buildDetails = [!['LaTeX failed to compile.', 'Typst failed to compile.', 'The manuscript could not be compiled.'].includes(buildSummary) && errorText(buildSummary), ...buildLog].filter(Boolean).join('\n');
   return <>
     {mode === 'changes' ? <section className="manuscript-pages" aria-label={t('Uncommitted changes in the PDF')}>
       <ReviewFrame key={'changes:' + project.id} changesOf={project.id} lead={switcher} tools={<>{commitButton(false)}{pageTools}</>} completion={commitButton(true)} onDecided={reloadGit}
@@ -1011,7 +1014,7 @@ function ManuscriptView({ evidenceActions, evidenceFocus, onEvidenceShown, shows
         : build.key
           // The previous PDF stays readable; the details wait in the problem list.
           ? <div className="manuscript-note error brief" role="alert"><span>{t('The latest changes did not compile. This is the last PDF that did.')}</span><button type="button" className="note-link" onClick={() => problems.current?.open()}>{t('Show problems')}</button></div>
-          : <div className="manuscript-note error" role="alert"><strong>{t('The document did not compile.')}</strong><pre>{build.error}</pre></div>)}
+          : <div className="manuscript-note error" role="alert"><strong>{t('The document did not compile.')}</strong>{buildDetails && <pre>{buildDetails}</pre>}</div>)}
       {build?.key && build.document && isMarkdown(build.document) ? <DocumentView key={place} ref={docView} projectId={project.id} buildKey={build.key} liveText={source.draft?.file === build.document ? source.draft.text : null} sourceOpen={source.editing} lead={navigation} tools={<>{tools}{notesButton}{share}{panelControls}</>}
           load={key => api<{ text: string }>(`/projects/${project.id}/manuscript/markdown?key=${encodeURIComponent(key)}`)}
           notes={numbered} inFlightMarks={data?.inFlightMarks} active={active} group={actions.group} onGroupChange={actions.setGroup} revealNote={returnedPlace} onNoteShown={onPlaceShown}
@@ -1027,7 +1030,8 @@ function ManuscriptView({ evidenceActions, evidenceFocus, onEvidenceShown, shows
           history={actions.history} noteActions={pdfNoteActions(actions)} onDeselect={() => setActive('')}
           onCreate={actions.add} onSelect={async note => { if (await closeReadingNotes()) setActive(note.id); }} outline={outline} section={section} onOutline={setOutline} onSection={setSection} lead={switcher} tools={pdfTools}
           onSource={async (target, key) => { if (!await closeReadingNotes()) return; setActive(''); showPanel('source'); void source.open(target, key); }} passage={source.passage}/></Suspense>
-        : !error && build?.status !== 'failed' && <div className="review-placeholder"><div className="placeholder-icon"><span className="spinner large"/></div><h2>{markdownDoc ? t('Loading…') : t('Compiling the PDF…')}</h2></div>}
+        : !error && build?.status !== 'failed' && <div className="review-placeholder" role="status"><div className="placeholder-icon">{build?.status === 'stopped' ? <Icon name="stop" size={24}/> : <span className="spinner large"/>}</div><h2>{build?.status === 'stopped' ? t('Stopped') : markdownDoc ? t('Loading…') : t('Compiling the PDF…')}</h2></div>}
+      <span className="sr-only" role="status">{build?.key && build.status === 'stopped' ? t('Stopped') : ''}</span>
       {returnedPlace && active === returnedPlace && notes.some(note => note.id === returnedPlace && note.key !== build?.key) && <div className="manuscript-note" role="status"><NotePlacementWarning/></div>}
       {readingNotes && <><div aria-hidden="true" className="pdf-reading-notes-scrim" onClick={() => void closeReadingNotes()}/><aside className="pdf-reading-notes" style={libraryPlace()} aria-label={t('PDF note library')}><NotesPanel key={project.id + ':' + (manuscriptDocument(data) || '')} controller={notesPanel} notes={notes} sections={data?.noteSections} pageLayouts={data?.notePageLayouts} currentKey={build?.key} active={active} actions={actions} onShow={show} onAdded={() => void reviewAddedNotes()} onClose={() => void closeReadingNotes()}/></aside></>}
     </section>}
@@ -1900,18 +1904,25 @@ function App() {
     if (mobile && project) savePlace('git-view:' + project.id, 'changes');
     setSelected(''); setPage('git'); setRegion(false); setSidebar(false);
   }
-  const loadManuscript = useCallback(async (projectId: string, rebuild = false) => {
+  const loadManuscript = useCallback(async (projectId: string, operation: boolean | { buildId: string } = false) => {
     // A background read must not replace the result of an in-flight compile.
     if (manuscriptBuildRequests.current.has(projectId)) return;
     const request = ++manuscriptRequest.current;
-    if (rebuild) { manuscriptBuildRequests.current.add(projectId); setPendingManuscriptBuilds(new Set(manuscriptBuildRequests.current)); }
+    if (operation) { manuscriptBuildRequests.current.add(projectId); setPendingManuscriptBuilds(new Set(manuscriptBuildRequests.current)); }
+    const stop = typeof operation === 'object';
     try {
-      const data = await api<Manuscript>(`/projects/${projectId}/manuscript`, rebuild ? {} : undefined);
+      const route = `/projects/${projectId}/manuscript`;
+      const data = stop
+        ? await api<Manuscript | null>(route + '/stop', operation) ?? await api<Manuscript>(route)
+        : await api<Manuscript>(route, operation ? {} : undefined);
       if (request !== manuscriptRequest.current) return;
       setManuscript({ projectId, data, error: '', read: request }); setGit({ projectId, status: data.git });
-    } catch (e) { if (request === manuscriptRequest.current) setManuscript(current => ({ projectId, data: current.projectId === projectId ? current.data : null, read: current.projectId === projectId ? current.read : undefined, error: e instanceof Error ? e.message : String(e) })); }
-    finally { if (rebuild) { manuscriptBuildRequests.current.delete(projectId); setPendingManuscriptBuilds(new Set(manuscriptBuildRequests.current)); } }
-  }, []);
+    } catch (e) {
+      if (request !== manuscriptRequest.current) return;
+      if (stop) reportError(e);
+      else setManuscript(current => ({ projectId, data: current.projectId === projectId ? current.data : null, read: current.projectId === projectId ? current.read : undefined, error: e instanceof Error ? e.message : String(e) }));
+    } finally { if (operation) { manuscriptBuildRequests.current.delete(projectId); setPendingManuscriptBuilds(new Set(manuscriptBuildRequests.current)); } }
+  }, [reportError]);
   const observeComparison = useCallback((id: string) => {
     const lastRequest = manuscriptRequest.current;
     void loadManuscript(id);
@@ -2542,9 +2553,10 @@ function App() {
   // Open or save the compiled PDF, or save it with the notes drawn on it;
   // for Markdown documents, print or save the rendered page as a PDF.
   const pdfKey = manuscriptData.data?.build.key, hasNotes = Boolean(pdfKey && manuscriptData.data?.annotations.some(note => note.key === pdfKey));
-  const markdownBuild = Boolean(shownManuscript?.build.document && isMarkdown(shownManuscript.build.document));
+  const currentDocument = manuscriptDocument(shownManuscript);
+  const markdownBuild = Boolean(currentDocument && isMarkdown(currentDocument));
   const isMarkdownDoc = Boolean(project?.origin || markdownBuild);
-  const isTypstDoc = Boolean(shownManuscript?.build.document && isTypst(shownManuscript.build.document));
+  const isTypstDoc = Boolean(currentDocument && isTypst(currentDocument));
   // Overleaf hosts LaTeX projects; hide its sync entry for Typst and Markdown documents.
   const canSyncOverleaf = !isPlayground && gitAvailable && !isMarkdownDoc && !isTypstDoc;
   useEffect(() => { if (!canSyncOverleaf && !overleafSync) setOverleafOpen(false); }, [canSyncOverleaf, Boolean(overleafSync)]);
@@ -2563,8 +2575,10 @@ function App() {
       { label: t('Export PDF with notes'), icon: 'notes', ...(isPlayground ? { select: requestPlaygroundDownload } : { href: `/api/projects/${project.id}/manuscript/annotated.pdf?key=${pdfKey}`, download: true }), disabled: !hasNotes, title: hasNotes ? undefined : t('No notes on this PDF yet') },
     ]}><Icon name="share" size={16}/></ActionMenu>);
   // A Markdown document renders as it is saved; there is nothing to recompile.
+  const buildId = manuscriptData.data?.build.buildId;
   const manuscriptTools = project && !isMarkdownDoc && <>
-    <CompileButton key={project.id} label={t('Recompile PDF')} status={pendingManuscriptBuilds.has(project.id) ? 'building' : manuscriptData.error ? 'unknown' : manuscriptData.data?.build.status || 'unknown'} disabled={!manuscriptData.data && !manuscriptData.error} onCompile={async () => isPlayground ? requestPlaygroundDownload() : loadManuscript(project.id, true)}/>
+    <CompileButton key={project.id} label={t('Recompile PDF')} status={pendingManuscriptBuilds.has(project.id) ? 'building' : manuscriptData.error ? 'unknown' : manuscriptData.data?.build.status || 'unknown'} disabled={!manuscriptData.data && !manuscriptData.error} onCompile={async () => isPlayground ? requestPlaygroundDownload() : loadManuscript(project.id, true)}
+      onStop={!isPlayground && buildId ? () => loadManuscript(project.id, { buildId }) : undefined}/>
   </>;
   const manuscriptNavigation = manuscriptOpen && project && <>
     <div className="view-selector manuscript-view-selector" role="group" aria-label={t('Manuscript view')}>

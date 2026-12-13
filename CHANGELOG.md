@@ -6,6 +6,7 @@ Notable changes to Papilot, newest first. The format follows [Keep a Changelog](
 
 ### Added
 
+- Stop an in-progress manuscript compilation from the PDF toolbar and keep reading the last successful PDF.
 - Sign in with **Papilot Connect** in **Settings → Papilot Connect** to access your Papilot computers remotely and sync preferences across devices:
   - **Remote access**: link a computer through a managed Cloudflare Tunnel (`cloudflared`) authenticated with Ed25519 Relay JWTs and DPoP-bound sessions, track active tunnel usage against the per-account tunnel limit, and switch seamlessly between this computer and linked remote computers directly from the sidebar switcher without leaving the window.
   - **Settings Sync**: optionally sync workspace preferences (appearance, reading and review settings, quick notes, agent defaults, skills, memory, and activity statistics) across your signed-in devices with per-category toggles, automatic background sync, and manual sync controls.
