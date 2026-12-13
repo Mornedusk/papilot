@@ -121,6 +121,7 @@
   "Could not compile the saved version. {reason}": "Não foi possível compilar a versão salva. {reason}",
   "Could not complete the environment checks. Please try again.": "Não foi possível concluir as verificações do ambiente. Tente novamente.",
   "Could not create the paper folder. Check the save location and its permissions.": "Não foi possível criar a pasta do artigo. Verifique o local de salvamento e suas permissões.",
+  "Could not download cloudflared: invalid download redirect.": "Não foi possível baixar o cloudflared: redirecionamento de download inválido.",
   "Could not download the source. Check the link and try again.": "Não foi possível baixar as fontes. Verifique o link e tente novamente.",
   "Could not download the template. Check the internet connection and try again.": "Não foi possível baixar o modelo. Verifique a conexão com a internet e tente novamente.",
   "Could not list the files of this repository.": "Não foi possível listar os arquivos deste repositório.",
@@ -149,7 +150,9 @@
   "Describe what to do with each selected color group.": "Descreva o que fazer com cada grupo de cor selecionado.",
   "Device sign-in is only available from the local workspace.": "O login por dispositivo está disponível apenas no workspace local.",
   "Download desktop updates from GitHub Releases.": "Baixe as atualizações para desktop no GitHub Releases.",
+  "Downloaded cloudflared binary exceeded the maximum allowed size.": "O binário do cloudflared baixado excedeu o tamanho máximo permitido.",
   "Downloaded cloudflared checksum did not match the pinned release.": "O checksum do cloudflared baixado não corresponde à versão fixada.",
+  "Downloading cloudflared timed out. Check your connection or proxy settings and try again.": "Tempo esgotado ao baixar o cloudflared. Verifique sua conexão ou as configurações de proxy e tente novamente.",
   "Drop one folder or LaTeX ZIP file.": "Solte uma pasta ou um arquivo ZIP do LaTeX.",
   "Each option needs a brief, specific reason. Try again.": "Cada opção precisa de uma justificativa breve e específica. Tente novamente.",
   "Empty synthesis.": "Síntese vazia.",
@@ -379,6 +382,7 @@
   "Sign-in code expired. Start again.": "O código de login expirou. Comece novamente.",
   "Sign-in code expired. Try signing in again.": "O código de login expirou. Tente entrar novamente.",
   "Sign-in was cancelled.": "O login foi cancelado.",
+  "Sign-out is in progress. Try again in a moment.": "O encerramento da sessão está em andamento. Tente novamente em instantes.",
   "Source archive links and special files are not supported.": "Links e arquivos especiais não são aceitos no arquivo de fontes.",
   "Stage at least one change to commit.": "Prepare pelo menos uma alteração para confirmar.",
   "Stage at least one change.": "Prepare pelo menos uma alteração.",
@@ -470,6 +474,7 @@
   "The server restarted before a review action was confirmed. Select Check status before continuing.": "O servidor foi reiniciado antes que uma ação de revisão fosse confirmada. Selecione Verificar status antes de continuar.",
   "The server restarted during deletion. Retry deletion to confirm cleanup.": "O servidor foi reiniciado durante a exclusão. Tente excluir novamente para confirmar a limpeza.",
   "The server restarted during the PDF build. Check the review and rebuild it if needed.": "O servidor foi reiniciado durante a compilação do PDF. Verifique a revisão e recompile se necessário.",
+  "The signed-in Papilot Connect account changed. Refresh and try again.": "A conta do Papilot Connect conectada foi alterada. Atualize e tente novamente.",
   "The source archive contains the same file twice.": "O arquivo de fontes contém o mesmo arquivo mais de uma vez.",
   "The source archive is damaged.": "O arquivo de origem está danificado.",
   "The source changed while merging delegated edits. Retry the delegation.": "O código-fonte mudou durante a mesclagem das alterações delegadas. Delegue a tarefa novamente.",
@@ -640,7 +645,5 @@
   "npm is unavailable to Papilot.": "O npm não está disponível para o Papilot.",
   "too large": "muito grande",
   "unsupported index": "índice não suportado",
-  "“{file}” contains null bytes. Check its encoding and contents in a text editor.": "«{file}» contém bytes nulos. Verifique a codificação e o conteúdo num editor de texto.",
-  "The signed-in Papilot Connect account changed. Refresh and try again.": "A conta do Papilot Connect conectada foi alterada. Atualize e tente novamente.",
-  "Sign-out is in progress. Try again in a moment.": "O encerramento da sessão está em andamento. Tente novamente em instantes."
+  "“{file}” contains null bytes. Check its encoding and contents in a text editor.": "«{file}» contém bytes nulos. Verifique a codificação e o conteúdo num editor de texto."
 }
