@@ -1,0 +1,15 @@
+name: Verify Papilot 427
+on:
+  push:
+    branches: [ci/review-427-v2]
+
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    uses: ./.github/workflows/ci.yml
+  desktop:
+    uses: ./.github/workflows/desktop.yml
+    with:
+      quick: false
