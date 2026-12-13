@@ -13,7 +13,7 @@ Click **New document** or **Import or open** (the document menu at the top of th
 ### Supported URLs and archive limits
 
 - **Links and archives**: supports arXiv abstract/PDF/HTML/e-print URLs (including explicit versions like `v2`), Overleaf project and sharing links (`/project/…` and `/read/…`, keeping any `#…` fragment), public GitHub repository URLs (default branch snapshot; export private repos as ZIPs first), and public HTTPS `.zip`, `.tar` and `.tar.gz` archives. Local folder openings and local ZIP/folder uploads stream directly with no fixed size or file-count cap.
-- **Remote browser picker**: when opening Papilot in a browser on another device (such as a phone over Tailscale), **Browse…** lists non-hidden folders on the host computer so you can choose a save or paper folder without a desktop file dialog.
+- **Remote browser picker**: when opening Papilot in a browser on another device (such as a phone over Tailscale), **Browse…** lists non-hidden folders on the host computer. The list follows the path as you type, so you can choose a save or document folder in the browser.
 - **If the initial build fails**: the import dialog keeps your prepared files and offers main-file/engine selectors, **Help fix compilation** (using a connected agent, saved as uncommitted changes for inspection), **Continue later** and **Add and fix later**. See [Troubleshooting](troubleshooting.md#the-paper-does-not-compile).
 
 ## Start from a template

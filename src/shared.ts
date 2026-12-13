@@ -522,7 +522,7 @@ export interface ConnectTunnelInfo {
   tunnelName: string | null;
   error: string | null;
   cloudflared:
-    | { available: true; executablePath: string; source: 'override' | 'managed' | 'path'; version: string | null }
+    | { available: true; executablePath: string; source: 'override' | 'managed' | 'bundled' | 'path'; version: string | null }
     | { available: false; supported: boolean; reason: string };
 }
 
@@ -626,7 +626,10 @@ export interface GitOverview { worktrees: GitWorktree[]; commits: GitGraphCommit
 // A running compilation, from latexmk's output: its step, the TeX pass, and
 // the pages typeset in that pass against the last known page count.
 export interface BuildProgress { step: 'tex' | 'bibliography' | 'pdf'; pass: number; pages: number; total: number | null; startedAt: number }
-export interface ManuscriptBuild { status: 'building' | 'ready' | 'failed'; key?: string; pages?: [number, number][]; builtAt?: number; error?: string; failureId?: string; current: boolean;
+export interface ManuscriptBuild { status: 'building' | 'ready' | 'failed' | 'stopped'; key?: string; pages?: [number, number][]; builtAt?: number; failedAt?: number; error?: string; failureId?: string; current: boolean;
+  /** The running build the Stop button refers to. A later build has a different ID. */
+  buildId?: string;
+  stoppedAt?: number;
   /** The working tree this build compiles or compiled, failed or not. */
   tree?: string; problems?: BuildProblemCounts; progress?: BuildProgress;
   /** The root document whose PDF `key` is. */

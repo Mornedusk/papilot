@@ -6,6 +6,7 @@ import path from 'node:path';
 import { execFile, execFileSync } from 'node:child_process';
 import { createServer } from 'node:http';
 import { findExecutable } from '../bin/agent-paths.mjs';
+import { listenForFetch } from './fixtures/loopback.ts';
 
 const root = path.resolve(import.meta.dirname, '..');
 const testedCodexVersion = String(JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8')).devDependencies['@openai/codex']).replace(/^[^\d]*/, '');
@@ -26,6 +27,12 @@ function fixture() {
   fs.writeFileSync(path.join(app, 'engine/dist/web/index.html'), '<html></html>');
   const log = path.join(dir, 'commands');
   const env: NodeJS.ProcessEnv = { PATH: tools, HOME: home, USERPROFILE: home, TMPDIR: os.tmpdir(), PAPILOT_DATA: data, PAPILOT_PORT: '65534' };
+  if (process.platform === 'win32') Object.assign(env, {
+    ProgramFiles: path.join(dir, 'Program Files'), 'ProgramFiles(x86)': path.join(dir, 'Program Files (x86)'),
+    ProgramData: path.join(dir, 'ProgramData'), SystemDrive: path.join(dir, 'drive'),
+    // Registry discovery is covered separately. Do not start a real user's Harness for a fixture probe.
+    PAPILOT_DSH_BIN: path.join(tools, 'absent-dsh.cmd'),
+  });
   function tool(name: string, script = 'console.log("test tool 1.0");') {
     const file = path.join(tools, name);
     fs.writeFileSync(file, `#!${process.execPath}\nimport fs from 'node:fs';\nfs.appendFileSync(${JSON.stringify(log)}, JSON.stringify([${JSON.stringify(name)}, ...process.argv.slice(2)]) + '\\n');\n${script}\n`, { mode: 0o755 });
@@ -41,7 +48,7 @@ function fixture() {
     return file;
   }
   function baseTools() { for (const name of ['git', 'latexmk', 'synctex', 'pdflatex']) tool(name); }
-  async function run(args: string[] = [], extraEnv: NodeJS.ProcessEnv = {}, timeout = 15000) {
+  async function run(args: string[] = [], extraEnv: NodeJS.ProcessEnv = {}, timeout = 30000) {
     return new Promise<{ code: number; stdout: string; stderr: string; report: Report }>(resolve => {
       execFile(process.execPath, [path.join(app, 'bin/papilot.mjs'), 'doctor', ...args], { env: { ...env, ...extraEnv }, cwd: dir, timeout }, (error, stdout, stderr) => {
         let report: Report = { ok: false, checks: [] };
@@ -50,7 +57,7 @@ function fixture() {
       });
     });
   }
-  return { dir, app, tools, data, env, log, tool, baseTools, run, cleanup: () => fs.rmSync(dir, { recursive: true, force: true }) };
+  return { dir, app, tools, data, env, log, tool, baseTools, run, cleanup: () => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }) };
 }
 const item = (report: Report, id: string) => {
   const value = report.checks.find(check => check.id === id);
@@ -127,7 +134,7 @@ test('doctor reports missing tools and actionable fixes without installing or st
     for (const name of ['git', 'latexmk', 'synctex']) {
       // A tool installed in a standard location off PATH is still found, so
       // only require a fix for tools Papilot cannot see at all.
-      if (findExecutable(name, { ...process.env, PATH: f.env.PATH })) continue;
+      if (findExecutable(name, f.env)) continue;
       assert.equal(item(result.report, name).ok, false); assert.ok(item(result.report, name).fix);
     }
     assert.equal(item(result.report, 'agents').severity, 'warn');
@@ -438,17 +445,21 @@ test('doctor distinguishes a healthy local server from an occupied port and vali
   const f = fixture();
   let healthy = true;
   const server = createServer((_req, res) => { res.setHeader('Content-Type', 'application/json'); res.end(JSON.stringify(healthy ? { name: 'Papilot', ok: true } : { name: 'Other app' })); });
-  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  let listening = false;
   try {
+    const port = String(await listenForFetch(server));
+    listening = true;
     f.baseTools();
-    const port = String((server.address() as { port: number }).port);
     const good = await f.run(['--json', '--port', port]);
     assert.equal(item(good.report, 'server').ok, true);
     healthy = false;
     const bad = await f.run(['--json', '--port', port], { PAPILOT_PUBLIC_ORIGIN: 'https://host.example/path', PAPILOT_TAILSCALE_LOGIN: 'owner' });
     assert.equal(bad.code, 1);
     assert.equal(item(bad.report, 'server').ok, false); assert.equal(item(bad.report, 'remote').ok, false);
-  } finally { await new Promise<void>(resolve => server.close(() => resolve())); f.cleanup(); }
+  } finally {
+    if (listening) await new Promise<void>(resolve => server.close(() => resolve()));
+    f.cleanup();
+  }
 });
 
 test('doctor marks a timeout before process cleanup reports a plain exit code', async () => {
@@ -487,11 +498,95 @@ test('doctor marks a timeout before process cleanup reports a plain exit code', 
         probe.emit('close', 1, null);
       }
     `);
-    const timedOut = await f.run(['--json'], { PAPILOT_AGY_BIN: agy });
+    const timedOut = await f.run(['--json'], { PAPILOT_AGY_BIN: agy }, 30_000);
     assert.equal(timedOut.code, 0, timedOut.stdout);
     assert.equal(item(timedOut.report, 'agent.antigravity').ok, false);
     assert.match(item(timedOut.report, 'agent.antigravity').detail, /timed out/);
     assert.equal(fs.readFileSync(killed, 'utf8'), 'SIGKILL', 'the deadline must still clean up the process tree');
+  } finally { f.cleanup(); }
+});
+
+test('doctor checks the AGY structured catalog with extended budget, legacy retry, and safe exhausted-timeout diagnostics', async () => {
+  const f = fixture();
+  const timeoutsFile = path.join(f.dir, 'agy-timeouts');
+  const attemptsFile = path.join(f.dir, 'agy-attempts');
+  const readTimeouts = () => {
+    const values = fs.existsSync(timeoutsFile) ? fs.readFileSync(timeoutsFile, 'utf8').trim().split('\n').filter(Boolean).map(Number) : [];
+    fs.rmSync(timeoutsFile, { force: true });
+    return values;
+  };
+  try {
+    f.baseTools();
+    // Record per-attempt command timeouts and advance the monotonic clock between
+    // attempts so budget and retry tests run deterministically without sleeping.
+    const paths = path.join(f.app, 'bin/agent-paths.mjs');
+    fs.renameSync(paths, path.join(f.app, 'bin/agent-paths-real.mjs'));
+    fs.writeFileSync(paths, `
+      import fs from 'node:fs';
+      import * as real from './agent-paths-real.mjs';
+      export * from './agent-paths-real.mjs';
+      const baseNow = performance.now(), realSetTimeout = globalThis.setTimeout;
+      let elapsed = 0, recordTimeout = false;
+      performance.now = () => baseNow + elapsed;
+      globalThis.setTimeout = (callback, timeout, ...rest) => {
+        if (recordTimeout) {
+          recordTimeout = false;
+          fs.appendFileSync(${JSON.stringify(timeoutsFile)}, String(Math.round(timeout)) + '\\n');
+        }
+        return realSetTimeout(callback, timeout, ...rest);
+      };
+      export function spawnCommand(file, args, options = {}) {
+        const child = real.spawnCommand(file, args, options);
+        if (file === process.env.PAPILOT_AGY_BIN) {
+          recordTimeout = true;
+          child.once('close', () => { elapsed += Number(process.env.AGY_ELAPSED || 0); });
+        }
+        return child;
+      }
+    `);
+
+    const agy = f.tool('agy', `
+      if (process.argv.slice(2).join(' ') !== '--output-format json models') process.exit(2);
+      console.log(JSON.stringify({
+        status: 'SUCCESS',
+        command: { name: 'models', data: { models: [{ id: 'gemini-4-hydrogen', label: 'Gemini 4 Hydrogen' }] } },
+      }));
+    `);
+    const structured = await f.run(['--json'], { PAPILOT_AGY_BIN: agy });
+    assert.equal(item(structured.report, 'agent.antigravity').ok, true);
+    assert.deepEqual(readTimeouts(), [20000], 'AGY lookup receives an extended per-attempt timeout');
+
+    // Legacy CLI rejects --output-format, then hits a transient internal timeout on plain `agy models`.
+    f.tool('agy', `
+      const count = (fs.existsSync(${JSON.stringify(attemptsFile)}) ? Number(fs.readFileSync(${JSON.stringify(attemptsFile)}, 'utf8')) : 0) + 1;
+      fs.writeFileSync(${JSON.stringify(attemptsFile)}, String(count));
+      if (count === 1) { console.error('Error: unknown flag: --output-format'); process.exit(1); }
+      if (count === 2) { console.error('Error: timed out waiting for available models'); process.exit(1); }
+      if (process.argv.slice(2).join(' ') !== 'models') process.exit(2);
+      console.log('gemini-4-hydrogen\\tGemini 4 Hydrogen');
+    `);
+    const legacyRetried = await f.run(['--json'], { PAPILOT_AGY_BIN: agy, AGY_ELAPSED: '8000' });
+    assert.equal(item(legacyRetried.report, 'agent.antigravity').ok, true);
+    assert.deepEqual(readTimeouts(), [20000, 17000, 9000], 'retries stay bounded by the shared 25s doctor deadline');
+
+    // Exhausted internal catalog timeouts report a clear diagnostic without leaking raw stderr.
+    f.tool('agy', `
+      console.error('Error: timed out waiting for available models\\naccount-secret-value');
+      process.exit(1);
+    `);
+    const exhausted = await f.run(['--json'], { PAPILOT_AGY_BIN: agy });
+    const exhaustedCheck = item(exhausted.report, 'agent.antigravity');
+    assert.equal(exhaustedCheck.ok, false);
+    assert.match(exhaustedCheck.detail, /model catalog lookup timed out after retry/);
+    assert.equal(exhaustedCheck.detail.includes('account-secret-value'), false, 'raw stderr must remain withheld');
+    assert.deepEqual(readTimeouts(), [20000, 20000]);
+
+    // When the overall deadline is already spent, doctor stops retrying instead of launching another probe.
+    const deadlineExceeded = await f.run(['--json'], { PAPILOT_AGY_BIN: agy, AGY_ELAPSED: '26000' });
+    const deadlineCheck = item(deadlineExceeded.report, 'agent.antigravity');
+    assert.equal(deadlineCheck.ok, false);
+    assert.match(deadlineCheck.detail, /timed out$/);
+    assert.deepEqual(readTimeouts(), [20000]);
   } finally { f.cleanup(); }
 });
 

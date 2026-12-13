@@ -263,9 +263,15 @@ test('workers cannot integrate extra files, deleted files or symlink outputs', a
       await assert.rejects(delegateWorkflow(f.root, notes, delegateArgs, async (_w, _p, _s, edit) => {
         const file = path.join(edit!.cwd, 'main.tex');
         if (mode === 'extra') fs.writeFileSync(path.join(edit!.cwd, 'other.tex'), 'Out of scope');
-        else { fs.unlinkSync(file); if (mode === 'symlink') fs.symlinkSync(path.join(f.root, 'main.tex'), file); }
+        else {
+          fs.unlinkSync(file);
+          if (mode === 'symlink') {
+            if (process.platform === 'win32') fs.symlinkSync(f.root, file, 'junction');
+            else fs.symlinkSync(path.join(f.root, 'main.tex'), file);
+          }
+        }
         return 'Edited';
-      }, signal()));
+      }, signal()), mode === 'deleted' ? { code: 'ENOENT' } : /selected source files/);
       assert.equal(fs.readFileSync(path.join(f.root, 'main.tex'), 'utf8'), before); assert.equal(fs.existsSync(path.join(f.root, 'other.tex')), false);
     } finally { f.close(); }
   }
@@ -276,15 +282,20 @@ test('a task source replaced by a symlink during delegation cannot be overwritte
   try {
     await assert.rejects(delegateWorkflow(f.root, notes, delegateArgs, async (_w, _p, _s, edit) => {
       fs.writeFileSync(path.join(edit!.cwd, 'main.tex'), 'Worker edit');
-      fs.unlinkSync(path.join(f.root, 'main.tex')); fs.symlinkSync(path.join(outside, 'other.tex'), path.join(f.root, 'main.tex')); return 'Edited';
+      const source = path.join(f.root, 'main.tex');
+      fs.unlinkSync(source);
+      if (process.platform === 'win32') fs.symlinkSync(outside, source, 'junction');
+      else fs.symlinkSync(path.join(outside, 'other.tex'), source);
+      return 'Edited';
     }, signal()), /selected source files/);
+    assert.ok(fs.lstatSync(path.join(f.root, 'main.tex')).isSymbolicLink());
     assert.equal(fs.readFileSync(path.join(outside, 'other.tex'), 'utf8'), 'Protected');
   } finally { f.close(); fs.rmSync(outside, { recursive: true, force: true }); }
 });
 test('evidence rejects path escapes, symlinks and stale text', () => {
   const f = paper(), outside = fs.mkdtempSync(path.join(os.tmpdir(), 'papilot-outside-'));
   try {
-    fs.writeFileSync(path.join(outside, 'secret'), 'Secret'); fs.symlinkSync(outside, path.join(f.root, 'link'));
+    fs.writeFileSync(path.join(outside, 'secret'), 'Secret'); fs.symlinkSync(outside, path.join(f.root, 'link'), 'junction');
     for (const file of ['../secret', path.join(outside, 'secret'), 'link/secret', '.git/config']) assert.throws(() => sourceEvidence(f.root, [{ file, quote: 'Secret' }]), /inside this task/);
   } finally { f.close(); fs.rmSync(outside, { recursive: true, force: true }); }
 });

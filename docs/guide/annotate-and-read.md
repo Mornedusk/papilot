@@ -2,6 +2,8 @@
 
 Open **Manuscript** to read your compiled paper. Papilot extracts exact word geometry from the PDF and pairs it with **SyncTeX**, so dragging over printed text selects whole words cleanly and maps every note back to the exact `.tex` file and line range — even in multi-file theses or equations where raw PDF text would be garbled.
 
+While the manuscript is compiling, use **Stop** in the PDF toolbar to cancel the build and keep the last successful PDF on screen. Click **Recompile PDF** when you are ready to try again.
+
 ![Annotating text and equations directly on the compiled PDF](../assets/readme-showcase/notes-app.png)
 
 ### Marking tools and shortcuts

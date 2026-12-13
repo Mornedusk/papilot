@@ -45,14 +45,17 @@ function showChecks() {
     git: linux ? text('Install Git inside this Linux distribution.', '在该 Linux 发行版内安装 Git。') : text('Install Git for Windows, then check again.', '安装 Git for Windows，然后重新检测。'),
     tex: linux ? text('Install TeX Live, including latexmk and SyncTeX.', '安装 TeX Live，并包含 latexmk 与 SyncTeX。') : text('Recommended: TeX Live for Windows, including latexmk.', '推荐 TeX Live Windows 版，包含 latexmk。'),
   };
-  for (const check of report?.checks || ['node', 'git', 'tex'].map(id => ({ id, ready: false }))) {
+  const visibleChecks = report?.checks
+    ? report.checks.filter(check => linux || !(check.id === 'node' && check.detail === 'bundled'))
+    : (linux ? ['node', 'git', 'tex'] : ['git', 'tex']).map(id => ({ id, ready: false }));
+  for (const check of visibleChecks) {
     const row = document.createElement('div'); row.className = 'check ' + (!report ? 'loading' : check.ready ? 'ready' : 'missing'); row.dataset.check = check.id;
     const symbol = document.createElement('span'); symbol.className = 'check-symbol'; symbol.setAttribute('aria-hidden', 'true'); symbol.textContent = !report ? '·' : check.ready ? '✓' : '↓';
     const content = document.createElement('div'); content.className = 'check-content';
     const title = document.createElement('div'); title.className = 'check-title'; title.textContent = labels[check.id];
     const detail = document.createElement('div'); detail.className = 'check-detail';
     detail.textContent = !report ? checking || discovering ? text('Checking…', '正在检测…') : text('Not checked. Try checking again.', '尚未完成检测，请重试。') : check.ready
-      ? check.detail === 'bundled' ? text('Included with Papilot', 'Papilot 已随附') : check.detail || text('Tools found', '已检测到所需工具')
+      ? check.detail || text('Tools found', '已检测到所需工具')
       : guidance[check.id] + (check.id === 'tex' && check.detail ? text(' Missing: ', ' 缺少：') + check.detail : '');
     content.append(title, detail); row.append(symbol, content);
     if (report && !check.ready) {

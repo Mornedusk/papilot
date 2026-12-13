@@ -10,6 +10,29 @@ await server.listen({ host: '127.0.0.1', port: 0 });
 const browser = await chromium.launch({ channel: process.env.PAPILOT_BROWSER_CHANNEL || 'chrome', headless: true });
 fs.mkdirSync('test-results', { recursive: true });
 const errors = [];
+async function contrastOf(locator) {
+  return locator.evaluate(element => {
+    const parse = value => (value.match(/\d+(\.\d+)?/g) || []).slice(0, 3).map(Number);
+    const luminance = ([r, g, b]) => [r, g, b].map(channel => {
+      const s = channel / 255;
+      return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+    }).reduce((sum, v, i) => sum + v * [0.2126, 0.7152, 0.0722][i], 0);
+    const opaqueBg = node => {
+      for (let current = node; current; current = current.parentElement) {
+        const bg = getComputedStyle(current).backgroundColor;
+        if (bg && bg !== 'transparent' && !bg.endsWith(', 0)') && !bg.endsWith('/ 0)')) return bg;
+      }
+      return 'rgb(255, 255, 255)';
+    };
+    const fg = luminance(parse(getComputedStyle(element).color));
+    const bg = luminance(parse(opaqueBg(element)));
+    return (Math.max(fg, bg) + 0.05) / (Math.min(fg, bg) + 0.05);
+  });
+}
+async function assertContrastAA(locator, label) {
+  const ratio = await contrastOf(locator);
+  assert.ok(ratio >= 4.5, `${label} contrast ${ratio.toFixed(2)}:1 is below WCAG AA 4.5:1`);
+}
 async function open(options = {}) {
   const page = await browser.newPage({ viewport: { width: 800, height: 810 }, locale: options.locale || 'en-US' });
   page.on('pageerror', error => errors.push(error.message));
@@ -54,7 +77,13 @@ try {
   await page.screenshot({ path: 'test-results/environment-missing-zh.png' });
   await page.evaluate(() => { window.setupTest.options.missing = []; }); await page.locator('#refresh').click();
   await expect(page.locator('#prepare')).toBeEnabled();
+  await assertContrastAA(page.locator('.badge'), 'Recommended badge');
+  await assertContrastAA(page.locator('#refresh'), 'Check again text button');
+  await assertContrastAA(page.locator('#prepare'), 'Primary Prepare button');
+  await page.locator('#prepare').hover();
+  await assertContrastAA(page.locator('#prepare'), 'Hovered primary Prepare button');
   await page.locator('#prepare').click(); await expect(page.locator('#continue')).toBeEnabled();
+  await assertContrastAA(page.locator('#continue'), 'Primary Continue button');
   await page.screenshot({ path: 'test-results/environment-ready-zh.png' });
   await page.locator('#continue').click(); assert.deepEqual(await page.evaluate(() => window.setupTest.applied), [{ kind: 'wsl', distribution: 'Ubuntu' }]); await page.close();
 
@@ -90,7 +119,7 @@ try {
   await page.locator('#cancel').click(); await expect(page.locator('#status')).toHaveText('Setup canceled.'); await expect(page.locator('#refresh')).toBeEnabled(); await page.close();
   page = await open({ slow: true }); await page.locator('input[value=native]').check();
   await expect(page.locator('#continue')).toBeEnabled(); await page.waitForTimeout(650);
-  await expect(page.locator('[data-check=node]')).toContainText('Included with Papilot'); await page.close();
+  await expect(page.locator('[data-check=node]')).toHaveCount(0); await page.locator('[data-check=git]').waitFor(); await page.close();
   assert.deepEqual(errors, []);
   console.log('PASS: recommended WSL, install guides, recheck, prepare, persisted native choice, startup failure and retry, environment switching, missing WSL, failure, cancellation, stale-result isolation, and responsive bilingual layouts.');
 } finally { await browser.close(); await server.close(); }

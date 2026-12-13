@@ -121,6 +121,7 @@
   "Could not compile the saved version. {reason}": "無法編譯歷史版本。{reason}",
   "Could not complete the environment checks. Please try again.": "無法完成環境檢查，請再試一次。",
   "Could not create the paper folder. Check the save location and its permissions.": "無法建立論文資料夾。請檢查儲存位置及其權限。",
+  "Could not download cloudflared: invalid download redirect.": "無法下載 cloudflared：無效的下載重新導向。",
   "Could not download the source. Check the link and try again.": "無法下載原始碼。請檢查連結後再試。",
   "Could not download the template. Check the internet connection and try again.": "無法下載範本。請檢查網路連線並再試一次。",
   "Could not list the files of this repository.": "無法列出此儲存庫的檔案。",
@@ -149,7 +150,9 @@
   "Describe what to do with each selected color group.": "請說明如何處理每個所選的顏色群組。",
   "Device sign-in is only available from the local workspace.": "裝置登入僅支援在本機工作區使用。",
   "Download desktop updates from GitHub Releases.": "請從 GitHub Releases 下載桌面版更新。",
+  "Downloaded cloudflared binary exceeded the maximum allowed size.": "下載的 cloudflared 二進位檔超過允許的大小上限。",
   "Downloaded cloudflared checksum did not match the pinned release.": "下載的 cloudflared 校驗和與固定版本不符。",
+  "Downloading cloudflared timed out. Check your connection or proxy settings and try again.": "下載 cloudflared 逾時。請檢查連線或代理伺服器設定，然後再試一次。",
   "Drop one folder or LaTeX ZIP file.": "請拖放一個資料夾或 LaTeX ZIP 檔案。",
   "Each option needs a brief, specific reason. Try again.": "每個方案都需要簡短、具體的理由，請重試。",
   "Empty synthesis.": "空白綜合結果。",
@@ -379,6 +382,7 @@
   "Sign-in code expired. Start again.": "登入驗證碼已過期，請重新開始。",
   "Sign-in code expired. Try signing in again.": "登入驗證碼已過期，請重新登入。",
   "Sign-in was cancelled.": "登入已取消。",
+  "Sign-out is in progress. Try again in a moment.": "正在登出，請稍後再試。",
   "Source archive links and special files are not supported.": "原始碼壓縮檔不支援連結及特殊檔案。",
   "Stage at least one change to commit.": "請至少暫存一項變更以進行提交。",
   "Stage at least one change.": "請至少暫存一項變更。",
@@ -470,6 +474,7 @@
   "The server restarted before a review action was confirmed. Select Check status before continuing.": "伺服器在審閱操作確認前重新啟動。繼續前請先選擇「檢查狀態」。",
   "The server restarted during deletion. Retry deletion to confirm cleanup.": "伺服器在刪除期間重新啟動。請重試刪除以確認清理完成。",
   "The server restarted during the PDF build. Check the review and rebuild it if needed.": "伺服器在建置 PDF 期間重新啟動。請檢查審閱，並視需要重新建置。",
+  "The signed-in Papilot Connect account changed. Refresh and try again.": "已登入的 Papilot Connect 帳號已變更。請重新整理後再試。",
   "The source archive contains the same file twice.": "原始碼壓縮檔中有重複的檔案。",
   "The source archive is damaged.": "來源壓縮檔已損毀。",
   "The source changed while merging delegated edits. Retry the delegation.": "合併委派修改時原始碼已變更。請重新委派。",
@@ -640,7 +645,5 @@
   "npm is unavailable to Papilot.": "Papilot 無法使用 npm。",
   "too large": "過大",
   "unsupported index": "不支援的索引",
-  "“{file}” contains null bytes. Check its encoding and contents in a text editor.": "「{file}」含有空位元組。請用文字編輯器檢查檔案的編碼和內容。",
-  "The signed-in Papilot Connect account changed. Refresh and try again.": "已登入的 Papilot Connect 帳號已變更。請重新整理後再試。",
-  "Sign-out is in progress. Try again in a moment.": "正在登出，請稍後再試。"
+  "“{file}” contains null bytes. Check its encoding and contents in a text editor.": "「{file}」含有空位元組。請用文字編輯器檢查檔案的編碼和內容。"
 }

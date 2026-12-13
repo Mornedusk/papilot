@@ -192,13 +192,15 @@ test('project files support folder creation, rename, delete, raw preview/downloa
     assert.equal((await fetch(`${f.url}/api/projects/paper/files/folder`, { method: 'POST', headers: json, body: JSON.stringify({ path: 'main.tex' }) })).status, 400);
     assert.equal((await fetch(`${f.url}/api/projects/paper/files/folder`, { method: 'POST', headers: json, body: JSON.stringify({ path: '.git/sub' }) })).status, 400);
 
-    // Add files, test raw preview (inline PNG/PDF, attachment binary, explicit download=1, symlink inside repo).
+    // Add files, test raw preview (inline PNG/PDF, attachment binary, explicit download=1, in-repo symlink vs blocked external symlink).
     fs.writeFileSync(path.join(f.repo, 'assets/fig.png'), PNG);
     fs.writeFileSync(path.join(f.repo, 'assets/plot.pdf'), PDF);
     fs.writeFileSync(path.join(f.repo, 'assets/data.bin'), Buffer.from([1, 2, 3, 4]));
+    fs.symlinkSync(path.join(f.repo, 'assets/fig.png'), path.join(f.repo, 'assets/in-repo-link.png'));
     const external = path.join(f.dir, 'external.png');
     fs.writeFileSync(external, PNG);
     fs.symlinkSync(external, path.join(f.repo, 'assets/linked.png'));
+    fs.symlinkSync(f.dir, path.join(f.repo, 'assets/ext-dir'), process.platform === 'win32' ? 'junction' : 'dir');
 
     const rawPng = await fetch(`${f.url}/api/projects/paper/files/raw?file=${encodeURIComponent('assets/fig.png')}`);
     assert.equal(rawPng.status, 200);
@@ -220,12 +222,49 @@ test('project files support folder creation, rename, delete, raw preview/downloa
     assert.equal(rawBin.headers.get('x-content-type-options'), 'nosniff');
     assert.match(rawBin.headers.get('content-security-policy') || '', /sandbox/);
 
-    const rawSymlink = await fetch(`${f.url}/api/projects/paper/files/raw?file=${encodeURIComponent('assets/linked.png')}`);
-    assert.equal(rawSymlink.status, 200);
-    assert.deepEqual(Buffer.from(await rawSymlink.arrayBuffer()), PNG);
+    const rawInRepoSymlink = await fetch(`${f.url}/api/projects/paper/files/raw?file=${encodeURIComponent('assets/in-repo-link.png')}`);
+    assert.equal(rawInRepoSymlink.status, 200);
+    assert.equal(rawInRepoSymlink.headers.get('content-type'), 'image/png');
+    assert.match(rawInRepoSymlink.headers.get('content-disposition') || '', /^inline;.*filename\*=UTF-8''in-repo-link\.png$/);
+    assert.deepEqual(Buffer.from(await rawInRepoSymlink.arrayBuffer()), PNG);
+
+    const rawInRepoSymlinkDownload = await fetch(`${f.url}/api/projects/paper/files/raw?file=${encodeURIComponent('assets/in-repo-link.png')}&download=1`);
+    assert.equal(rawInRepoSymlinkDownload.status, 200);
+    assert.match(rawInRepoSymlinkDownload.headers.get('content-disposition') || '', /^attachment;.*filename\*=UTF-8''in-repo-link\.png$/);
+    assert.equal(rawInRepoSymlinkDownload.headers.get('x-content-type-options'), 'nosniff');
+    assert.match(rawInRepoSymlinkDownload.headers.get('content-security-policy') || '', /sandbox/);
+
+    // Legitimate in-repo paths and symlink targets whose names start with ".." must not be mistaken for parent traversal.
+    fs.mkdirSync(path.join(f.repo, '..figures'), { recursive: true });
+    fs.writeFileSync(path.join(f.repo, '..figures/fig1.pdf'), PDF);
+    fs.symlinkSync(path.join('..figures', 'fig1.pdf'), path.join(f.repo, 'double.pdf'));
+    const rawDoubleDotDirect = await fetch(`${f.url}/api/projects/paper/files/raw?file=${encodeURIComponent('..figures/fig1.pdf')}`);
+    assert.equal(rawDoubleDotDirect.status, 200);
+    assert.equal(rawDoubleDotDirect.headers.get('content-type'), 'application/pdf');
+    assert.match(rawDoubleDotDirect.headers.get('content-disposition') || '', /^inline;.*filename\*=UTF-8''fig1\.pdf$/);
+    assert.deepEqual(Buffer.from(await rawDoubleDotDirect.arrayBuffer()), PDF);
+
+    const rawDoubleDotSymlink = await fetch(`${f.url}/api/projects/paper/files/raw?file=${encodeURIComponent('double.pdf')}`);
+    assert.equal(rawDoubleDotSymlink.status, 200);
+    assert.equal(rawDoubleDotSymlink.headers.get('content-type'), 'application/pdf');
+    assert.match(rawDoubleDotSymlink.headers.get('content-disposition') || '', /^inline;.*filename\*=UTF-8''double\.pdf$/);
+    assert.deepEqual(Buffer.from(await rawDoubleDotSymlink.arrayBuffer()), PDF);
+
+    const rawExternalSymlink = await fetch(`${f.url}/api/projects/paper/files/raw?file=${encodeURIComponent('assets/linked.png')}`);
+    assert.equal(rawExternalSymlink.status, 400);
+    assert.match(((await rawExternalSymlink.json()) as { error?: string }).error || '', /paper folder/);
+
+    const rawExternalDirSymlink = await fetch(`${f.url}/api/projects/paper/files/raw?file=${encodeURIComponent('assets/ext-dir/external.png')}`);
+    assert.equal(rawExternalDirSymlink.status, 400);
+    assert.match(((await rawExternalDirSymlink.json()) as { error?: string }).error || '', /paper folder/);
 
     assert.equal((await fetch(`${f.url}/api/projects/paper/files/raw?file=${encodeURIComponent('../external.png')}`)).status, 400);
     assert.equal((await fetch(`${f.url}/api/projects/paper/files/raw?file=${encodeURIComponent('.git/config')}`)).status, 400);
+    fs.unlinkSync(path.join(f.repo, 'double.pdf'));
+    fs.rmSync(path.join(f.repo, '..figures'), { recursive: true, force: true });
+    fs.unlinkSync(path.join(f.repo, 'assets/in-repo-link.png'));
+    fs.rmSync(path.join(f.repo, 'assets/ext-dir'), { recursive: true, force: true });
+    assert.equal(fs.existsSync(external), true);
 
     // Rename file, case-only rename, and rename/delete an external-target symlink entry safely (without deleting its external target).
     const renamed = await fetch(`${f.url}/api/projects/paper/files/rename`, { method: 'POST', headers: json, body: JSON.stringify({ from: 'assets/fig.png', to: 'figures/fig1.png' }) });
@@ -299,8 +338,8 @@ test('repository file guards block .git trailing-dot/space aliases, Windows trai
   gitRepo(repo);
   const originalConfig = fs.readFileSync(path.join(repo, '.git/config'), 'utf8');
   try {
-    // Valid filenames continue to work under both POSIX and Windows rules.
-    for (const valid of ['.gitignore', '.github/workflows/ci.yml', 'foo.tex', 'figures/plot.pdf']) {
+    // Valid filenames continue to work under both POSIX and Windows rules, including names starting with "..".
+    for (const valid of ['.gitignore', '.github/workflows/ci.yml', 'foo.tex', 'figures/plot.pdf', '..figures/fig1.pdf', '..notes.tex']) {
       assert.equal(safeProjectPath(repo, valid).rel, valid);
       assert.equal(safeProjectPath(repo, valid, { windows: true }).rel, valid);
     }
@@ -309,7 +348,6 @@ test('repository file guards block .git trailing-dot/space aliases, Windows trai
     for (const bad of ['.git.', '.git ', '.git..', '.git . ', '.GIT.', '.git../config', 'sub/.git./file', 'sub/.git /file']) {
       assert.throws(() => safeProjectPath(repo, bad), /\.git/, `expected safeProjectPath to reject ${JSON.stringify(bad)}`);
       assert.throws(() => safeProjectPath(repo, bad, { leafEntry: true }), /\.git/, `expected leafEntry safeProjectPath to reject ${JSON.stringify(bad)}`);
-      assert.throws(() => safeProjectPath(repo, bad, { allowSymlink: true }), /\.git/, `expected allowSymlink safeProjectPath to reject ${JSON.stringify(bad)}`);
     }
 
     // Windows mode also rejects any segment ending in a dot or space that Win32 silently strips.
@@ -340,19 +378,46 @@ test('repository file guards block .git trailing-dot/space aliases, Windows trai
     ])), /\.git/);
     await assert.rejects(() => uploadRepositoryFiles(repo, uploadParts([{ filename: 'sub/.git./file', content: 'pwn' }])), /\.git/);
 
-    // Non-symlink leaves reached via a symlink/junction to `.git` are still rejected by leafEntry and allowSymlink,
+    // Non-symlink leaves reached via a symlink/junction to `.git` are still rejected,
     // while deleting the link entry itself only removes the link and keeps `.git` intact.
     const gitLink = path.join(repo, 'git-link');
     fs.symlinkSync(path.join(repo, '.git'), gitLink, process.platform === 'win32' ? 'junction' : 'dir');
     assert.throws(() => safeProjectPath(repo, 'git-link/config'), /\.git/);
     assert.throws(() => safeProjectPath(repo, 'git-link/config', { leafEntry: true }), /\.git/);
-    assert.throws(() => safeProjectPath(repo, 'git-link/config', { allowSymlink: true }), /\.git/);
     assert.throws(() => readRepositoryRawFile(repo, 'git-link/config'), /\.git/);
     await assert.rejects(() => deleteRepositoryEntry(repo, 'git-link/config'), /\.git/);
     await assert.rejects(() => renameRepositoryEntry(repo, 'git-link/config', 'stolen-config'), /\.git/);
     await assert.rejects(() => renameRepositoryEntry(repo, 'main.tex', 'git-link/new-hook'), /\.git/);
     assert.equal(await deleteRepositoryEntry(repo, 'git-link'), 'git-link');
     assert.equal(fs.existsSync(gitLink), false);
+
+    // Linked worktree symlinks pointing to the main repository's `.git` or host files cannot be read raw.
+    const worktree = path.join(dir, 'paper-wt');
+    execFileSync('git', ['worktree', 'add', '-q', '-b', 'wt-check', worktree], { cwd: repo });
+    const wtGitDir = path.join(worktree, 'wt-git-dir');
+    fs.symlinkSync(path.join(repo, '.git'), wtGitDir, process.platform === 'win32' ? 'junction' : 'dir');
+    assert.throws(() => readRepositoryRawFile(worktree, 'wt-git-dir/config'), /paper folder/);
+    const wtGitLink = path.join(worktree, 'wt-git-config');
+    fs.symlinkSync(path.join(repo, '.git', 'config'), wtGitLink);
+    assert.throws(() => readRepositoryRawFile(worktree, 'wt-git-config'), /paper folder/);
+    const externalSecret = path.join(dir, 'host-secret.txt');
+    fs.writeFileSync(externalSecret, 'secret');
+    fs.symlinkSync(externalSecret, path.join(repo, 'leak.txt'));
+    assert.throws(() => readRepositoryRawFile(repo, 'leak.txt'), /paper folder/);
+    fs.unlinkSync(path.join(repo, 'leak.txt'));
+    // Symlink pointing directly to parent directory (`..`) is blocked, while deleting an external symlink inside a `..figures/` directory succeeds.
+    const parentLink = path.join(repo, 'parent-dir');
+    fs.symlinkSync(dir, parentLink, process.platform === 'win32' ? 'junction' : 'dir');
+    assert.throws(() => safeProjectPath(repo, 'parent-dir'), /paper folder/);
+    assert.throws(() => readRepositoryRawFile(repo, 'parent-dir'), /paper folder/);
+    assert.equal(await deleteRepositoryEntry(repo, 'parent-dir'), 'parent-dir');
+    fs.mkdirSync(path.join(repo, '..figures'), { recursive: true });
+    fs.symlinkSync(externalSecret, path.join(repo, '..figures', 'ext-link.txt'));
+    assert.throws(() => readRepositoryRawFile(repo, '..figures/ext-link.txt'), /paper folder/);
+    assert.equal(await deleteRepositoryEntry(repo, '..figures/ext-link.txt'), '..figures/ext-link.txt');
+    assert.equal(fs.existsSync(externalSecret), true);
+    fs.rmSync(path.join(repo, '..figures'), { recursive: true, force: true });
+    execFileSync('git', ['worktree', 'remove', '--force', worktree], { cwd: repo });
 
     // Non-directory intermediate path returns 404 rather than leaking ENOTDIR from lstatSync.
     await assert.rejects(() => deleteRepositoryEntry(repo, 'main.tex/nonexistent'), (err: unknown) => (err as { statusCode?: number }).statusCode === 404);
@@ -397,7 +462,6 @@ test('Windows .git guard blocks trailing-dot/space aliases and 8.3 short names o
       assert.throws(() => safeProjectPath(repo, shortName), /\.git/);
       assert.throws(() => safeProjectPath(repo, `${shortName}/config`), /\.git/);
       assert.throws(() => safeProjectPath(repo, shortName, { leafEntry: true }), /\.git/);
-      assert.throws(() => safeProjectPath(repo, `${shortName}/config`, { allowSymlink: true }), /\.git/);
       assert.throws(() => readRepositoryRawFile(repo, `${shortName}/config`), /\.git/);
       await assert.rejects(() => deleteRepositoryEntry(repo, shortName), /\.git/);
       await assert.rejects(() => renameRepositoryEntry(repo, shortName, 'moved-git'), /\.git/);

@@ -16,6 +16,7 @@ import { Changes } from '../src/server/changes.ts';
 import { DEV_REPOSITORY, download, health, installLayer, installRelease, loaderFor, npmCli, prepareDev, probeInstallation, sleep, UpdateCanceledError } from '../src/server/update-install.ts';
 import { createHash } from 'node:crypto';
 import { restartRelease } from '../src/server/update-worker.ts';
+import { listenForFetch } from './fixtures/loopback.ts';
 
 const temporary = () => fs.mkdtempSync(path.join(os.tmpdir(), 'papilot-update-test-'));
 const tick = () => new Promise<void>(resolve => setImmediate(resolve));
@@ -420,8 +421,7 @@ test('launchers select only a newer complete release inside the managed director
 });
 
 async function freePort() {
-  const server = net.createServer(); await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
-  const port = (server.address() as net.AddressInfo).port;
+  const server = net.createServer(); const port = await listenForFetch(server);
   await new Promise<void>(resolve => server.close(() => resolve())); return port;
 }
 async function stopTestTree(pid: number | undefined) {
@@ -490,6 +490,17 @@ for (const version of ['0.7.0', devVersion]) test(`a browser install of ${versio
   const folder = temporary(), original = path.join(folder, 'original'), data = path.join(original, '.papilot');
   const candidate = path.join(data, 'updates/releases/next/node_modules/papilot'), port = await freePort();
   const log = fs.openSync(path.join(folder, 'server.log'), 'w');
+  const diagnostics = () => [path.join(folder, 'server.log'), path.join(data, 'updates/restart.log'), path.join(data, 'updates/server.log'), path.join(data, 'updates/status.json')].filter(file => fs.existsSync(file)).map(file => fs.readFileSync(file, 'utf8')).join('\n');
+  const waitForVersion = async (expected: string) => {
+    // A cold launch also loads the copied server's TypeScript modules. Allow
+    // it the same startup budget each time, and show its logs if it never binds.
+    const deadline = performance.now() + 15000;
+    do {
+      if (await health(port, expected)) return;
+      await sleep(100);
+    } while (performance.now() < deadline);
+    assert.fail(`Papilot ${expected} did not become healthy.\n${diagnostics()}`);
+  };
   let started: ReturnType<typeof spawn> | undefined;
   const copy = (root: string, version: string) => {
     fs.mkdirSync(root, { recursive: true });
@@ -524,15 +535,12 @@ for (const version of ['0.7.0', devVersion]) test(`a browser install of ${versio
     delete env.PAPILOT_DATA;
     const launch = (file: string) => spawn(process.execPath, ['--import', importLoader(loaderFor(original)), path.join(original, file)], { cwd: original, env, stdio: ['ignore', log, log] });
     started = launch('boot.ts');
-    for (let i = 0; i < 60 && !(await health(port, '0.6.0')); i++) await sleep(100);
-    assert.ok(await health(port, '0.6.0'));
+    await waitForVersion('0.6.0');
     const base = `http://127.0.0.1:${port}`, before = await (await fetch(base + '/api/state')).json();
     const post = (route: string, body: unknown) => fetch(base + route, { method: 'POST', headers: { 'Content-Type': 'application/json', Origin: base, 'X-Papilot-Token': before.csrf }, body: JSON.stringify(body) });
     assert.equal((await (await post('/api/updates/check', {})).json()).phase, 'available');
     assert.equal((await (await post('/api/updates/install', { version })).json()).phase, 'installing');
-    for (let i = 0; i < 100 && !(await health(port, version)); i++) await sleep(100);
-    const diagnostics = () => [path.join(folder, 'server.log'), path.join(data, 'updates/restart.log'), path.join(data, 'updates/server.log'), path.join(data, 'updates/status.json')].filter(file => fs.existsSync(file)).map(file => fs.readFileSync(file, 'utf8')).join('\n');
-    assert.ok(await health(port, version), diagnostics());
+    await waitForVersion(version);
     // The worker records the update once its own health check, which also
     // matches the update's instance and polls every 300 ms with a 1.5 s
     // timeout, sees the new server: on a slow runner that comes seconds
@@ -542,8 +550,7 @@ for (const version of ['0.7.0', devVersion]) test(`a browser install of ${versio
     assert.deepEqual((await (await fetch(base + '/api/state')).json()).projects.map((project: any) => project.id), ['kept-paper']);
     assert.equal(execFileSync(process.execPath, [path.join(original, 'bin/papilot.mjs'), '--data', data, '--version'], { encoding: 'utf8' }).trim(), version);
     await stop(); started = launch('src/server/main.ts');
-    for (let i = 0; i < 60 && !(await health(port, version)); i++) await sleep(100);
-    assert.ok(await health(port, version));
+    await waitForVersion(version);
     assert.deepEqual((await (await fetch(base + '/api/state')).json()).projects.map((project: any) => project.id), ['kept-paper']);
   } finally { t.after(async () => { await stop(); fs.closeSync(log); await fs.promises.rm(folder, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }); }
 });

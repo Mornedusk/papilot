@@ -4,10 +4,13 @@ Install the CLI globally (`npm install -g papilot`, requires Node.js 22.22+) to 
 
 ```sh
 papilot                         # start at http://127.0.0.1:7274
+papilot --headless              # start in headless server mode (PAPILOT_HEADLESS=1)
+papilot connect login           # sign in via device flow and link for remote access
+papilot connect status          # show Connect account, tunnel and cloudflared status
 papilot demo                    # copy the disposable 26-page example paper, then start
-papilot doctor --json           # inspect environment, TeX, agents and Tailscale health
-papilot service install         # macOS: register launchd user service (with caffeinate -i)
-papilot service stop            # macOS: stop background service
+papilot doctor --json           # inspect environment, TeX, agents and service health
+papilot service install         # macOS (launchd) / Linux (systemd --user): install background service
+papilot service status          # inspect background service status (also restart, logs, stop)
 ```
 
 - **Data locations**: the CLI stores its SQLite database, uploads and imported copies in `~/.papilot` (`%USERPROFILE%\.papilot` on Windows), separate from the desktop app's data folder (`~/Library/Application Support/Papilot` on macOS, `~/.config/Papilot` on Linux, `%APPDATA%\Papilot` on Windows, or `~/.local/share/papilot-desktop/data` inside WSL).
@@ -35,7 +38,9 @@ Open **Settings → Statistics** to inspect local activity across all papers or 
 | `PAPILOT_MEMORY` | `~/.papilot/memory.md` | Custom path for the global **All papers** writing memory file. |
 | `PAPILOT_PUBLIC_ORIGIN` | Unset | Exact Tailscale URL (`scheme://host:port`) allowed for remote browser access. |
 | `PAPILOT_TAILSCALE_LOGIN` | Unset | Tailscale account login permitted to open the remote workspace. |
-| `PAPILOT_SERVICE_PATH` | Unset | Priority `PATH` directories saved for the macOS `papilot service install` agent. |
+| `PAPILOT_HEADLESS` | Auto on displayless Linux | Set to `1` (`--headless`) to force headless mode and disable desktop folder pickers; `0` disables auto-detection. |
+| `PAPILOT_CONNECT_LABEL` | Hostname | Computer label shown in Papilot Connect (`--label <name>`). |
+| `PAPILOT_SERVICE_PATH` | Unset | Priority `PATH` directories saved for `papilot service install` (macOS `launchd` and Linux `systemd --user`). |
 | `PAPILOT_INSTALL_METHOD` | Unset | Set to `managed` (or `nix`) when an external package/container pins Papilot's version and disables in-app updates/downloads. |
 | `PAPILOT_*_BIN` | CLI on `PATH` | Explicit executable override for any CLI agent (`CODEX`, `CLAUDE`, `COPILOT`, `GROK`, `AGY`, `KIMI`, `DSH`, `QWEN`, `OPENCODE`, `PI`, `ZCODE`, `QODER`, `CODEBUDDY`, `WORKBUDDY`). |
 | `ANTHROPIC_API_KEY`, `ANTHROPIC_BASE_URL`, `ANTHROPIC_AUTH_TOKEN`, `CURSOR_API_KEY`, `ZHIPU_API_KEY`, `ZAI_API_KEY`, `XAI_API_KEY` | Unset | Provider API keys and custom Anthropic-compatible gateway settings. |

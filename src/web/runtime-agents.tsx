@@ -15,24 +15,24 @@ import type { WriterAuth } from '../shared.ts';
 
 function connectionInfo(id: AgentId) {
   const descriptions = {
-    papilot: t('Built into Papilot and based on Pi. Signs in with ChatGPT or GitHub Copilot, or uses an API key.'),
+    papilot: t('Built into Papilot. Signs in with ChatGPT or GitHub Copilot, or uses an API key.'),
     pi: t('Uses your Pi CLI, providers, skills and extensions. Tools run on the host with Pi’s permissions.'),
     collaboration: t('Routes and races annotations across your connected agents.'),
     codex: t('Uses the local Codex CLI and its saved login.'),
     claude: t('Uses Claude Code when installed, or the Claude Agent SDK with API credentials.'),
     cursor: t('Uses the Cursor SDK with CURSOR_API_KEY. Papilot installs the SDK on first use.'),
-    grok: t('Uses Grok Build CLI through ACP with its saved login or configured API credentials.'),
-    copilot: t('Uses GitHub Copilot CLI and its saved login or configured provider through ACP.'),
+    grok: t('Uses Grok Build CLI with its saved login or configured API credentials.'),
+    copilot: t('Uses GitHub Copilot CLI and its saved login or configured provider.'),
     antigravity: t('Uses the local Antigravity CLI and its saved Google login.'),
-    kimi: t('Uses Kimi Code CLI and its saved login through ACP.'),
+    kimi: t('Uses Kimi Code CLI and its saved login.'),
     glm: t('Uses Claude Code or the Claude Agent SDK with ZHIPU_API_KEY or ZAI_API_KEY.'),
     zcode: t('Uses the local ZCode CLI and its configured default model.'),
     deepseek: t('Uses DeepSeek Harness and the providers configured in dsh.'),
-    qwen: t('Uses Qwen Code and its saved login through ACP.'),
+    qwen: t('Uses Qwen Code and its saved login.'),
     opencode: t('Uses OpenCode with the providers and models you have connected.'),
-    qoder: t('Uses Qoder CLI and its saved login through ACP.'),
-    codebuddy: t('Uses CodeBuddy CLI and its saved login through ACP.'),
-    workbuddy: t('Uses a configured WorkBuddy ACP launcher. Its login must be available to the launcher.'),
+    qoder: t('Uses Qoder CLI and its saved login.'),
+    codebuddy: t('Uses CodeBuddy CLI and its saved login.'),
+    workbuddy: t('Uses a configured WorkBuddy launcher. Its login must be available to the launcher.'),
     chatgpt: t('Runs manually through your ChatGPT Pro conversation, with a local agent applying edits.'),
   };
   const commands = { collaboration: '', chatgpt: '', papilot: '', pi: 'pi → /login', codex: window.papilotDesktop ? 'codex login' : 'papilot codex login', claude: 'claude auth login', cursor: 'CURSOR_API_KEY', copilot: 'copilot login', grok: 'grok login', antigravity: 'agy', kimi: 'kimi login', glm: 'ZHIPU_API_KEY / ZAI_API_KEY', zcode: 'zcode login', deepseek: 'dsh web', qwen: 'qwen', opencode: 'opencode auth login', qoder: 'qoder login', codebuddy: 'codebuddy', workbuddy: 'PAPILOT_WORKBUDDY_BIN' };

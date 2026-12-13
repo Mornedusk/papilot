@@ -6,10 +6,12 @@ Notable changes to Papilot, newest first. The format follows [Keep a Changelog](
 
 ### Added
 
+- Stop an in-progress manuscript compilation from the PDF toolbar and keep reading the last successful PDF.
 - Sign in with **Papilot Connect** in **Settings → Papilot Connect** to access your Papilot computers remotely and sync preferences across devices:
   - **Remote access**: link a computer through a managed Cloudflare Tunnel (`cloudflared`) authenticated with Ed25519 Relay JWTs and DPoP-bound sessions, track active tunnel usage against the per-account tunnel limit, and switch seamlessly between this computer and linked remote computers directly from the sidebar switcher without leaving the window.
   - **Settings Sync**: optionally sync workspace preferences (appearance, reading and review settings, quick notes, agent defaults, skills, memory, and activity statistics) across your signed-in devices with per-category toggles, automatic background sync, and manual sync controls.
   - **Account & security**: sign in via browser OAuth or Clerk, manage profile details, email addresses, connected accounts, and security settings directly inside Settings, and keep Connect disabled cleanly whenever Connect public configuration is unset or in hosted/playground modes.
+  - **Headless servers & CLI**: run Papilot on headless Linux servers and SSH-only workstations with `papilot connect login|status|link|unlink|logout` (terminal OAuth device flow, automatic `cloudflared` setup, and persisted opt-in config in `~/.papilot/connect/config.json`), `papilot --headless` / `PAPILOT_HEADLESS=1` (auto-detected on displayless Linux hosts with built-in web folder browsing), and cross-platform `papilot service install|stop|restart|status|logs` (`systemd --user` on Linux alongside macOS `launchd`, integrated with `papilot doctor` and self-update restarts).
 - Upgrade the desktop app directly inside Papilot across Windows, macOS and Linux when a release changes the desktop shell, with live download progress, cancellation, HTTP `Range` resume and exact SHA-256 verification from `desktop.json` (no rate-limited GitHub API calls). Compatible ~5 MB code-layer updates remain the fast path and now avoid false invalidations from packaging-only artwork and builder config.
   - **Windows (`x64` and `arm64`, Native and WSL)**: registered per-user NSIS installs upgrade silently and reopen automatically once tasks and PDF builds finish; writable portable builds replace themselves and reopen automatically.
   - **macOS (`arm64` and `x64`)**: Developer ID-signed writable `.app` installs verify and swap atomically from the release `.zip` and reopen; unsigned or read-only installs download the exact `.dmg` directly inside Papilot and open it in Finder.
@@ -22,14 +24,18 @@ Notable changes to Papilot, newest first. The format follows [Keep a Changelog](
 
 ### Changed
 
+- Open task chats in a single italic preview tab (like an editor's preview tab) instead of adding a permanent tab on every sidebar click. Switching tasks replaces the preview tab in place; double-clicking the tab, dragging or splitting it, choosing **Keep open** from its context menu, or interacting with the chat promotes it so later tasks open beside it. Right-clicking any tab also offers **Close** and **Close other tabs**, and unpromoted preview tabs are not accumulated across browser reloads.
 - Default new editing tasks to each agent's native **Auto** permission mode when supported (such as **Claude**, **Grok**, and ACP agents advertising `auto`), and otherwise **Full access** when offered, while keeping per-agent permission choices and read-only `/ai-review` / helper turns unchanged.
 - Remove artificial file size, count, and draft-quota limits across chat attachments (streaming uploads to disk and falling back to on-disk paths when an image exceeds vision API payload limits), archive imports, and the source editor; allow **Papilot Writer** to read, list, and search external folders and symlinks on the machine and copy external files into the task worktree with `copy_file`, and allow **Antigravity** to read all attached file types in workspace mode.
 
 ### Fixed
 
 - Include referenced generated figures and data in LaTeX snapshots when Git ignores them. Working previews follow updated inputs, and task comparisons freeze a shared copy for both sides.
+- Keep the New document dialog open when a text selection ends outside it, and update the folder browser as the author types a path.
+- Restart an idle Codex process when refreshing **Settings → Agents → Codex** (or reconnecting) so newly upgraded Codex CLIs and updated model catalogs appear without restarting Papilot, while leaving active turns and helpers uninterrupted; stop `papilot service install` from freezing an auto-detected `PAPILOT_CODEX_BIN` and keep checkout `node_modules/.bin` behind host `PATH` and Homebrew in background services.
 - Let **Comment** in the side-by-side review add an overall comment on the selected change to the chat draft, with the change's place and text, instead of doing nothing.
 - Link papers to Overleaf servers that refuse overlapping document joins with `joinLeaveEpoch mismatch`. Papilot still opens several documents at once, and on such a server opens the rest one at a time. ([#421](https://github.com/PapilotAI/papilot/issues/421))
+- Load **Antigravity** models from the CLI's structured catalog. Retry a transient catalog timeout once, give `papilot doctor` more time for the lookup, and report an empty catalog as a connection error.
 
 ## [0.16.0] - 2026-12-10
 

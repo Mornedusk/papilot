@@ -20,10 +20,10 @@
     "format": "prettier --write src tests scripts examples/demo.ts *.ts *.json"
   },
   "dependencies": {
-    "@fastify/compress": "^9.3.0",
+    "@fastify/compress": "^9.3.1",
     "@fastify/static": "^10.1.11",
     "commander": "^15.1.0",
-    "cross-spawn": "^7.1.0",
+    "cross-spawn": "^7.1.2",
     "diff": "^9.0.0",
     "fastify": "^5.12.8",
     "katex": "^0.19.1",
@@ -38,18 +38,18 @@
     "tsx": "^4.23.15"
   },
   "devDependencies": {
-    "@playwright/test": "^1.65.1",
-    "@types/node": "^22.20.5",
+    "@playwright/test": "^1.65.2",
+    "@types/node": "^22.20.7",
     "@types/proper-lockfile": "^4.1.4",
-    "@types/react": "^19.3.0",
+    "@types/react": "^19.3.3",
     "@types/react-dom": "^19.3.0",
-    "@vitejs/plugin-react": "^6.3.0",
-    "fast-check": "^4.10.3",
+    "@vitejs/plugin-react": "^6.3.1",
+    "fast-check": "^4.11.0",
     "pdfjs-dist": "^6.5.438",
-    "prettier": "^3.10.1",
+    "prettier": "^3.10.2",
     "typescript": "^7.0.2",
-    "vite": "^8.3.8",
-    "vitest": "^5.1.1"
+    "vite": "^8.4.1",
+    "vitest": "^5.1.2"
   },
   "overrides": {
     "katex": "$katex"

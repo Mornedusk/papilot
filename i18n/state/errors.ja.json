@@ -494,6 +494,11 @@
     "textHash": "11fd324a955bbf1b176c37da86f06b0c9cc3580e600a3b18f2b27f590ba8de65",
     "model": "gemini-4-argon-medium"
   },
+  "Could not download cloudflared: invalid download redirect.": {
+    "revision": "69faaf810519f09f565faccb794d903c77c263d82b6c307ba2e05761ed1a5198",
+    "textHash": "0a969bcf6a71c91adf6a6c409bf490c25592b7616830dda7fad10c720755f545",
+    "model": "Gemini 4 Carbon (Medium)"
+  },
   "Could not download the source. Check the link and try again.": {
     "revision": "6b3fddb6622f58ec3b327faea6b7854b30e9f7c9704e62fb955c330d0ba209de",
     "textHash": "5c484f4ea7792a99ca895eaf8ac8f04ab96fb6bcb7c526f6a7e119939560fa2d",
@@ -608,6 +613,16 @@
     "revision": "976e6ec750699f5f3b593a7e2c0a89402235ef121c1fcc785db110e17797ec52",
     "textHash": "2279e0aa468442daa32411fea5615a047524c6ed37f6126d6a9822c6294dc533",
     "model": "gemini-4-argon-high"
+  },
+  "Downloaded cloudflared binary exceeded the maximum allowed size.": {
+    "revision": "eedfa5dfb4aa77ad154a52f06f3ff432935425ca6dab95dbd4d42376eba33664",
+    "textHash": "a787450021dc282923f67db4cab5f99677f129447199c1dcfdc89052056a7303",
+    "model": "Gemini 4 Carbon (Medium)"
+  },
+  "Downloading cloudflared timed out. Check your connection or proxy settings and try again.": {
+    "revision": "665cb2ba6a70943cb26adeae1261375001f70787a925981ff306c73d45819296",
+    "textHash": "1a5fe302c392738d2fafc92706da01c7b422f86c38e95aa8392b9ee614320e71",
+    "model": "Gemini 4 Carbon (Medium)"
   },
   "Drop one folder or LaTeX ZIP file.": {
     "revision": "f0e1c396177982c9d44a63d3262991ad997d4048cdbfefdd7cd7c180a0e777ad",

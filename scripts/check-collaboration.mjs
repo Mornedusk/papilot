@@ -110,7 +110,15 @@ try {
     await expect(inspector).toBeVisible();
     await expect(inspector).toHaveAttribute('data-inspecting', 'polish:1');
     await expect(inspector.locator('.collaboration-speed [type="radio"]')).toHaveCount(3);
-    // Pressing Escape closes ONLY the inspector, keeping Settings dialog open.
+    if (width >= 600) {
+      // Pressing Escape in Settings search must not be hijacked by the collaboration inspector.
+      const searchInput = page.locator('.settings-search input');
+      await searchInput.fill('exp');
+      await page.keyboard.press('Escape');
+      await expect(searchInput).toHaveValue('');
+      await expect(inspector).toBeVisible();
+    }
+    // Pressing Escape inside the inspector closes ONLY the inspector, keeping Settings dialog open.
     await inspector.locator('.collaboration-speed [type="radio"]').first().focus();
     await page.keyboard.press('Escape');
     await expect(inspector).toHaveCount(0);

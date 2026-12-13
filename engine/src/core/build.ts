@@ -6,7 +6,7 @@ import { promisify } from "node:util";
 import { gunzip, gzip } from "node:zlib";
 import type { ChildProcess } from "node:child_process";
 import { cleanPath, Repo } from "./git.ts";
-import { acquireLock, readJson, writeJsonAsync, withLock, now } from "./files.ts";
+import { acquireLock, readJson, realPath, writeJsonAsync, withLock, now } from "./files.ts";
 import { stripComments } from "./outline.ts";
 import { signature, type Project } from "./config.ts";
 import { Cancelled, ProcessError, capture, commandVersion, runAsync, which } from "./process.ts";
@@ -532,6 +532,16 @@ export function buildDate(now = new Date(), env = process.env) {
         FORCE_SOURCE_DATE: "1",
       };
 }
+function canonicalCache(folder: string) {
+  const resolved = path.resolve(folder);
+  let ancestor = resolved;
+  while (!fs.existsSync(ancestor) && path.dirname(ancestor) !== ancestor) ancestor = path.dirname(ancestor);
+  try {
+    return path.join(realPath(ancestor), path.relative(ancestor, resolved));
+  } catch {
+    return resolved;
+  }
+}
 export class Builder {
   cache: string;
   constructor(
@@ -540,6 +550,11 @@ export class Builder {
     private localInputs: boolean | string = false,
   ) {
     this.cache = path.join(project.state, "cache/builds");
+  }
+  // Scope in-process coalescing, cancellation and priority maps by cache
+  // directory so unrelated checkouts with identical trees never share state.
+  private scopeKey(key: string) {
+    return `${canonicalCache(this.cache)}\0${key}`;
   }
   documentTexts(rev: string) {
     const files = this.repo
@@ -745,12 +760,13 @@ export class Builder {
       // Manual recompilation gets a fresh output directory. Other previews
       // and review rounds may still be reading the previous cached PDF.
       key = options.force ? hash(JSON.stringify([cacheKey, randomUUID()])).slice(0, 32) : cacheKey,
+      scopeKey = this.scopeKey(key),
       folder = path.join(this.cache, key);
     // Someone now waits for a build of this key that may already be running,
     // and sees its passes from now on, starting with the latest one.
     const waiter: Waiter = { priority, pass: options.pass, progress: options.progress };
-    let waiters = waiting.get(key);
-    if (!waiters) waiting.set(key, (waiters = new Set()));
+    let waiters = waiting.get(scopeKey);
+    if (!waiters) waiting.set(scopeKey, (waiters = new Set()));
     waiters.add(waiter);
     const signal = options.signal;
     let leave: (() => void) | null = null;
@@ -760,8 +776,10 @@ export class Builder {
       leave = () => {
         waiters.delete(waiter);
         if (!waiters.size) {
-          if (waiting.get(key) === waiters) waiting.delete(key);
-          stops.get(key)?.abort();
+          if (waiting.get(scopeKey) === waiters) {
+            waiting.delete(scopeKey);
+            stops.get(scopeKey)?.abort();
+          }
         } else reprioritize();
         reject(new Cancelled());
       };
@@ -772,60 +790,84 @@ export class Builder {
     const until = <T>(work: Promise<T>) => (signal ? Promise.race([work, cancelled]) : work);
     try {
       options.onKey?.(key);
-      if (signal?.aborted) await cancelled;
-      promote(key, current(priority));
-      for (const build of active) {
-        if (build.key !== key) continue;
-        if (options.pass) { build.watchers.add(options.pass); build.followed?.(); }
-        if (build.progress) options.progress?.(build.progress);
-      }
       // A build of this key under way in this process is awaited directly,
       // rather than by polling its lock, so its result arrives the moment it
       // is ready. The lock keeps other processes from building it twice.
-      const ongoing = building.get(key);
-      if (ongoing) {
-        const result = await until(ongoing.catch(() => null));
-        if (result) return result;
-      }
-      const stop = new AbortController();
-      stops.set(key, stop);
-      const attempt = (async () => {
-        // A refresh has a durable pointer independent of the bounded recent
-        // list. If its output was pruned, rebuild rather than resurrecting
-        // the superseded PDF, which may still belong to an older review.
-        if (!options.force) {
-          const preferred = this.preferred(cacheKey);
-          if (preferred) {
-            const refreshed = await this.finished(path.join(this.cache, preferred));
-            if (refreshed) return refreshed;
-            // Recovery has fresh immutable output, but retains this request's
-            // stable lock and waiters so other processes share it and a later
-            // foreground reader can promote it and receive progress/passes.
-            return withLock(path.join(this.cache, key + ".lock"), async () => {
-              const latest = this.preferred(cacheKey), recovered = latest && await this.finished(path.join(this.cache, latest));
-              if (recovered) return recovered;
-              const recovery = hash(JSON.stringify([cacheKey, randomUUID()])).slice(0, 32);
-              return withLock(path.join(this.cache, recovery + ".lock"), () =>
-                this.compileOnce(sourceRevision, tree, recovery, cacheKey, context, targets, seed, date, dated, partial, { ...compileOptions, force: true }, key, stop.signal));
-            });
+      for (;;) {
+        if (signal?.aborted) await cancelled;
+        promote(scopeKey, current(priority));
+        for (const build of active) {
+          if (build.key !== scopeKey) continue;
+          if (options.pass) { build.watchers.add(options.pass); build.followed?.(); }
+          if (build.progress) options.progress?.(build.progress);
+        }
+        const ongoing = building.get(scopeKey);
+        if (ongoing) {
+          try {
+            return await until(ongoing);
+          } catch (error) {
+            // Propagate real build failures (e.g. BuildError) to every waiter;
+            // only retry when an earlier attempt had already been cancelled.
+            if (signal?.aborted || !(error instanceof Cancelled)) throw error;
+            continue;
           }
         }
-        return (await this.finished(folder)) ??
-          withLock(path.join(this.cache, key + ".lock"), async () =>
-            (await this.finished(folder)) ?? this.compileOnce(sourceRevision, tree, key, cacheKey, context, targets, seed, date, dated, partial, compileOptions, key, stop.signal),
-          );
-      })();
-      building.set(key, attempt);
-      // Others may still wait for it after this caller cancelled.
-      void attempt.catch(() => undefined).finally(() => {
-        if (building.get(key) === attempt) building.delete(key);
-        if (stops.get(key) === stop) stops.delete(key);
-      });
-      return await until(attempt);
+        const stop = new AbortController();
+        let settled = false;
+        let attempt!: Promise<BuildInfo>;
+        const cleanup = () => {
+          settled = true;
+          if (attempt && building.get(scopeKey) === attempt) building.delete(scopeKey);
+          if (stops.get(scopeKey) === stop) stops.delete(scopeKey);
+        };
+        attempt = (async () => {
+          try {
+            // A refresh has a durable pointer independent of the bounded recent
+            // list. If its output was pruned, rebuild rather than resurrecting
+            // the superseded PDF, which may still belong to an older review.
+            if (!options.force) {
+              const preferred = this.preferred(cacheKey);
+              if (preferred) {
+                const refreshed = await this.finished(path.join(this.cache, preferred));
+                if (refreshed) return refreshed;
+                // Recovery has fresh immutable output, but retains this request's
+                // stable lock and waiters so other processes share it and a later
+                // foreground reader can promote it and receive progress/passes.
+                return await withLock(path.join(this.cache, key + ".lock"), async () => {
+                  const latest = this.preferred(cacheKey), recovered = latest && await this.finished(path.join(this.cache, latest));
+                  if (recovered) return recovered;
+                  const recovery = hash(JSON.stringify([cacheKey, randomUUID()])).slice(0, 32);
+                  return withLock(path.join(this.cache, recovery + ".lock"), () =>
+                    this.compileOnce(sourceRevision, tree, recovery, cacheKey, context, targets, seed, date, dated, partial, { ...compileOptions, force: true }, scopeKey, stop.signal));
+                });
+              }
+            }
+            return (await this.finished(folder)) ??
+              await withLock(path.join(this.cache, key + ".lock"), async () =>
+                (await this.finished(folder)) ?? this.compileOnce(sourceRevision, tree, key, cacheKey, context, targets, seed, date, dated, partial, compileOptions, scopeKey, stop.signal),
+              );
+          } finally {
+            cleanup();
+          }
+        })();
+        if (!settled) {
+          stops.set(scopeKey, stop);
+          building.set(scopeKey, attempt);
+        }
+        // Others may still wait for it after this caller cancelled.
+        attempt.catch(() => undefined);
+        return await until(attempt);
+      }
     } finally {
       if (leave) signal?.removeEventListener("abort", leave);
-      waiters.delete(waiter);
-      if (!waiters.size && waiting.get(key) === waiters) waiting.delete(key);
+      if (waiters.delete(waiter)) {
+        if (!waiters.size) {
+          if (waiting.get(scopeKey) === waiters) {
+            waiting.delete(scopeKey);
+            stops.get(scopeKey)?.abort();
+          }
+        } else reprioritize();
+      }
     }
   }
   private async compileOnce(
@@ -840,7 +882,7 @@ export class Builder {
     dated: boolean,
     partial: boolean,
     options: { force?: boolean; progress?: (progress: BuildProgress) => void; pastErrors?: boolean; perlEnv?: NodeJS.ProcessEnv },
-    requestKey = key,
+    requestKey = this.scopeKey(key),
     signal?: AbortSignal,
   ) {
     const pastErrors = options.pastErrors ?? false;

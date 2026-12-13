@@ -21,7 +21,7 @@ interface Round { number: number; before: string; after: string; key: string; un
 interface Job { key: string; phase: 'build' | 'render'; status: 'running' | 'failed'; created: number; error?: string; details?: string[]; log?: string }
 interface Snapshot { before: string | null; after: string; inputs?: string }
 interface Entry { mode: string; sha: string }
-interface Revert { id: string; files: { path: string; disk: Buffer | null; written: Buffer | null; index: Entry | null; indexAfter: Entry | null }[]; signatures: string[] }
+interface Revert { id: string; files: { path: string; disk: Buffer | null; diskMode: number | null; written: Buffer | null; index: Entry | null; indexAfter: Entry | null }[]; signatures: string[] }
 interface Comparison { rounds: Round[]; job: Job | null; next: number; settingsVersion: number; undo: Revert | null; reverted: Set<string>; snapshot?: { at: number; value: Promise<Snapshot> }; current?: { key: string; units: Unit[] } }
 
 const conflict = (message: string) => Object.assign(new Error(message), { statusCode: 409 });
@@ -81,6 +81,27 @@ function indexEntry(repo: any, file: string): Entry | null {
 }
 const same = (a: Buffer | null, b: Buffer | null) => a === null || b === null ? a === b : a.equals(b);
 const readBytes = (file: string) => { try { return fs.readFileSync(file); } catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null; throw error; } };
+function restoreDisk(root: string, file: Revert['files'][number]) {
+  const absolute = path.join(root, file.path);
+  if (file.disk === null) { fs.rmSync(absolute, { force: true }); return; }
+  const current = fs.lstatSync(absolute, { throwIfNoEntry: false });
+  const sameContent = current?.isFile() && same(readBytes(absolute), file.disk);
+  if (!sameContent) {
+    fs.mkdirSync(path.dirname(absolute), { recursive: true });
+    fs.writeFileSync(absolute, file.disk, file.diskMode !== null && process.platform !== 'win32' ? { mode: file.diskMode } : undefined);
+  }
+  if (file.diskMode !== null && process.platform !== 'win32') {
+    const after = sameContent ? current : fs.lstatSync(absolute, { throwIfNoEntry: false });
+    if (after?.isFile() && (after.mode & 0o777) !== file.diskMode) fs.chmodSync(absolute, file.diskMode);
+  }
+}
+function restoreIndex(repo: any, file: Revert['files'][number], checkIndex: boolean) {
+  const now = indexEntry(repo, file.path);
+  if (!checkIndex || (now?.sha === file.indexAfter?.sha && now?.mode === file.indexAfter?.mode)) {
+    if (file.index) repo.run(['update-index', '--add', '--cacheinfo', `${file.index.mode},${file.index.sha},${file.path}`]);
+    else if (now) repo.run(['update-index', '--force-remove', '--', file.path]);
+  }
+}
 
 export class Changes {
   private contexts = new Map<string, { projectId: string; changes: Changes }>();
@@ -361,32 +382,72 @@ export class Changes {
       if (next.join('') !== lines(index[file]).join('')) writeIndex(file, next);
     };
     const revert: Revert = { id: randomUUID(), files: [], signatures: units.map(signature) };
-    for (const file of files) {
-      const part = units.filter(unit => unit.file === file), whole = part.some(unit => unit.whole_file);
-      if (action === 'stage') {
-        if (whole) repo.run(['add', '-A', '--', file]);
-        else {
-          let next = index[file] === null ? lines(head[file]) : lines(index[file]);
-          for (const unit of part) {
-            if (unit.text_ops) {
-              const target = textOf(work[file]) ?? ''; let text = next.join('');
-              for (const [, i, j, x, y] of textEdits(text, target).reverse())
-                if (unit.text_ops.some(u => meets([x, y], [u[3], u[4]]))) text = text.slice(0, i) + target.slice(x, y) + text.slice(j);
-              next = [text];
-            } else next = stageLines(next, lines(work[file]), workRange(unit), opcodes);
-          }
-          writeIndex(file, next);
-        }
-      } else if (action === 'unstage') unstage(file, part);
-      else {
-        const absolute = path.join(root, file), disk = readBytes(absolute), before = entry(file);
-        if (!same(disk, work[file])) throw conflict(`${file} changed on disk since this comparison. Wait for it to update.`);
+    if (action === 'revert') {
+      // Validate and compute every file's revert before mutating disk or the index.
+      const planned = files.map(file => {
+        const part = units.filter(unit => unit.file === file), whole = part.some(unit => unit.whole_file);
+        const absolute = path.join(root, file);
         const stat = fs.lstatSync(absolute, { throwIfNoEntry: false });
         if (stat && !stat.isFile()) throw new Error(`${file} is not a regular file, so it cannot be reverted here.`);
-        if (head[file] === null) { repo.run(['rm', '--cached', '-q', '--ignore-unmatch', '--', file]); fs.rmSync(absolute, { force: true }); }
-        else if (whole) repo.run(['checkout', 'HEAD', '--', file]);
-        else { fs.writeFileSync(absolute, revertUnits(head[file], work[file], part)!); unstage(file, part); }
-        revert.files.push({ path: file, disk, written: readBytes(absolute), index: before, indexAfter: entry(file) });
+        const headMode = head[file] === null ? null : repo.mode(snapshot.before, file);
+        if (headMode && headMode !== '100644' && headMode !== '100755') throw new Error(`${file} is not a regular file, so it cannot be reverted here.`);
+        const disk = readBytes(absolute);
+        if (!same(disk, work[file])) throw conflict(`${file} changed on disk since this comparison. Wait for it to update.`);
+        const next = head[file] !== null && !whole ? revertUnits(head[file], work[file], part) : null;
+        if (head[file] !== null && !whole && next === null) throw conflict(`${file} changed on disk since this comparison. Wait for it to update.`);
+        return { file, part, whole, absolute, next };
+      });
+      const applied: Revert['files'] = [];
+      try {
+        for (const item of planned) {
+          // Re-check right before mutating each file so a concurrent edit
+          // during an earlier file's revert is detected and never overwritten.
+          const stat = fs.lstatSync(item.absolute, { throwIfNoEntry: false });
+          if (stat && !stat.isFile()) throw new Error(`${item.file} is not a regular file, so it cannot be reverted here.`);
+          const disk = readBytes(item.absolute);
+          if (!same(disk, work[item.file])) throw conflict(`${item.file} changed on disk since this comparison. Wait for it to update.`);
+          const record: Revert['files'][number] = {
+            path: item.file,
+            disk,
+            diskMode: stat ? stat.mode & 0o777 : null,
+            written: null,
+            index: entry(item.file),
+            indexAfter: null,
+          };
+          applied.push(record);
+          if (head[item.file] === null) { repo.run(['rm', '--cached', '-q', '--ignore-unmatch', '--', item.file]); fs.rmSync(item.absolute, { force: true }); }
+          else if (item.whole) repo.run(['checkout', 'HEAD', '--', item.file]);
+          else { fs.writeFileSync(item.absolute, item.next!); unstage(item.file, item.part); }
+          record.written = readBytes(item.absolute);
+          record.indexAfter = entry(item.file);
+        }
+      } catch (error) {
+        comparison.snapshot = undefined;
+        for (const record of applied.reverse()) {
+          try { restoreDisk(root, record); } catch { /* Best-effort rollback of already-mutated files. */ }
+          try { restoreIndex(repo, record, false); } catch { /* Best-effort rollback of already-mutated index entries. */ }
+        }
+        throw error;
+      }
+      revert.files.push(...applied);
+    } else {
+      for (const file of files) {
+        const part = units.filter(unit => unit.file === file), whole = part.some(unit => unit.whole_file);
+        if (action === 'stage') {
+          if (whole) repo.run(['add', '-A', '--', file]);
+          else {
+            let next = index[file] === null ? lines(head[file]) : lines(index[file]);
+            for (const unit of part) {
+              if (unit.text_ops) {
+                const target = textOf(work[file]) ?? ''; let text = next.join('');
+                for (const [, i, j, x, y] of textEdits(text, target).reverse())
+                  if (unit.text_ops.some(u => meets([x, y], [u[3], u[4]]))) text = text.slice(0, i) + target.slice(x, y) + text.slice(j);
+                next = [text];
+              } else next = stageLines(next, lines(work[file]), workRange(unit), opcodes);
+            }
+            writeIndex(file, next);
+          }
+        } else unstage(file, part);
       }
     }
     if (action === 'revert') { comparison.undo = revert; revert.signatures.forEach(key => comparison.reverted.add(key)); }
@@ -400,16 +461,14 @@ export class Changes {
     const comparison = this.comparison(projectId), revert = comparison.undo;
     if (!revert || revert.id !== id) throw conflict('There is no revert to undo.');
     const { Repo } = await engine(), repo = new Repo(root);
-    for (const file of revert.files) if (!same(readBytes(path.join(root, file.path)), file.written)) throw conflict(`${file.path} changed after the revert, so it was not restored.`);
     for (const file of revert.files) {
       const absolute = path.join(root, file.path);
-      if (file.disk === null) fs.rmSync(absolute, { force: true });
-      else { fs.mkdirSync(path.dirname(absolute), { recursive: true }); fs.writeFileSync(absolute, file.disk); }
-      const now = indexEntry(repo, file.path);
-      if (now?.sha === file.indexAfter?.sha && now?.mode === file.indexAfter?.mode) {
-        if (file.index) repo.run(['update-index', '--add', '--cacheinfo', `${file.index.mode},${file.index.sha},${file.path}`]);
-        else if (now) repo.run(['update-index', '--force-remove', '--', file.path]);
-      }
+      const stat = fs.lstatSync(absolute, { throwIfNoEntry: false });
+      if ((stat && !stat.isFile()) || !same(readBytes(absolute), file.written)) throw conflict(`${file.path} changed after the revert, so it was not restored.`);
+    }
+    for (const file of revert.files) {
+      restoreDisk(root, file);
+      restoreIndex(repo, file, true);
     }
     comparison.undo = null;
     revert.signatures.forEach(key => comparison.reverted.delete(key));

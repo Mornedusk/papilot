@@ -92,8 +92,16 @@ it("loads complete long changes instead of the truncated displayed diff", async 
   expect(app.sourceEdits.read(task.name, round.number, "c001").text).toBe(long + "\n");
 });
 it("refuses paths outside the task worktree", () => {
+  const target = path.dirname(path.join(task.worktree, METHOD));
+  fs.renameSync(target, path.join(task.worktree, "saved-sections"));
+  fs.symlinkSync(path.dirname(path.join(f.root, METHOD)), target, "junction");
+  expect(() => app.sourceEdits.read(task.name, 1, "c001")).toThrow("outside");
+  expect(f.read(METHOD)).toBe(BODY);
+});
+it.skipIf(process.platform === "win32")("refuses leaf-file symlinks outside the task worktree", () => {
   const target = path.join(task.worktree, METHOD);
-  fs.unlinkSync(target); fs.symlinkSync(path.join(f.root, METHOD), target);
+  fs.unlinkSync(target);
+  fs.symlinkSync(path.join(f.root, METHOD), target);
   expect(() => app.sourceEdits.read(task.name, 1, "c001")).toThrow("outside");
   expect(f.read(METHOD)).toBe(BODY);
 });

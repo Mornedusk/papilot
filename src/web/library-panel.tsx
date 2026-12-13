@@ -50,7 +50,9 @@ export function useLibrary(projectId: string, version: string, load: Load, enabl
   const [report, setReport] = useState<LibraryReport | null>(null), [error, setError] = useState('');
   const [unmatched, setUnmatched] = useState<string[]>([]), [adding, setAdding] = useState(0);
   const retry = useRef(false), [round, setRound] = useState(0);
-  useEffect(() => { setReport(null); setError(''); setUnmatched([]); }, [projectId]);
+  const activeProject = useRef(projectId), session = useRef(0);
+  if (activeProject.current !== projectId) { activeProject.current = projectId; session.current++; }
+  useEffect(() => { setReport(null); setError(''); setUnmatched([]); setAdding(0); }, [projectId]);
   // Back from the editor or from Zotero, the files may have changed.
   useEffect(() => {
     if (!enabled) return;
@@ -80,35 +82,49 @@ export function useLibrary(projectId: string, version: string, load: Load, enabl
     report, error, unmatched, adding, refresh, load,
     lookAgain() { retry.current = true; refresh(); },
     async confirm(id: string, on: boolean) {
-      try { setReport(await load<LibraryReport>(`/projects/${projectId}/references/confirm?${options()}`, { id, confirmed: on })); refresh(); }
-      catch (e) { setError(e instanceof Error ? e.message : String(e)); }
+      const target = projectId, owner = session.current;
+      try {
+        const next = await load<LibraryReport>(`/projects/${target}/references/confirm?${options()}`, { id, confirmed: on });
+        if (session.current !== owner) return;
+        setReport(next); refresh();
+      } catch (e) { if (session.current === owner) setError(e instanceof Error ? e.message : String(e)); }
     },
     /** Add PDFs: to the entry they are dropped on, or each to the entry its
      * first page names. */
     async add(files: File[], entry?: string) {
+      const target = projectId, owner = session.current;
       const pdfs = files.filter(isPdf), missed: string[] = files.filter(file => !isPdf(file)).map(file => file.name);
       setAdding(n => n + pdfs.length); setError('');
       try {
         for (const file of pdfs) {
           try {
-            const added = await load<{ entry: string | null }>(`/projects/${projectId}/library/pdf${entry ? `?entry=${encodeURIComponent(entry)}` : ''}`, file);
+            const added = await load<{ entry: string | null }>(`/projects/${target}/library/pdf${entry ? `?entry=${encodeURIComponent(entry)}` : ''}`, file);
             if (!added.entry) missed.push(file.name);
-          } catch (e) { setError(e instanceof Error ? e.message : String(e)); }
-          finally { setAdding(n => n - 1); }
+          } catch (e) { if (session.current === owner) setError(e instanceof Error ? e.message : String(e)); }
+          finally { if (session.current === owner) setAdding(n => Math.max(0, n - 1)); }
         }
-      } finally { setUnmatched(missed); refresh(); }
+      } finally { if (session.current === owner) { setUnmatched(missed); refresh(); } }
     },
     async remove(entry: string) {
-      try { await load(`/projects/${projectId}/library/remove`, { entry }); refresh(); }
-      catch (e) { setError(e instanceof Error ? e.message : String(e)); }
+      const target = projectId, owner = session.current;
+      try {
+        await load(`/projects/${target}/library/remove`, { entry });
+        if (session.current === owner) refresh();
+      } catch (e) { if (session.current === owner) setError(e instanceof Error ? e.message : String(e)); }
     },
     async forget(id: string, key: string) {
-      try { setReport(await load<LibraryReport>(`/projects/${projectId}/citations/forget?${options()}`, { id, key })); }
-      catch (e) { setError(e instanceof Error ? e.message : String(e)); }
+      const target = projectId, owner = session.current;
+      try {
+        const next = await load<LibraryReport>(`/projects/${target}/citations/forget?${options()}`, { id, key });
+        if (session.current === owner) setReport(next);
+      } catch (e) { if (session.current === owner) setError(e instanceof Error ? e.message : String(e)); }
     },
     async dismissSuggestion(id: string) {
-      try { setReport(await load<LibraryReport>(`/projects/${projectId}/citations/suggestions/dismiss?${options()}`, { id })); }
-      catch (e) { setError(e instanceof Error ? e.message : String(e)); }
+      const target = projectId, owner = session.current;
+      try {
+        const next = await load<LibraryReport>(`/projects/${target}/citations/suggestions/dismiss?${options()}`, { id });
+        if (session.current === owner) setReport(next);
+      } catch (e) { if (session.current === owner) setError(e instanceof Error ? e.message : String(e)); }
     },
   };
 }

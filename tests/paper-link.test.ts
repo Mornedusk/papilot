@@ -9,12 +9,13 @@ import dns from 'node:dns';
 import { syncBuiltinESMExports } from 'node:module';
 import { EventEmitter } from 'node:events';
 import { Readable } from 'node:stream';
-import { gzipSync } from 'node:zlib';
+import { crc32, deflateRawSync, gzipSync } from 'node:zlib';
 import tar from 'tar-stream';
 import { downloadPaperSource, paperLink } from '../src/server/paper-link.ts';
 import { downloadAddress, publicAddress, publicLookup, requestSource, type SourceRequest, type SourceResponse } from '../src/server/paper-download.ts';
-import { extractSource, PaperImports } from '../src/server/imports.ts';
+import { extractSource, PaperImports, readTarGz, readZip } from '../src/server/imports.ts';
 import { Manuscripts } from '../src/server/manuscript.ts';
+import { deflatedZip, gzippedTar } from './fixtures/archive-fixtures.ts';
 
 const source = '\\documentclass{article}\n\\begin{document}Hello from a link.\\end{document}\n';
 const response = (url: URL, data: string | Buffer, headers: SourceResponse['headers'] = {}, status = 200): SourceResponse => ({ url, data: Buffer.from(data), headers, status });
@@ -276,4 +277,107 @@ test('failed source imports reject traversal, links, duplicates, PDFs, HTML and 
   await assert.rejects(extractSource(Buffer.from(source), directory, true), /source ZIP/);
   const imports = new PaperImports(new Manuscripts(), directory);
   await assert.rejects(imports.create({ url: 'https://papers.example/file.zip', files: [] }), /Choose one/);
+});
+
+test('remote archives and template readers reject ZIP, gzip and tar decompression bombs without writing copies', async t => {
+  const directory = folder(t);
+  const block = Buffer.alloc(1024 * 1024, 0x41);
+  const deflated = deflateRawSync(block, { level: 1 });
+  const blockCrc = crc32(block);
+  const emptyDeflated = deflateRawSync(Buffer.alloc(0));
+  const emptyCrc = crc32(Buffer.alloc(0));
+
+  // Production defaults: readZip caps expanded bytes in RAM (256 MiB) and entry counts (20,000).
+  const zip260 = deflatedZip(Array.from({ length: 260 }, (_, i) => ({ name: `f${i}.txt`, compressed: deflated, uncompressedSize: block.length, crc: blockCrc })));
+  await assert.rejects(readZip(zip260), /too large to import/);
+  // Directory entries still count against the 20,000-entry default without writing 20,000 files to disk.
+  const zipMany = deflatedZip(Array.from({ length: 20_001 }, (_, i) => ({ name: `d${i}/`, compressed: emptyDeflated, uncompressedSize: 0, crc: emptyCrc })));
+  await assert.rejects(readZip(zipMany), /too large to import/);
+
+  // Production defaults: PaperImports.create rejects >512 MiB ZIPs and >20,000-entry ZIPs without leaving copies.
+  const zip520 = deflatedZip(Array.from({ length: 520 }, (_, i) => ({ name: `f${i}.bin`, compressed: deflated, uncompressedSize: block.length, crc: blockCrc })));
+  for (const bomb of [zip520, zipMany]) {
+    const imports = new PaperImports(new Manuscripts(), directory, undefined, async () => ({ data: bomb, name: 'Bomb', zip: false }));
+    await assert.rejects(imports.create({ url: 'https://papers.example/bomb.zip' }), /too large to import/);
+    assert.deepEqual(fs.readdirSync(path.join(directory, 'papers')), []);
+  }
+
+  // readTarGz enforces retained byte cap, maxStreamBytes for entries outside subdir, entry counts and damaged gzip.
+  const tgzRetained = await gzippedTar([{ name: 'tpl/a.txt', size: 600 * 1024 }, { name: 'tpl/b.txt', size: 600 * 1024 }]);
+  await assert.rejects(readTarGz(tgzRetained, 'tpl', { maxBytes: 1024 * 1024, maxFiles: 10 }), /too large to import/);
+  const tgzOutside = await gzippedTar([{ name: 'other/bomb.bin', size: 2 * 1024 * 1024 }, { name: 'tpl/main.typ', size: 10 }]);
+  await assert.rejects(readTarGz(tgzOutside, 'tpl', { maxBytes: 512 * 1024, maxFiles: 10, maxStreamBytes: 1024 * 1024 }), /too large to import/);
+  const tgzMany = await archive(Array.from({ length: 4 }, (_, i) => ({ name: `tpl/f${i}.typ`, data: 'x' })));
+  await assert.rejects(readTarGz(gzipSync(tgzMany), 'tpl', { maxBytes: 1024 * 1024, maxFiles: 3 }), /too large to import/);
+  await assert.rejects(readTarGz(Buffer.from([0x1f, 0x8b, 0x08, 0x00, 0xde, 0xad])), /damaged/);
+
+  // extractSource enforces streaming byte bounds on tar.gz and gzipped single-TeX, plus entry counts on tar.
+  const outTarBomb = path.join(directory, 'tar-bomb');
+  fs.mkdirSync(outTarBomb, { recursive: true });
+  await assert.rejects(extractSource(tgzOutside, outTarBomb, false, { maxBytes: 1024 * 1024, maxFiles: 10 }), /too large to import/);
+  const gzSingleBomb = gzipSync(Buffer.concat([Buffer.from(source), Buffer.alloc(2 * 1024 * 1024, 0x20)]));
+  const outSingleBomb = path.join(directory, 'single-bomb');
+  fs.mkdirSync(outSingleBomb, { recursive: true });
+  await assert.rejects(extractSource(gzSingleBomb, outSingleBomb, false, { maxBytes: 1024 * 1024, maxFiles: 10 }), /too large to import/);
+
+  const manyTar = await archive(Array.from({ length: 5 }, (_, i) => ({ name: `f${i}.tex`, data: source })));
+  const outMany = path.join(directory, 'many-tar');
+  fs.mkdirSync(outMany, { recursive: true });
+  await assert.rejects(extractSource(manyTar, outMany, false, { maxBytes: 1024 * 1024, maxFiles: 3 }), /too large to import/);
+
+  // Damaged gzip trailer / body maps to damaged archive error.
+  const outDamaged = path.join(directory, 'damaged-gz');
+  fs.mkdirSync(outDamaged, { recursive: true });
+  const badTrailer = Buffer.from(gzipSync(Buffer.from(source)));
+  badTrailer[badTrailer.length - 1] ^= 0xff;
+  await assert.rejects(extractSource(badTrailer, outDamaged), /damaged/);
+
+  // Forged ZIP uncompressedSize header (declares tiny size while inflating past limit) is rejected cleanly.
+  const forgedPayload = Buffer.alloc(64 * 1024, 0x42);
+  const forgedZip = deflatedZip([{ name: 'forged.tex', compressed: deflateRawSync(forgedPayload, { level: 9 }), uncompressedSize: 10, crc: crc32(forgedPayload) }]);
+  await assert.rejects(readZip(forgedZip, { maxBytes: 1024, maxFiles: 10 }));
+  const outForged = path.join(directory, 'forged-zip');
+  fs.mkdirSync(outForged, { recursive: true });
+  await assert.rejects(extractSource(forgedZip, outForged, false, { maxBytes: 1024, maxFiles: 10 }));
+
+  // Mid-entry truncated .tar.gz with a preceding directory closes the active file descriptor before cleanup.
+  const midEntryTarGz = gzipSync(await archive([
+    { name: 'tpl/', type: 'directory' },
+    { name: 'tpl/big.tex', data: Buffer.alloc(600 * 1024, 0x61) },
+  ]));
+  const truncatedMidEntry = midEntryTarGz.subarray(0, Math.floor(midEntryTarGz.length * 0.85));
+  await assert.rejects(readTarGz(truncatedMidEntry, 'tpl'), /damaged/);
+  const truncatedImports = new PaperImports(new Manuscripts(), directory, undefined, async () => ({ data: truncatedMidEntry, name: 'Truncated', zip: false }));
+  const events: string[] = [];
+  const origCreateWriteStream = fs.createWriteStream;
+  const origRmSync = fs.rmSync;
+  t.mock.method(fs, 'createWriteStream', (...args: Parameters<typeof fs.createWriteStream>) => {
+    const stream = origCreateWriteStream(...args);
+    const base = path.basename(String(args[0]));
+    events.push(`open:${base}`);
+    stream.once('close', () => events.push(`close:${base}`));
+    return stream;
+  });
+  t.mock.method(fs, 'rmSync', (...args: Parameters<typeof fs.rmSync>) => {
+    events.push('cleanup');
+    return origRmSync(...args);
+  });
+  syncBuiltinESMExports();
+  try {
+    await assert.rejects(truncatedImports.create({ url: 'https://papers.example/trunc.tar.gz' }), /damaged/);
+    assert.deepEqual(events, ['open:big.tex', 'close:big.tex', 'cleanup']);
+  } finally {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  }
+  assert.deepEqual(fs.readdirSync(path.join(directory, 'papers')), []);
+
+  // Single-TeX with a NUL byte after the 300 KB sniff window always maps to damaged, regardless of compression or chunk boundaries.
+  const nulJustAfterSniff = Buffer.concat([Buffer.from(source), Buffer.alloc(300_001 - source.length, 0x20), Buffer.from([0]), Buffer.from('tail')]);
+  const nulWellAfterSniff = Buffer.concat([Buffer.from(source), Buffer.alloc(350_000, 0x20), Buffer.from([0]), Buffer.from('tail')]);
+  for (const data of [nulJustAfterSniff, gzipSync(nulJustAfterSniff), gzipSync(nulWellAfterSniff)]) {
+    const nulImports = new PaperImports(new Manuscripts(), directory, undefined, async () => ({ data, name: 'BadTex', zip: false }));
+    await assert.rejects(nulImports.create({ url: 'https://papers.example/bad.tex.gz' }), /damaged/);
+    assert.deepEqual(fs.readdirSync(path.join(directory, 'papers')), []);
+  }
 });
