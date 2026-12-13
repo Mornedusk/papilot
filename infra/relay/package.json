@@ -1,0 +1,48 @@
+{
+  "name": "t3code-relay",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@12.26.0",
+  "scripts": {
+    "plan": "node scripts/relay-deploy.ts plan",
+    "deploy": "node scripts/relay-deploy.ts deploy",
+    "push:android:smoke": "node scripts/android-push-smoke.ts",
+    "tunnels:census": "node scripts/tunnel-census.ts",
+    "destroy": "node scripts/relay-deploy.ts destroy",
+    "test": "vp test run --config ./vite.config.ts --dir .",
+    "typecheck": "effect-tsgo tsrs --noEmit"
+  },
+  "dependencies": {
+    "@alchemy.run/axiom": "2.0.0-beta.85",
+    "@alchemy.run/cloudflare": "2.0.0-beta.85",
+    "@alchemy.run/drizzle": "2.0.0-beta.85",
+    "@alchemy.run/planetscale": "2.0.0-beta.85",
+    "@clerk/backend": "3.36.0",
+    "@distilled.cloud/cloudflare": "1.0.0-rc.18",
+    "@effect/sql-pg": "4.2.0",
+    "@effect/sql-sqlite-do": "4.2.0",
+    "@noble/curves": "1.9.1",
+    "@noble/hashes": "1.8.0",
+    "@papilot/branding": "workspace:*",
+    "@t3tools/client-runtime": "workspace:*",
+    "@t3tools/contracts": "workspace:*",
+    "@t3tools/shared": "workspace:*",
+    "alchemy": "2.0.0-beta.85",
+    "drizzle-orm": "1.0.0-rc.5",
+    "effect": "4.2.0"
+  },
+  "devDependencies": {
+    "@alchemy.run/test": "2.0.0-beta.85",
+    "@cloudflare/workers-types": "^4.20260601.1",
+    "@effect/platform-node": "4.2.0",
+    "@effect/tsgo": "0.67.1",
+    "@effect/vitest": "4.2.0",
+    "@electric-sql/pglite": "0.3.15",
+    "@types/node": "24.12.4",
+    "drizzle-kit": "1.0.0-rc.5",
+    "pg": "8.23.1",
+    "vite": "npm:@voidzero-dev/vite-plus-core@8.4.0",
+    "vite-plus": "1.9.0",
+    "yaml": "^2.9.1"
+  }
+}

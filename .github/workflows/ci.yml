@@ -320,6 +320,9 @@ jobs:
       - name: settings-layout
         if: ${{ !cancelled() }}
         run: node --import tsx scripts/check-settings-layout.mjs
+      - name: connect
+        if: ${{ !cancelled() }}
+        run: node --import tsx scripts/check-connect.mjs
       - name: activity-settings
         if: ${{ !cancelled() }}
         run: node --import tsx scripts/check-activity-settings.mjs

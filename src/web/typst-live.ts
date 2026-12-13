@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { getActiveEnvironmentId } from './api.ts';
 import { isPlayground } from './playground-mode.ts';
 
 export interface LiveDraft {
@@ -69,9 +70,14 @@ export function useTypstLivePreview({ projectId, document, buildKey, draft, toke
     const timer = setTimeout(() => {
       void (async () => {
         try {
+          const envId = getActiveEnvironmentId();
           const response = await fetch(`/api/projects/${encodeURIComponent(projectId)}/manuscript/typst-preview`, {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json', 'X-Papilot-Token': token },
+            headers: {
+              'Content-Type': 'application/json',
+              'X-Papilot-Token': token,
+              ...(envId ? { 'X-Papilot-Env': envId } : {}),
+            },
             body: JSON.stringify({ file: draft.file, text: draft.text, document }),
             signal: controller.signal,
             cache: 'no-store',

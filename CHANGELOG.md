@@ -6,6 +6,10 @@ Notable changes to Papilot, newest first. The format follows [Keep a Changelog](
 
 ### Added
 
+- Sign in with **Papilot Connect** in **Settings → Papilot Connect** to access your Papilot computers remotely and sync preferences across devices:
+  - **Remote access**: link a computer through a managed Cloudflare Tunnel (`cloudflared`) authenticated with Ed25519 Relay JWTs and DPoP-bound sessions, track active tunnel usage against the per-account tunnel limit, and switch seamlessly between this computer and linked remote computers directly from the sidebar switcher without leaving the window.
+  - **Settings Sync**: optionally sync workspace preferences (appearance, reading and review settings, quick notes, agent defaults, skills, memory, and activity statistics) across your signed-in devices with per-category toggles, automatic background sync, and manual sync controls.
+  - **Account & security**: sign in via browser OAuth or Clerk, manage profile details, email addresses, connected accounts, and security settings directly inside Settings, and keep Connect disabled cleanly whenever Connect public configuration is unset or in hosted/playground modes.
 - Upgrade the desktop app directly inside Papilot across Windows, macOS and Linux when a release changes the desktop shell, with live download progress, cancellation, HTTP `Range` resume and exact SHA-256 verification from `desktop.json` (no rate-limited GitHub API calls). Compatible ~5 MB code-layer updates remain the fast path and now avoid false invalidations from packaging-only artwork and builder config.
   - **Windows (`x64` and `arm64`, Native and WSL)**: registered per-user NSIS installs upgrade silently and reopen automatically once tasks and PDF builds finish; writable portable builds replace themselves and reopen automatically.
   - **macOS (`arm64` and `x64`)**: Developer ID-signed writable `.app` installs verify and swap atomically from the release `.zip` and reopen; unsigned or read-only installs download the exact `.dmg` directly inside Papilot and open it in Finder.

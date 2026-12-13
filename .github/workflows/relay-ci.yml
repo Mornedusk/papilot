@@ -1,0 +1,49 @@
+name: Relay CI
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "infra/relay/**"
+      - ".github/workflows/relay-ci.yml"
+      - ".github/workflows/papilot-relay-deploy.yml"
+  pull_request:
+    paths:
+      - "infra/relay/**"
+      - ".github/workflows/relay-ci.yml"
+      - ".github/workflows/papilot-relay-deploy.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: relay-ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Relay tests & typecheck
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+
+      - name: Install pnpm
+        run: npm install -g pnpm@12.26.0
+
+      - name: Install relay dependencies
+        working-directory: infra/relay
+        run: pnpm install --frozen-lockfile
+
+      - name: Typecheck relay
+        working-directory: infra/relay
+        run: pnpm run typecheck
+
+      - name: Test relay
+        working-directory: infra/relay
+        run: pnpm test

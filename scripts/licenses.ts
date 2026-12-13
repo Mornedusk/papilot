@@ -6,7 +6,7 @@ import type { AppInfo, LicenseNotice } from '../src/license-info.ts';
 
 const projectRoot = fileURLToPath(new URL('../', import.meta.url));
 // These ship in the browser even though npm lists them as development dependencies.
-export const browserPackages = ['react', 'react-dom', 'pdfjs-dist', 'katex', 'react-markdown', 'remark-gfm', 'remark-math', 'rehype-katex'];
+export const browserPackages = ['@clerk/react', 'react', 'react-dom', 'pdfjs-dist', 'katex', 'react-markdown', 'remark-gfm', 'remark-math', 'rehype-katex'];
 const readPackage = (directory: string) => JSON.parse(fs.readFileSync(path.join(directory, 'package.json'), 'utf8'));
 const readText = (file: string) => fs.readFileSync(file, 'utf8').trim();
 
@@ -41,6 +41,9 @@ function licenseFiles(directory: string, prefix = ''): LicenseNotice['notices'] 
 
 export function collectLicenses(root = projectRoot): LicenseNotice[] {
   const seen = new Set<string>(), packages = new Map<string, LicenseNotice>();
+  const rootPkg = readPackage(root);
+  const shippedTopLevel = new Set([...Object.keys(rootPkg.dependencies || {}), ...browserPackages]);
+  const devOnly = new Set(Object.keys(rootPkg.devDependencies || {}).filter(name => !shippedTopLevel.has(name)));
   function visit(name: string, from: string, optional = false) {
     const directory = resolvePackage(name, from);
     if (!directory) {
@@ -58,7 +61,12 @@ export function collectLicenses(root = projectRoot): LicenseNotice[] {
     });
     for (const dep of Object.keys(pkg.dependencies || {})) visit(dep, directory, dep in (pkg.optionalDependencies || {}));
     for (const dep of Object.keys(pkg.optionalDependencies || {})) visit(dep, directory, true);
-    for (const dep of Object.keys(pkg.peerDependencies || {})) visit(dep, directory, Boolean(pkg.peerDependenciesMeta?.[dep]?.optional));
+    for (const dep of Object.keys(pkg.peerDependencies || {})) {
+      const optionalPeer = Boolean(pkg.peerDependenciesMeta?.[dep]?.optional);
+      // Optional peerDependencies like `typescript` (type-level peer of viem/ox/abitype) are build-only tools, not shipped runtime deps.
+      if (optionalPeer && devOnly.has(dep)) continue;
+      visit(dep, directory, optionalPeer);
+    }
   }
   const reviewRoot = path.join(root, 'engine');
   for (const directory of [root, reviewRoot]) for (const name of Object.keys(readPackage(directory).dependencies)) visit(name, directory);

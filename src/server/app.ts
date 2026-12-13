@@ -40,9 +40,10 @@ import { gitOverview } from './git-overview.ts';
 import { findSkill, listedSkill, loadSkills } from './skills.ts';
 import { documentFormat } from './paper-format.ts';
 import { registerSkillRoutes } from './skill-routes.ts';
+import { SkillLibrary } from './skill-library.ts';
 import { registerMemoryRoutes } from './memory-routes.ts';
-import { type Listener, equals, guard } from './access.ts';
-import { isTaskReviewNote, isAgentId, isMarkKind, PRESET_QUICK_NOTES, QUICK_NOTE_LIMIT, type AgentId, type Annotation, type EvidenceMark, type LibraryReport, type AnnotationBatch, type AnnotationBatchResult, type NoteReturnState, type NoteSummary, type QuickNote, type SourceFile, type Task } from '../shared.ts';
+import { type Listener, equals, getTunnelSession, guard } from './access.ts';
+import { isTaskReviewNote, isAgentId, isMarkKind, PRESET_QUICK_NOTES, QUICK_NOTE_LIMIT, validateQuickNotes, type AgentId, type Annotation, type EvidenceMark, type LibraryReport, type AnnotationBatch, type AnnotationBatchResult, type NoteReturnState, type NoteSummary, type QuickNote, type SourceFile, type Task } from '../shared.ts';
 import type { SourceFileRead } from '../../engine/src/types.ts';
 import { parseGroupInstructions } from '../note-groups.ts';
 import { noteOptionContext, noteOptionsKey, replacesProposal } from './note-options.ts';
@@ -66,6 +67,9 @@ import { findExecutable } from '../../bin/agent-paths.mjs';
 import { OverleafService } from './overleaf/service.ts';
 import { registerOverleafRoutes } from './overleaf/routes.ts';
 import { resolveHostChrome, type HostChromeConfig } from './host-chrome.ts';
+import type { ConnectService } from './connect/service.ts';
+import { isRemoteProxiedRequest, registerConnectRoutes } from './connect/routes.ts';
+import { isConnectTunnelRequest } from './security.ts';
 
 const importsByWorkspace = new WeakMap<Workspace, PaperImports>();
 const overleafByWorkspace = new WeakMap<Workspace, OverleafService>();
@@ -128,24 +132,69 @@ function notePaper(value: unknown, rounds: number): NonNullable<NoteSummary['pap
   return { page: paper.page as number, rects, ...(paper.round ? { round: paper.round as number } : paper.key ? { key: paper.key as string } : paper.build ? { build: paper.build as string } : {}) };
 }
 function readQuickNotes(value: unknown): QuickNote[] {
-  const invalid = () => new Error('Invalid quick notes.');
-  if (!Array.isArray(value) || !value.length || value.length > QUICK_NOTE_LIMIT) throw invalid();
-  const ids = new Set<string>();
-  return value.map(entry => {
-    const { id, label, instruction, icon } = (entry && typeof entry === 'object' ? entry : {}) as Record<string, unknown>;
-    if (typeof id !== 'string' || !/^[a-z0-9-]{1,40}$/.test(id) || ids.has(id)) throw invalid();
-    ids.add(id);
-    const text = (field: unknown, max?: number) => {
-      if (field === undefined) return undefined;
-      const clean = typeof field === 'string' ? field.trim() : '';
-      if (!clean || (max !== undefined && clean.length > max)) throw invalid();
-      return clean;
-    };
-    const name = text(label, 40)?.replace(/[·\s]+/g, ' '), said = text(instruction);
-    if ((!name || !said) && !PRESET_QUICK_NOTES.includes(id)) throw invalid();
-    if (icon !== undefined && (typeof icon !== 'string' || !/^[a-zA-Z]{1,40}$/.test(icon))) throw invalid();
-    return { id, ...(name ? { label: name } : {}), ...(said ? { instruction: said } : {}), ...(icon ? { icon } : {}) };
-  });
+  const valid = validateQuickNotes(value);
+  if (!valid) throw new Error('Invalid quick notes.');
+  return valid;
+}
+
+const DEFAULT_PRESET_QUICK_NOTES: QuickNote[] = PRESET_QUICK_NOTES.map(id => ({ id }));
+function isDefaultPresetQuickNotes(notes: QuickNote[]): boolean {
+  return notes.length === DEFAULT_PRESET_QUICK_NOTES.length
+    && notes.every((note, index) => note.id === DEFAULT_PRESET_QUICK_NOTES[index]!.id && !note.label && !note.instruction && !note.icon);
+}
+
+function mergeConcurrentQuickNotes(
+  base: QuickNote[] | undefined,
+  local: QuickNote[] | undefined,
+  current: QuickNote[] | undefined,
+): { ok: true; value: QuickNote[] | undefined } | { ok: false; error: string } {
+  const bList = base ?? DEFAULT_PRESET_QUICK_NOTES;
+  const lList = local ?? DEFAULT_PRESET_QUICK_NOTES;
+  const rList = current ?? DEFAULT_PRESET_QUICK_NOTES;
+  const baseMap = new Map(bList.map(item => [item.id, item]));
+  const localMap = new Map(lList.map(item => [item.id, item]));
+  const remoteMap = new Map(rList.map(item => [item.id, item]));
+  const sameOrder = (a: string[], b: string[]) => a.length === b.length && a.every((id, idx) => id === b[idx]);
+  const bIds = bList.map(item => item.id);
+  const lIds = lList.map(item => item.id);
+  const rIds = rList.map(item => item.id);
+  const localReordered = !sameOrder(lIds.filter(id => baseMap.has(id)), bIds.filter(id => localMap.has(id)));
+  const remoteReordered = !sameOrder(rIds.filter(id => baseMap.has(id)), bIds.filter(id => remoteMap.has(id)));
+  const localChanged = JSON.stringify(lList) !== JSON.stringify(bList);
+  const remoteChanged = JSON.stringify(rList) !== JSON.stringify(bList);
+  const orderedIds: string[] = [];
+  const seen = new Set<string>();
+  const sources = (localChanged && !remoteChanged) || (localReordered && !remoteReordered)
+    ? [lList, rList, bList]
+    : [rList, lList, bList];
+  for (const list of sources) {
+    for (const item of list) {
+      if (!seen.has(item.id)) {
+        seen.add(item.id);
+        orderedIds.push(item.id);
+      }
+    }
+  }
+  const out: QuickNote[] = [];
+  for (const id of orderedIds) {
+    const b = baseMap.get(id);
+    const l = localMap.get(id);
+    const r = remoteMap.get(id);
+    const sameLB = JSON.stringify(l ?? null) === JSON.stringify(b ?? null);
+    const sameRB = JSON.stringify(r ?? null) === JSON.stringify(b ?? null);
+    if (!sameLB) {
+      if (l !== undefined) out.push(l);
+    } else if (!sameRB) {
+      if (r !== undefined) out.push(r);
+    } else if (l !== undefined) {
+      out.push(l);
+    }
+  }
+  if (out.length > QUICK_NOTE_LIMIT) {
+    return { ok: false, error: 'Quick notes exceed the sync limit.' };
+  }
+  const finalList = out.length > 0 ? out : (lList.length > 0 ? lList : rList);
+  return { ok: true, value: isDefaultPresetQuickNotes(finalList) ? undefined : finalList };
 }
 
 export interface AppOptions {
@@ -164,6 +213,7 @@ export interface AppOptions {
   library?: Library;
   singlePaper?: boolean;
   hostChrome?: HostChromeConfig | null;
+  connect?: ConnectService;
 }
 
 // Serve the local workspace, including authenticated personal Tailscale access.
@@ -240,7 +290,7 @@ export async function buildApp(options: AppOptions) {
   const buildSettingsChanged = (projectId: string) => changes.buildSettingsChanged(projectId);
   manuscripts.on('build-settings', buildSettingsChanged);
   app.addHook('onClose', async () => { manuscripts.off('build-settings', buildSettingsChanged); });
-  guard(app, { listener, csrf: options.csrf });
+  guard(app, { listener, csrf: options.csrf, connect: options.connect });
   const updateRequests = new WeakMap<object, () => void>();
   app.addHook('onRequest', async (request, reply) => {
     if (!options.updates || !/^\/(api|review)\//.test(request.url) || /^\/api\/(?:updates(?:\/|$)|health(?:\?|$)|events(?:\?|$)|state(?:\?|$))/.test(request.url)) return;
@@ -274,6 +324,7 @@ export async function buildApp(options: AppOptions) {
   // last pending change is decided ('decided' below).
   const WRITES = /^\/api\/projects\/:id\/git\/(?!history\/)|^\/review\/:projectId\/api\/changes\/(?:decide|undo)$/;
   app.addHook('onResponse', async (request, reply) => {
+    if (isRemoteProxiedRequest(request)) return;
     if (request.method !== 'POST' || reply.statusCode >= 400 || !WRITES.test(request.routeOptions.url || '')) return;
     const params = (request.params || {}) as Record<string, string>;
     refreshManuscript(params.projectId ?? params.id);
@@ -284,11 +335,21 @@ export async function buildApp(options: AppOptions) {
     const { message, statusCode, errorValues } = error as Error & { statusCode?: number; errorValues?: Record<string, string | number> };
     reply.code(statusCode || 400).send({ error: message, ...(errorValues && { errorValues }) });
   });
-  registerSkillRoutes(app, store);
+  const skillLibrary = new SkillLibrary();
+  registerSkillRoutes(app, store, skillLibrary);
   registerMemoryRoutes(app, store, () => workspace.memory, refreshManuscript);
   registerAiReviewRoutes(app, store, manuscripts);
   const project = (param = 'id') => ({ config: { resource: { project: param } } }), task = { config: { resource: { task: 'id' } } };
   registerOverleafRoutes(app, overleaf, () => project(), request => isLocalRequest(request.headers, listener.port));
+  if (options.connect) {
+    options.connect.bindSettingsSources({
+      store,
+      getMemory: () => workspace.memory,
+      skillLibrary,
+      onServerPreferencesChanged: () => workspace.syncPreferenceRuntimes(),
+    });
+    await registerConnectRoutes(app, options.connect, options.csrf, () => listener.port);
+  }
   app.register(async uploads => {
     uploads.addContentTypeParser('application/octet-stream', (_request, payload, done) => done(null, payload));
     uploads.post<{ Params: { id: string } }>('/api/projects/:id/attachments', project(), async (request, reply) => {
@@ -442,10 +503,15 @@ export async function buildApp(options: AppOptions) {
     // Check the backend environment (Linux when using WSL), again on each poll
     // so installing Git unlocks version management without a page reload.
     const host = resolveHostChrome(options.hostChrome, request.headers, request.raw.socket.remoteAddress);
+    const connectState = options.connect && !host ? {
+      ...options.connect.status(),
+      remote: isConnectTunnelRequest(request.headers, request.raw.socket.remoteAddress, options.connect.tunnelHostname()),
+    } : undefined;
     const body = JSON.stringify({
       ...workspace.snapshot(),
       ...(options.singlePaper ? { singlePaper: true as const } : {}),
       ...(host ? { host } : {}),
+      ...(connectState ? { connect: connectState } : {}),
       gitAvailable: Boolean(findExecutable('git')),
       overleaf: overleaf.state(),
       csrf: options.csrf,
@@ -459,9 +525,20 @@ export async function buildApp(options: AppOptions) {
   });
   // Quick notes for the magic pen. None saved means the presets.
   app.get('/api/quick-notes', () => ({ quickNotes: store.preference<QuickNote[]>('quick-notes') || null }));
-  app.post('/api/quick-notes', request => {
-    const value = (request.body as any)?.quickNotes;
-    const quickNotes = value === null ? undefined : readQuickNotes(value);
+  app.post('/api/quick-notes', (request, reply) => {
+    const body = (request.body as Record<string, unknown> | undefined) || {};
+    const value = body.quickNotes;
+    let quickNotes = value === null ? undefined : readQuickNotes(value);
+    if (Object.prototype.hasOwnProperty.call(body, 'baseQuickNotes')) {
+      const base = body.baseQuickNotes === null ? undefined : readQuickNotes(body.baseQuickNotes);
+      const storedCurrent = store.preference<QuickNote[]>('quick-notes');
+      const current = storedCurrent ? (validateQuickNotes(storedCurrent) ?? storedCurrent) : undefined;
+      if (JSON.stringify(current ?? null) !== JSON.stringify(base ?? null)) {
+        const merged = mergeConcurrentQuickNotes(base, quickNotes, current);
+        if (!merged.ok) return reply.code(409).send({ error: merged.error });
+        quickNotes = merged.value;
+      }
+    }
     store.savePreference('quick-notes', quickNotes);
     return { quickNotes: quickNotes || null };
   });
@@ -563,7 +640,28 @@ export async function buildApp(options: AppOptions) {
   });
   const eventStreams = new Set<ServerResponse>();
   app.addHook('preClose', async () => { for (const stream of eventStreams) stream.end(); });
+  const SYNCED_SERVER_WRITES = /^\/api\/(?:quick-notes|quick-model|agent-settings|note-alternatives|indirect-changes|preferences\/|memory|skills|agents\/|collaboration|chatgpt-pro|tasks\/:id\/memory\/:suggestion)/;
+  const notifySettingsSyncDirty = () => {
+    options.connect?.bumpSyncRevision();
+    for (const stream of eventStreams) {
+      try { stream.write('event: settings-sync\ndata: {}\n\n'); } catch { /* Closed stream. */ }
+    }
+  };
+  if (options.connect) {
+    store.on('activity-change', notifySettingsSyncDirty);
+    app.addHook('preClose', async () => { store.off('activity-change', notifySettingsSyncDirty); });
+  }
+  app.addHook('onResponse', async (request, reply) => {
+    if (isRemoteProxiedRequest(request)) return;
+    if (!options.connect || !['POST', 'PUT', 'PATCH', 'DELETE'].includes(request.method) || reply.statusCode >= 400) return;
+    if (!SYNCED_SERVER_WRITES.test(request.routeOptions.url || '')) return;
+    notifySettingsSyncDirty();
+  });
   app.get('/api/events', (request, reply) => {
+    const tunnelSession = getTunnelSession(request);
+    if (tunnelSession && tunnelSession.expiresAtMs <= Date.now()) {
+      return reply.code(401).send({ error: 'Sign in with Papilot Connect to access this workspace.', connectAuthRequired: true });
+    }
     reply.hijack();
     eventStreams.add(reply.raw);
     reply.raw.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache, no-transform', Connection: 'keep-alive', 'X-Accel-Buffering': 'no' });
@@ -584,8 +682,23 @@ export async function buildApp(options: AppOptions) {
     overleaf.on('presence', presence);
     manuscripts.on('change', paper);
     const heartbeat = setInterval(() => reply.raw.write(': heartbeat\n\n'), 15000);
+    let sessionExpiryTimer: NodeJS.Timeout | undefined;
+    let offSessionRevoked: (() => void) | undefined;
+    if (tunnelSession && options.connect) {
+      const endForRevocation = () => {
+        if (!reply.raw.destroyed) reply.raw.end();
+      };
+      offSessionRevoked = options.connect.onSessionRevoked(revokedId => {
+        if (revokedId === null || revokedId === tunnelSession.id) endForRevocation();
+      });
+      const remainingMs = Math.max(0, tunnelSession.expiresAtMs - Date.now());
+      sessionExpiryTimer = setTimeout(endForRevocation, remainingMs);
+      sessionExpiryTimer.unref();
+    }
     reply.raw.once('close', () => {
       eventStreams.delete(reply.raw);
+      offSessionRevoked?.();
+      if (sessionExpiryTimer) clearTimeout(sessionExpiryTimer);
       clearInterval(heartbeat); if (timer) clearTimeout(timer); if (paperTimer) clearTimeout(paperTimer); if (presenceTimer) clearTimeout(presenceTimer); workspace.off('change', change); overleaf.off('change', change); overleaf.off('presence', presence); manuscripts.off('change', paper);
     });
   });

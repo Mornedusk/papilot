@@ -340,6 +340,26 @@ export class Workspace extends EventEmitter {
       this.runtimes[id].error = errorText(error); this.runtimes[id].connected = false; this.emit('change');
     });
   }
+  /** Refreshes runtime visibility and connects newly enabled agents after Settings Sync updates server preferences. */
+  syncPreferenceRuntimes() {
+    if (this.closing) return;
+    this.runtimes.collaboration.hidden = !this.collaborationEnabled;
+    this.runtimes.chatgpt.hidden = !this.chatgptProEnabled;
+    this.syncCollaborationRuntime();
+    this.emit('change');
+    if (!this.hasConnected) return;
+    const toStart: AgentId[] = [];
+    for (const id of this.allowedAgents ?? AGENTS) {
+      if (id === 'collaboration') {
+        if (this.collaborationEnabled && !this.agents.collaboration.ready) toStart.push(id);
+      } else if (id === 'chatgpt') {
+        if (this.chatgptProEnabled && !this.agents.chatgpt.ready) toStart.push(id);
+      } else if (!this.agentOff(id) && !this.agents[id].ready) {
+        toStart.push(id);
+      }
+    }
+    if (toStart.length) this.startTurnedOn(toStart);
+  }
   // Agents that are off but started for a task that continued, until they disconnect.
   private woken = new Set<AgentId>();
   private wake(id: AgentId) {
@@ -708,6 +728,7 @@ export class Workspace extends EventEmitter {
       ...this.runtimes[id],
       ...(this.agents[id].supportsReadOnlyTasks === false ? { supportsReadOnlyTasks: false } : {}),
       ...(this.agents[id].refresh || usesCodex(id) ? { canRefresh: true } : {}),
+      ...(id === 'collaboration' ? { hidden: !this.collaborationEnabled } : id === 'chatgpt' ? { hidden: !this.chatgptProEnabled } : {}),
       ...(off.includes(id) ? { hidden: true } : {}),
       ...(hidden[id] ? { hiddenModels: hidden[id] } : {}),
     }])) as Partial<Record<AgentId, RuntimeStatus>>;
@@ -723,7 +744,9 @@ export class Workspace extends EventEmitter {
       try { if (agent.preload && (!agent.detect || await agent.detect()) && !this.closing) await agent.preload(); } catch { /* Connecting reports it. */ }
     }));
   }
+  private hasConnected = false;
   async connect(refresh = false) {
+    this.hasConnected = true;
     if (this.connecting) return this.connecting;
     this.woken.clear();
     const real = (this.allowedAgents ?? AGENTS).filter(id => id !== 'collaboration');
