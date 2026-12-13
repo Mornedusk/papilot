@@ -55,7 +55,7 @@ const settle = async () => {
   return result.build;
 };
 const lines = editor => editor.evaluate(content => [...content.querySelectorAll('.cm-line')].map(line => line.textContent).join('\n'));
-let popup;
+let popup, releasePoll, releaseFailPoll, releaseSave;
 
 try {
   assert.equal((await settle()).status, 'ready');
@@ -129,24 +129,59 @@ try {
   await page.emulateMedia({ colorScheme: 'light' });
   await expect.poll(background).toBe('rgb(255, 255, 255)');
 
-  // Moving it back keeps the editor and its history.
+  // Moving the main window to Library or Version Management keeps the popped-out
+  // editor alive with its live CodeMirror instance and undo history.
+  await page.locator('.sidebar .library-link').click();
+  await expect(page.locator('.library-page')).toBeVisible();
+  assert.equal(popup.isClosed(), false);
+  await expect(outField).toContainText('Herons wade.');
+  await page.locator('.sidebar .git-link').click();
+  await expect(page.getByRole('region', { name: 'Version Management', exact: true })).toBeVisible();
+  assert.equal(popup.isClosed(), false);
+  await outField.click();
+  await popup.keyboard.press('ControlOrMeta+End');
+  await popup.keyboard.insertText(' Terns wheel.');
+  await expect(outField).toContainText('Terns wheel.');
+  await popup.keyboard.press('ControlOrMeta+z');
+  await expect(outField).not.toContainText('Terns wheel.');
+  await popup.keyboard.press('ControlOrMeta+Shift+z');
+  await expect(outField).toContainText('Terns wheel.');
+  await popup.screenshot({ path: 'test-results/source-popout-window-on-git.png' });
+  await page.screenshot({ path: 'test-results/source-popout-main-on-git.png' });
+
+  // Moving it back from Version Management returns the main window to the
+  // manuscript source tab and keeps the editor and its history.
   await popup.locator('.popout-source-header').getByRole('button', { name: 'Move back to the main window' }).click();
   await expect.poll(() => popup.isClosed()).toBe(true);
   await expect(away).toHaveCount(0);
-  await expect(field).toContainText('Herons wade.');
+  await expect(field).toContainText('Terns wheel.');
   await expect(field).toBeFocused();
+  await page.keyboard.press('ControlOrMeta+z');
+  await expect(field).not.toContainText('Terns wheel.');
+  await expect(field).toContainText('Herons wade.');
   await page.keyboard.insertText(' Egrets.');
   await page.keyboard.press('ControlOrMeta+z');
   await expect(field).not.toContainText('Egrets.');
   await expect(field).toContainText('Herons wade.');
 
-  // Closing the window from its frame brings the editor back too.
+  // Closing the window from its frame while the main window is on Library
+  // keeps the unsaved draft when returning to the manuscript.
   [popup] = await Promise.all([page.waitForEvent('popup'), popOut.click()]);
   watch(popup);
-  await expect(popup.getByRole('textbox', { name: 'Edit source' })).toContainText('Herons wade.');
+  const popField = popup.getByRole('textbox', { name: 'Edit source' });
+  await expect(popField).toContainText('Herons wade.');
+  await page.locator('.sidebar .library-link').click();
+  await expect(page.locator('.library-page')).toBeVisible();
+  await popField.click();
+  await popup.keyboard.press('ControlOrMeta+End');
+  await popup.keyboard.insertText(' Gulls soar.');
   await popup.close();
+  await page.locator('.sidebar .manuscript-link').click();
   await expect(away).toHaveCount(0);
-  await expect(field).toContainText('Herons wade.');
+  await expect(field).toContainText('Gulls soar.');
+  await field.focus();
+  await page.keyboard.press('ControlOrMeta+z');
+  await expect(field).not.toContainText('Gulls soar.');
   assert.equal(await lines(field), 'A paragraph about pelicans.\nPelicans glide over the water. Herons wade.\n');
 
   // A phone has no windows to spare.
@@ -197,6 +232,234 @@ try {
   await expect(tabs.locator('.panel-tab-close[data-dirty]')).toBeVisible();
   await expect(field).toContainText('Cranes call.');
 
+  // Two-tab draft persistence: reloading or closing an untouched second tab
+  // must not delete another tab's unsaved draft, while intentional undo still clears it.
+  await field.focus();
+  await page.keyboard.press('ControlOrMeta+z');
+  await expect(field).not.toContainText('Cranes call.');
+  await expect(tabs.locator('.panel-tab-close[data-dirty]')).toHaveCount(0);
+  const secondTab = await context.newPage();
+  watch(secondTab);
+  try {
+    await secondTab.goto(origin);
+    await expect(secondTab.locator('.pdf-view .textLayer span', { hasText: 'Herons' }).first()).toBeVisible({ timeout: 60000 });
+    await secondTab.locator('.manuscript-row').getByRole('button', { name: /^Files/ }).click();
+    await secondTab.getByRole('list', { name: 'Repository files' }).getByRole('button', { name: 'intro.tex', exact: true }).click();
+    await expect(secondTab.locator('.source-panel').getByRole('textbox', { name: 'Edit source' })).toContainText('Herons wade.');
+
+    await field.click();
+    await page.keyboard.press('ControlOrMeta+End');
+    await page.keyboard.insertText(' TwoTabDraft.');
+    await expect.poll(() => page.evaluate(() => localStorage.getItem('papilot:source-draft:paper:intro.tex'))).toContain('TwoTabDraft.');
+    await page.reload();
+    await expect(page.locator('.pdf-view .textLayer span', { hasText: 'Herons' }).first()).toBeVisible({ timeout: 60000 });
+    await fileMenu.click();
+    await page.getByRole('list', { name: 'Repository files' }).getByRole('button', { name: 'intro.tex', exact: true }).click();
+    await expect(field).toContainText('TwoTabDraft.');
+
+    // Reloading and closing the untouched second tab must keep the shared draft intact.
+    await secondTab.reload();
+    await expect(secondTab.locator('.pdf-view .textLayer span', { hasText: 'Herons' }).first()).toBeVisible({ timeout: 60000 });
+    assert.match(await page.evaluate(() => localStorage.getItem('papilot:source-draft:paper:intro.tex') || ''), /TwoTabDraft\./);
+  } finally {
+    await secondTab.close();
+  }
+  await page.reload();
+  await expect(page.locator('.pdf-view .textLayer span', { hasText: 'Herons' }).first()).toBeVisible({ timeout: 60000 });
+  await fileMenu.click();
+  await page.getByRole('list', { name: 'Repository files' }).getByRole('button', { name: 'intro.tex', exact: true }).click();
+  await expect(field).toContainText('TwoTabDraft.');
+  // Intentional undo back to the saved file clears the draft even on immediate reload.
+  await field.focus();
+  await page.keyboard.press('ControlOrMeta+z');
+  await expect(field).not.toContainText('TwoTabDraft.');
+  await page.reload();
+  await expect(page.locator('.pdf-view .textLayer span', { hasText: 'Herons' }).first()).toBeVisible({ timeout: 60000 });
+  assert.equal(await page.evaluate(() => localStorage.getItem('papilot:source-draft:paper:intro.tex')), null);
+
+  // Typing again before the new keystroke's rAF must cancel the previous
+  // debounce timer so stale text cannot overwrite or clear draftPending.
+  await fileMenu.click();
+  await page.getByRole('list', { name: 'Repository files' }).getByRole('button', { name: 'intro.tex', exact: true }).click();
+  await expect(field).toContainText('Herons wade.');
+  await field.click();
+  await page.keyboard.press('ControlOrMeta+End');
+  await page.keyboard.insertText(' FirstDraft.');
+  await expect(tabs.locator('.panel-tab-close[data-dirty]')).toBeVisible();
+  assert.equal(await page.evaluate(() => localStorage.getItem('papilot:source-draft:paper:intro.tex')), null);
+  await page.evaluate(() => {
+    window.__realRAF = window.requestAnimationFrame.bind(window);
+    window.__realCAF = window.cancelAnimationFrame.bind(window);
+    window.__heldRAF = new Map();
+    let nextId = 1;
+    window.requestAnimationFrame = callback => {
+      const id = nextId++;
+      window.__heldRAF.set(id, callback);
+      return id;
+    };
+    window.cancelAnimationFrame = id => {
+      window.__heldRAF.delete(id);
+      window.__realCAF(id);
+    };
+  });
+  await page.keyboard.insertText(' SecondDraft.');
+  await page.waitForTimeout(500);
+  assert.equal(
+    await page.evaluate(() => localStorage.getItem('papilot:source-draft:paper:intro.tex')),
+    null,
+    'previous debounce timer must be cancelled on new keystroke before rAF',
+  );
+  await page.evaluate(() => {
+    const callbacks = [...window.__heldRAF.values()];
+    window.__heldRAF.clear();
+    window.requestAnimationFrame = window.__realRAF;
+    window.cancelAnimationFrame = window.__realCAF;
+    for (const callback of callbacks) window.requestAnimationFrame(callback);
+  });
+  await expect.poll(() => page.evaluate(() => localStorage.getItem('papilot:source-draft:paper:intro.tex'))).toContain('SecondDraft.');
+  await page.reload();
+  await expect(page.locator('.pdf-view .textLayer span', { hasText: 'Herons' }).first()).toBeVisible({ timeout: 60000 });
+  await fileMenu.click();
+  await page.getByRole('list', { name: 'Repository files' }).getByRole('button', { name: 'intro.tex', exact: true }).click();
+  await expect(field).toContainText('SecondDraft.');
+  await field.focus();
+  await page.keyboard.press('ControlOrMeta+z');
+  await expect(field).not.toContainText('SecondDraft.');
+  await page.reload();
+  await expect(page.locator('.pdf-view .textLayer span', { hasText: 'Herons' }).first()).toBeVisible({ timeout: 60000 });
+  assert.equal(await page.evaluate(() => localStorage.getItem('papilot:source-draft:paper:intro.tex')), null);
+
+  // Reverting externally to a previously failed tree (A -> B -> A) must still
+  // recognize the fresh failureId and stop fast manuscript polling on Library.
+  const treeA = 'A paragraph about pelicans.\n\\input{missing-tree-a}\n';
+  const treeB = 'A paragraph about pelicans.\n\\input{missing-tree-b}\n';
+  fs.writeFileSync(intro, treeA);
+  await manuscripts.written('paper', root);
+  const failedA = await settle();
+  assert.equal(failedA.status, 'failed');
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+  await expect(page.locator('.manuscript-note.error.brief')).toBeVisible({ timeout: 30000 });
+  await fileMenu.click();
+  await page.getByRole('list', { name: 'Repository files' }).getByRole('button', { name: 'intro.tex', exact: true }).click();
+  await expect(field).toContainText('missing-tree-a');
+  [popup] = await Promise.all([page.waitForEvent('popup'), popOut.click()]);
+  watch(popup);
+  const popEditor = popup.getByRole('textbox', { name: 'Edit source' });
+  await expect(popEditor).toContainText('missing-tree-a');
+  await page.locator('.sidebar .library-link').click();
+  await expect(page.locator('.library-page')).toBeVisible();
+
+  const pollGate = new Promise(resolve => { releasePoll = resolve; });
+  const manuscriptPollRoute = url => url.pathname === '/api/projects/paper/manuscript';
+  let heldPoll = false;
+  await page.route(manuscriptPollRoute, async route => {
+    if (route.request().method() === 'GET') {
+      heldPoll = true;
+      await pollGate;
+    }
+    await route.continue();
+  });
+  await popEditor.click();
+  await popup.keyboard.press('ControlOrMeta+a');
+  await popup.keyboard.insertText(treeB);
+  await popup.keyboard.press('ControlOrMeta+s');
+  await expect.poll(() => fs.readFileSync(intro, 'utf8')).toContain('missing-tree-b');
+  await expect.poll(() => heldPoll).toBe(true);
+  fs.writeFileSync(intro, treeA);
+  await manuscripts.written('paper', root);
+  let revertedA;
+  await expect.poll(async () => {
+    const state = await manuscripts.state('paper', root);
+    revertedA = state.build;
+    return state.build.status === 'failed' && state.build.tree === failedA.tree && state.build.failureId !== failedA.failureId;
+  }, { timeout: 90000 }).toBe(true);
+  assert.equal(revertedA.tree, failedA.tree);
+  assert.notEqual(revertedA.failureId, failedA.failureId);
+  const pollResponse = page.waitForResponse(response => response.request().method() === 'GET' && new URL(response.url()).pathname === '/api/projects/paper/manuscript');
+  releasePoll();
+  await pollResponse;
+  await page.unroute(manuscriptPollRoute);
+  await expect(popup.locator('.source-panel-problems')).toBeVisible({ timeout: 30000 });
+  let extraPolls = 0;
+  const countPolls = request => {
+    if (request.method() === 'GET' && new URL(request.url()).pathname === '/api/projects/paper/manuscript') extraPolls++;
+  };
+  page.on('request', countPolls);
+  await page.waitForTimeout(3500);
+  page.off('request', countPolls);
+  assert.equal(extraPolls, 0, `fast polling should stop after reverted tree A fails with a new failureId, saw ${extraPolls} polls`);
+  await popup.close();
+
+  // If tree A is building when the user saves B, and A fails before B's save
+  // response resolves, A's failure must not falsely mark B as failed.
+  await page.locator('.sidebar .manuscript-link').click();
+  const treeReady0 = 'A paragraph about pelicans.\nPelicans glide over the water.\n';
+  const treeFailInFlight = 'A paragraph about pelicans.\n\\input{missing-in-flight-a}\n';
+  const treeGoodB = 'A paragraph about pelicans.\nOspreys dive cleanly.\n';
+  fs.writeFileSync(intro, treeReady0);
+  await manuscripts.written('paper', root);
+  assert.equal((await settle()).status, 'ready');
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+  await expect(page.locator('.manuscript-note.error.brief')).toHaveCount(0, { timeout: 30000 });
+  await expect(field).toContainText('Pelicans glide over the water.');
+
+  const failPollGate = new Promise(resolve => { releaseFailPoll = resolve; });
+  let blockFailPoll = true;
+  const pendingFailPolls = new Set();
+  await page.route(manuscriptPollRoute, async route => {
+    if (route.request().method() === 'GET') {
+      const work = (async () => {
+        const response = await route.fetch();
+        const body = await response.json().catch(() => null);
+        if (blockFailPoll && body?.build?.status === 'failed') await failPollGate;
+        await route.fulfill({ response });
+      })();
+      pendingFailPolls.add(work);
+      try { await work; } finally { pendingFailPolls.delete(work); }
+      return;
+    }
+    await route.continue();
+  });
+  await field.click();
+  await page.keyboard.press('ControlOrMeta+a');
+  await page.keyboard.insertText(treeFailInFlight);
+  await page.keyboard.press('ControlOrMeta+s');
+  await expect.poll(() => fs.readFileSync(intro, 'utf8')).toContain('missing-in-flight-a');
+  await expect(tabs.locator('.panel-tab-close[data-dirty]')).toHaveCount(0);
+
+  const saveRoute = url => url.pathname === '/api/projects/paper/manuscript/source';
+  const saveGate = new Promise(resolve => { releaseSave = resolve; });
+  let heldSave = false;
+  await page.route(saveRoute, async route => {
+    if (route.request().method() === 'POST') {
+      heldSave = true;
+      await saveGate;
+    }
+    await route.continue();
+  });
+  await field.click();
+  await page.keyboard.press('ControlOrMeta+a');
+  await page.keyboard.insertText(treeGoodB);
+  await page.keyboard.press('ControlOrMeta+s');
+  await expect.poll(() => heldSave).toBe(true);
+
+  blockFailPoll = false;
+  releaseFailPoll();
+  await Promise.all([...pendingFailPolls]);
+  await page.unroute(manuscriptPollRoute);
+  assert.equal((await settle()).status, 'failed');
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+  await expect(page.locator('.manuscript-note.error.brief')).toBeVisible({ timeout: 30000 });
+
+  const saveResponse = page.waitForResponse(response => response.request().method() === 'POST' && new URL(response.url()).pathname === '/api/projects/paper/manuscript/source');
+  releaseSave();
+  await saveResponse;
+  await page.unroute(saveRoute);
+  await expect.poll(() => fs.readFileSync(intro, 'utf8')).toContain('Ospreys dive cleanly.');
+  await expect(page.locator('.pdf-view .textLayer span', { hasText: 'Ospreys' }).first()).toBeVisible({ timeout: 60000 });
+  await expect(page.locator('.manuscript-note.error.brief')).toHaveCount(0, { timeout: 30000 });
+  await expect(page.locator('.source-panel-problems'), 'A failing before save(B) resolves must not mark B as failed').toHaveCount(0);
+
   assert.deepEqual(errors, []);
   console.log('PASS: the source editor opens in a window of its own with its draft and history, saves and compiles from there, follows the theme, and returns to its tab when the window or tab closes');
 } catch (error) {
@@ -205,6 +468,9 @@ try {
   if (popup && !popup.isClosed()) await popup.screenshot({ path: 'test-results/source-popout-failure-window.png' }).catch(() => {});
   throw error;
 } finally {
+  releasePoll?.();
+  releaseFailPoll?.();
+  releaseSave?.();
   await browser?.close();
   await server?.close();
   updates?.close();

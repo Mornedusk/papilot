@@ -706,7 +706,7 @@ function unexplainedErrors(details: string[], problems: StoredProblem[]) {
 interface Build {
   tree: string; status: ManuscriptBuild['status']; key?: string; pdf?: string; root?: string; cwd?: string; sourceDir?: string; pages?: [number, number][]; builtAt?: number; error?: string; progress?: BuildProgress;
   problems?: StoredProblem[]; problemsKey?: string; log?: string; logFolder?: string; previewOnly?: () => boolean;
-  failureId?: string; failedProject?: BuildProject;
+  failureId?: string; failedAt?: number; failedProject?: BuildProject;
   run?: { id: string; controller: AbortController; previous?: Build; force?: boolean; engineKey?: string; onKey?: (key: string) => void };
   stoppedAt?: number;
   // Snapshot the files at the time of Stop so existing edits do not restart it.
@@ -908,8 +908,8 @@ export class Manuscripts extends EventEmitter {
     }
     const canStart = !build?.stopping && (build?.status !== 'stopped' || build === current);
     if (!build || (build.status !== 'building' && canStart && (rebuild || build.tree !== tree))) build = this.start(projectId, root, tree, build, rebuild);
-    const { status: state, key, pages, builtAt, error, failureId } = build, document = key ? this.documentOf(projectId, key) : undefined;
-    return { git: status, build: { status: state, key, ...(document ? { document } : {}), pages, builtAt, error, failureId, tree: build.tree, current: build.tree === tree && state === 'ready', problems: build.problems && countProblems(build.problems), ...(state === 'building' ? { buildId: build.run?.id, progress: build.progress } : {}), ...(state === 'stopped' ? { stoppedAt: build.stoppedAt } : {}) } };
+    const { status: state, key, pages, builtAt, failedAt, error, failureId } = build, document = key ? this.documentOf(projectId, key) : undefined;
+    return { git: status, build: { status: state, key, ...(document ? { document } : {}), pages, builtAt, failedAt, error, failureId, tree: build.tree, current: build.tree === tree && state === 'ready', problems: build.problems && countProblems(build.problems), ...(state === 'building' ? { buildId: build.run?.id, progress: build.progress } : {}), ...(state === 'stopped' ? { stoppedAt: build.stoppedAt } : {}) } };
   }
 
   async stopBuild(projectId: string, root: string, buildId: string) {
@@ -923,7 +923,7 @@ export class Manuscripts extends EventEmitter {
       : undefined;
     const stopped: Build = {
       ...previous, tree: running.tree, status: 'stopped', stoppedAt: Date.now(), run: undefined, progress: undefined,
-      error: undefined, failureId: undefined, failedProject: undefined,
+      error: undefined, failureId: undefined, failedAt: undefined, failedProject: undefined,
       problems: retainedProblems,
       problemsKey: retainedProblems ? previous?.problemsKey : undefined,
       ...(previous?.status === 'failed' ? { log: undefined, logFolder: undefined } : {}),
@@ -1180,7 +1180,7 @@ export class Manuscripts extends EventEmitter {
         // a pass of this build that was shown went with its folder.
         Object.assign(build, { key: previous?.key, pdf: previous?.pdf, root: previous?.root, cwd: previous?.cwd, sourceDir: previous?.sourceDir, pages: previous?.pages, builtAt: previous?.builtAt });
         const shown = build.problemsKey && build.problemsKey === build.key ? (build.problems || []).filter(problem => problem.severity !== 'error') : [];
-        Object.assign(build, { status: 'failed', failureId: randomUUID(), failedProject: project, error: message, problems: [...problems, ...shown], problemsKey: shown.length ? build.problemsKey : undefined, log: detail.log && fs.existsSync(detail.log) ? detail.log : undefined, logFolder });
+        Object.assign(build, { status: 'failed', failureId: randomUUID(), failedAt: Date.now(), failedProject: project, error: message, problems: [...problems, ...shown], problemsKey: shown.length ? build.problemsKey : undefined, log: detail.log && fs.existsSync(detail.log) ? detail.log : undefined, logFolder });
       } finally { delete build.run; }
       this.emit('change', projectId);
       // Edits made while this build ran are compiled next, right away.

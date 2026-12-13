@@ -39,7 +39,9 @@ const actions = [], messageRequests = [], resolveRequests = [];
 let resolveGate, releaseResolution, resolveError;
 let messageError = null, messageGate = null;
 const note = { id: 'note-1', projectId: project.id, key: 'fixture', page: 0, rect: [72, 72, 200, 90], rects: [[72, 72, 200, 90]], source: null, quote: 'Fixture', comment: 'Original note', createdAt: 1 };
-let failNoteSave = false, gitRequests = 0;
+let failNoteSave = false, noteSaveGate = null, releaseNoteSave = null, gitRequests = 0;
+let stageGate = null, releaseStage = null, separateAnotherGit = false;
+const cleanGit = { branch: 'main', remote: false, upstream: null, ahead: 0, behind: 0, head: { hash: 'bbb2222', subject: 'Another paper init', date: 2 }, files: [] };
 let diffText = 'New', diffRequests = 0, diffGate = null, diffError = null;
 const words = JSON.parse(fs.readFileSync('tests/fixtures/outline-words.json', 'utf8'));
 const handleApi = async route => {
@@ -63,10 +65,11 @@ const handleApi = async route => {
   if (url.pathname.endsWith('/predict')) return json({});
   if (url.pathname.endsWith('/items')) return json({ items: [] });
   if (url.pathname.endsWith('/annotations/note-1')) {
+    if (noteSaveGate) await noteSaveGate;
     if (failNoteSave) return route.fulfill({ status: 503, json: { error: 'Could not save note.' } });
     note.comment = route.request().postDataJSON().comment; return json(note);
   }
-  if (url.pathname.endsWith('/git')) return json(git);
+  if (url.pathname.endsWith('/git')) return json(separateAnotherGit && url.pathname.includes('/without-conversation/') ? cleanGit : git);
   if (url.pathname.endsWith('/git/resolve')) {
     const choice = route.request().postDataJSON(); resolveRequests.push(choice);
     if (resolveGate) await resolveGate;
@@ -86,9 +89,11 @@ const handleApi = async route => {
   }
   if (url.pathname.endsWith('/git/stage')) {
     const body = route.request().postDataJSON(); actions.push(['stage', body]);
+    if (stageGate) await stageGate;
     git.files = git.files.map(file => body.paths.includes(file.path) ? { ...file, staged: body.stage, unstaged: !body.stage } : file);
     return json({ git });
   }
+  if (url.pathname.endsWith('/library')) return json({ bibs: [], absent: [], missing: [], duplicates: [], similar: [], all_cited: true, checks: {}, pending: 0, confirmed: {}, uncited: 0, suggestions: [], entries: [], library: { pending: 0, entries: {} }, citations: [] });
   if (url.pathname.endsWith('/git/commit')) {
     const body = route.request().postDataJSON(); actions.push(['commit', body]);
     git.files = git.files.filter(file => body.staged ? !file.staged : !body.paths.includes(file.path));
@@ -708,10 +713,60 @@ try {
   await page.getByRole('menuitemradio', { name: 'Another paper', exact: true }).click();
   await openGit();
   await expect(merge.getByRole('button', { name: 'Resolve with Codex', exact: true })).toBeVisible();
+
+  // A delayed git/stage response from paper A finishing after switching to paper B
+  // must not wipe paper B's Version Management view back to a loading state.
+  git.merging = null;
+  git.files = structuredClone(initialFiles);
+  separateAnotherGit = true;
+  await page.getByRole('button', { name: 'Document: Another paper' }).click();
+  await page.getByRole('menuitemradio', { name: 'Example paper', exact: true }).click();
+  await openGit();
+  await expect(panel.getByRole('button', { name: 'Stage main.tex', exact: true })).toBeVisible();
+  stageGate = new Promise(resolve => { releaseStage = resolve; });
+  const stageReq = page.waitForRequest(req => req.url().endsWith('/api/projects/git-paper/git/stage'));
+  const stageRes = page.waitForResponse(res => res.url().endsWith('/api/projects/git-paper/git/stage'));
+  await panel.getByRole('button', { name: 'Stage main.tex', exact: true }).click();
+  await stageReq;
+  await page.getByRole('button', { name: 'Document: Example paper' }).click();
+  await page.getByRole('menuitemradio', { name: 'Another paper', exact: true }).click();
+  await openGit();
+  await expect(workspace.getByText('No uncommitted changes').first()).toBeVisible();
+  stageGate = null;
+  releaseStage();
+  await (await stageRes).finished();
+  await afterRender(page);
+  await expect(workspace.getByText('No uncommitted changes').first()).toBeVisible();
+  await expect(workspace.getByText('Loading version management…')).toHaveCount(0);
+
+  // Navigating away while openGit() waits on saveManuscriptNotes() supersedes
+  // the pending Git navigation instead of yanking the user back to Git.
+  await page.getByRole('button', { name: 'Document: Another paper' }).click();
+  await page.getByRole('menuitemradio', { name: 'Example paper', exact: true }).click();
+  await page.locator('.manuscript-link').click();
+  await page.locator('.manuscript').getByRole('button', { name: 'PDF', exact: true }).click();
+  await page.locator('.textLayer span').first().waitFor();
+  await page.getByRole('button', { name: /^My notes(?: · .+)?$/ }).click();
+  await page.locator('.pdf-reading-notes').getByRole('button', { name: 'Edit note 1', exact: true }).click();
+  await page.locator('.pdf-reading-notes').getByRole('textbox', { name: 'Edit note 1', exact: true }).fill('Slow note save before superseded openGit');
+  noteSaveGate = new Promise(resolve => { releaseNoteSave = resolve; });
+  const noteReq = page.waitForRequest(req => req.url().endsWith('/annotations/note-1'));
+  const noteRes = page.waitForResponse(res => res.url().endsWith('/annotations/note-1'));
+  await openGit();
+  await noteReq;
+  await page.locator('.sidebar .library-link').click();
+  await expect(page.locator('.library-page')).toBeVisible();
+  noteSaveGate = null;
+  releaseNoteSave();
+  await (await noteRes).finished();
+  await afterRender(page);
+  await expect(page.locator('.library-page')).toBeVisible();
+  await expect(workspace).toHaveCount(0);
+
   assert.deepEqual(errors, []);
   console.log('Git workspace passed: left-side controls, separate diff/history, navigation and draft restoration, live and slow diff refresh, long request and server-error recovery, pinned commit controls, staging/commit/push, responsive and short-window layouts, missing-Git gate and installation recovery.');
 } catch (error) {
   if (errors.length) console.error('Page errors:', errors);
   await page.screenshot({ path: 'test-results/git-workspace-failure.png' });
   throw error;
-} finally { releaseResolution?.(); await browser.close(); await server.close(); }
+} finally { releaseResolution?.(); releaseStage?.(); releaseNoteSave?.(); await browser.close(); await server.close(); }

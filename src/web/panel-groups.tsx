@@ -80,6 +80,8 @@ export function usePanelLayout() {
   const update = (change: (layout: Layout) => Layout) => { const next = change(latest.current); if (next === latest.current) return; latest.current = next; setLayout(next); };
   return {
     layout, update, filled, setFilled, popouts, setPopouts, active, setActive,
+    /** Synchronous view of the latest layout, including changes queued in the current event or effect. */
+    currentLayout: () => latest.current,
     /** Brings a tab forward wherever it is, showing the panels; a tab in a
      *  window brings that window forward. */
     reveal(tab: string, { fill = false, show = true, preview = false, visible }: { fill?: boolean; show?: boolean; preview?: boolean; visible?: (tab: string) => boolean } = {}) {

@@ -75,8 +75,12 @@ function closeDocument(task?: PDFDocumentLoadingTask) {
 
 // A point is a small box where the author clicked. Its quote is the line of
 // text at or beside it, with ‸ where the point falls, so the agent can find it.
-function pointAt(pageDiv: HTMLElement, clientX: number, clientY: number): Target {
+function pointAt(pageDiv: HTMLElement, clientX: number, clientY: number): Target | null {
+  if (!pageDiv.isConnected) return null;
   const frame = originalPageRect(pageDiv);
+  if (frame.width <= 0 || frame.height <= 0) return null;
+  const pageNumber = Number(pageDiv.dataset.pageNumber);
+  if (!Number.isInteger(pageNumber) || pageNumber < 1) return null;
   const x = unit((clientX - frame.left) / frame.width), y = unit((clientY - frame.top) / frame.height);
   const words = Array.from(pageDiv.querySelectorAll<HTMLElement>('.textLayer span')).filter(span => !span.firstElementChild && span.textContent?.trim()).map(span => {
     const box = span.getBoundingClientRect();
@@ -97,7 +101,7 @@ function pointAt(pageDiv: HTMLElement, clientX: number, clientY: number): Target
     const clicked = line.reduce((best, word) => away(word) < away(best) ? word : best, line[0]);
     if (clicked) word = { text: clicked.text, context: line.slice(0, line.indexOf(clicked)).map(word => word.text).join(' ') };
   }
-  return { page: Number(pageDiv.dataset.pageNumber) - 1, rect: [Math.max(0, x - 0.006), Math.max(0, y - 0.004), Math.min(1, x + 0.006), Math.min(1, y + 0.004)], rects: [], quote, point: true, ...(word ? { word } : {}) };
+  return { page: pageNumber - 1, rect: [Math.max(0, x - 0.006), Math.max(0, y - 0.004), Math.min(1, x + 0.006), Math.min(1, y + 0.004)], rects: [], quote, point: true, ...(word ? { word } : {}) };
 }
 
 // A note covers whole words: a drag that starts or ends inside a word takes
@@ -279,7 +283,7 @@ export const PdfView = forwardRef<PdfHandle, {
   const pagesReady = useRef(false), pendingPlace = useRef<{ url: string; page: number; rect: Rect; keep?: boolean } | null>(null);
   const position = useRef<PdfPosition | null>(null);
   const [anchorsReady, setAnchorsReady] = useState(false);
-  const [editing, setEditing] = useState<(Target & { actionPoint?: { x: number; y: number } }) | null>(null), editingRef = useRef(editing); editingRef.current = editing;
+  const [editing, setEditing] = useState<(Target & { actionPoint?: { x: number; y: number }; key?: string }) | null>(null), editingRef = useRef(editing); editingRef.current = editing;
   // A recompiled manuscript waits while a note is being written: replacing the
   // pages would close the card and lose its place. The pages on screen, their
   // notes and their key stay together until the card closes.
@@ -323,7 +327,7 @@ export const PdfView = forwardRef<PdfHandle, {
   const spaceRef = useRef({ held: false, used: false }); spaceRef.current.held = spaceHand;
   // A number key keeps one quick note on the magic pen until 0 or Escape.
   const [locked, setLocked] = useState<number | null>(null), lockedRef = useRef(locked); lockedRef.current = locked;
-  const [wheel, setWheel] = useState<{ x: number; y: number; target: Target } | null>(null);
+  const [wheel, setWheel] = useState<{ x: number; y: number; target: Target; key?: string } | null>(null);
   const [markError, setMarkError] = useState(''), pressed = useRef({ card: false });
   const stamps = useStamps(), markable = !props.readOnly;
   // The magic pen fetches this person's quick notes the first time it is
@@ -642,6 +646,7 @@ export const PdfView = forwardRef<PdfHandle, {
       const pageDiv = element?.closest<HTMLElement>('.page');
       if (!pageDiv || !box.contains(pageDiv) || element?.closest('.pdf-note-card')) { setSelection(null); return; }
       const frame = originalPageRect(pageDiv);
+      if (frame.width <= 0 || frame.height <= 0) { setSelection(null); return; }
       const rects = mergeLines(Array.from(range.getClientRects()).filter(r => r.width > 1 && r.height > 1 && r.top >= frame.top - 1 && r.bottom <= frame.bottom + 1)
         .map(r => [unit((r.left - frame.left) / frame.width), unit((r.top - frame.top) / frame.height), unit((r.right - frame.left) / frame.width), unit((r.bottom - frame.top) / frame.height)] as Rect));
       // The selection's own text keeps pdf.js's line breaks as spaces.
@@ -657,26 +662,31 @@ export const PdfView = forwardRef<PdfHandle, {
     // still selects a word.
     // A click that closes an open card does only that. The card closes on
     // the same press, so whether one was open is read before anything else.
-    let down: { x: number; y: number; time: number } | null = null, pointTimer: ReturnType<typeof setTimeout> | undefined;
+    let down: { x: number; y: number; time: number } | null = null, pointTimer: ReturnType<typeof setTimeout> | undefined, pressSeq = 0;
     const pressStart = (event: PointerEvent) => {
       pressed.current.card = Boolean(latest.current.active || editingRef.current);
-      clearTimeout(pointTimer); down = event.button === 0 && box.contains(event.target as Node) ? { x: event.clientX, y: event.clientY, time: performance.now() } : null;
+      pressSeq++; clearTimeout(pointTimer); down = event.button === 0 && box.contains(event.target as Node) ? { x: event.clientX, y: event.clientY, time: performance.now() } : null;
     };
     const clearDown = () => { down = null; };
     const finishMark = (event: PointerEvent) => {
-      const tool = toolRef.current, start = down; down = null;
+      const tool = toolRef.current, start = down, seq = pressSeq; down = null;
       const touchMagic = event.pointerType === 'touch' && tool === 'magic' && !picking.current?.active() && Boolean(start && performance.now() - start.time < 450);
       if ((tool !== 'note' && tool !== 'delete' && tool !== 'magic' && tool !== 'source') || latest.current.readOnly || (tool !== 'source' && latest.current.markingDisabled) || editingRef.current || (event.pointerType === 'touch' && !touchMagic) || event.button !== 0
         || !box.contains(event.target as Node) || (event.target as Element).closest('button,a,input,textarea,select,.pdf-note-card')) return;
       const at = { x: event.clientX, y: event.clientY }, page = (event.target as Element).closest<HTMLElement>('.page');
       const click = Boolean(start && !pressed.current.card && Math.hypot(at.x - start.x, at.y - start.y) < (event.pointerType === 'touch' ? 10 : 5)), onNote = Boolean(noteAt(event));
+      // Measure point clicks now, while the clicked page is still connected and
+      // at the scroll/zoom the author saw: a background PDF reload may swap the
+      // page DOM during the 220ms double-click wait.
+      const shownKey = shownRef.current.key;
+      const point = (tool === 'magic' || tool === 'source') && page && click && !onNote ? pointAt(page, at.x, at.y) : null;
       setTimeout(() => {
-        if (disposed || (event.pointerType === 'touch' && picking.current?.active())) return;
+        if (disposed || seq !== pressSeq || (event.pointerType === 'touch' && picking.current?.active())) return;
         const value = event.pointerType === 'touch' ? null : select();
         if (value) { markRef.current({ page: value.page, rect: bounds(value.rects), rects: value.rects, quote: value.quote }, at); return; }
-        if ((tool === 'magic' || tool === 'source') && page && click && !onNote) {
-          if (event.pointerType === 'touch') markRef.current(pointAt(page, at.x, at.y), at);
-          else pointTimer = setTimeout(() => { if (!disposed && !editingRef.current) markRef.current(pointAt(page, at.x, at.y), at); }, 220);
+        if (point) {
+          if (event.pointerType === 'touch') markRef.current(point, at, shownKey);
+          else pointTimer = setTimeout(() => { if (!disposed && !editingRef.current && seq === pressSeq) markRef.current(point, at, shownKey); }, 220);
         }
       }, 0);
     };
@@ -706,7 +716,9 @@ export const PdfView = forwardRef<PdfHandle, {
       if (target?.closest('button,a,input,textarea,select,[contenteditable],.select-handle,.pdf-note-card')) return;
       const page = target?.closest<HTMLElement>('.page');
       if (!page || !box.contains(page)) return;
-      const frame = originalPageRect(page), x = (event.clientX - frame.left) / frame.width, y = (event.clientY - frame.top) / frame.height;
+      const frame = originalPageRect(page);
+      if (frame.width <= 0 || frame.height <= 0) return;
+      const x = (event.clientX - frame.left) / frame.width, y = (event.clientY - frame.top) / frame.height;
       let hit: Annotation | undefined, area = Infinity;
       for (const { note } of [...inFlightRef.current, ...notesRef.current]) {
         if (note.page !== Number(page.dataset.pageNumber) - 1) continue;
@@ -750,7 +762,9 @@ export const PdfView = forwardRef<PdfHandle, {
       blocked: () => latest.current.region || Boolean(editingRef.current),
       menu: '.add-note',
       onSelect: ({ target: pageDiv, units, from, to }) => {
-        const frame = originalPageRect(pageDiv), range = document.createRange(), last = units[to].firstChild;
+        const frame = originalPageRect(pageDiv);
+        if (frame.width <= 0 || frame.height <= 0) return;
+        const range = document.createRange(), last = units[to].firstChild;
         // A word followed by another carries the space; the selection stops before it.
         range.setStart(units[from], 0);
         if (last?.nodeType === Node.TEXT_NODE) range.setEnd(last, (last.textContent || '').trimEnd().length); else range.setEnd(units[to], units[to].childNodes.length);
@@ -921,19 +935,19 @@ export const PdfView = forwardRef<PdfHandle, {
   function clearSelection() { document.getSelection()?.removeAllRanges(); picking.current?.reset(); setSelection(null); }
   const selected = (value: Selection): Target => ({ page: value.page, rect: bounds(value.rects), rects: value.rects, quote: value.quote });
   // Saved at once, without a card: a color group's mark, a deletion, a quick note.
-  function createMark(target: Target, comment: string, options: { group?: NoteGroup; kind?: MarkKind; stamp?: string } = {}) {
+  function createMark(target: Target, comment: string, options: { group?: NoteGroup; kind?: MarkKind; stamp?: string; key?: string } = {}) {
     if (latest.current.markingDisabled) return;
     clearSelection();
     const kind = options.kind || (target.point ? 'point' : undefined);
-    void latest.current.onCreate(target.page, target.rect, target.rects, target.quote, comment, options.group, { reveal: false, ...(kind ? { kind } : {}), ...(options.stamp ? { stamp: options.stamp } : {}), key: shownRef.current.key })
+    void latest.current.onCreate(target.page, target.rect, target.rects, target.quote, comment, options.group, { reveal: false, ...(kind ? { kind } : {}), ...(options.stamp ? { stamp: options.stamp } : {}), key: options.key ?? shownRef.current.key })
       .catch(error => setMarkError(error instanceof Error ? error.message : String(error)));
   }
-  function openCard(target: Target, at?: { x: number; y: number }) {
+  function openCard(target: Target, at?: { x: number; y: number }, key = shownRef.current.key) {
     if (latest.current.markingDisabled || (latest.current.readOnly && !latest.current.onComment)) return;
     const page = tools.current?.viewer.getPageView(target.page)?.div;
     const box = page && at && window.matchMedia('(pointer: fine)').matches ? originalPageRect(page, cropRef.current) : null;
-    const actionPoint = box && at ? { x: (at.x - box.left) / box.width, y: (at.y - box.top) / box.height } : undefined;
-    clearSelection(); setNewNoteDraft(latest.current.recoveredDraft?.text ?? ''); setNoteError(''); setEditing({ ...target, actionPoint });
+    const actionPoint = box && box.width > 0 && box.height > 0 && at ? { x: (at.x - box.left) / box.width, y: (at.y - box.top) / box.height } : undefined;
+    clearSelection(); setNewNoteDraft(latest.current.recoveredDraft?.text ?? ''); setNoteError(''); setEditing({ ...target, actionPoint, key });
   }
   // Where on screen a target ends, for the wheel when a key, not the pointer, asked for it.
   function screenPoint(target: Target) {
@@ -941,19 +955,19 @@ export const PdfView = forwardRef<PdfHandle, {
     return box ? { x: box.left + end[2] * box.width, y: box.top + end[3] * box.height } : { x: window.innerWidth / 2, y: window.innerHeight / 2 };
   }
   // Each tool's response to what was marked with it.
-  function mark(target: Target, at?: { x: number; y: number }) {
+  function mark(target: Target, at?: { x: number; y: number }, key = shownRef.current.key) {
     const tool = toolRef.current;
     if (tool === 'hand') return;
-    if (tool === 'delete') { if (!target.point) createMark(target, '', { kind: 'delete' }); return; }
-    if (tool === 'source') { clearSelection(); latest.current.onSource?.(target, shownRef.current.key); return; }
+    if (tool === 'delete') { if (!target.point) createMark(target, '', { kind: 'delete', key }); return; }
+    if (tool === 'source') { clearSelection(); latest.current.onSource?.(target, key); return; }
     if (tool === 'magic') {
       const slot = lockedRef.current, stamp = slot === null ? undefined : stamps[slot];
-      if (stamp) createMark(target, stamp.instruction, { stamp: stamp.label });
-      else { clearSelection(); setWheel({ ...(at || screenPoint(target)), target }); }
+      if (stamp) createMark(target, stamp.instruction, { stamp: stamp.label, key });
+      else { clearSelection(); setWheel({ ...(at || screenPoint(target)), target, key }); }
       return;
     }
     const group = target.point ? null : groupFor(tool);
-    if (group) createMark(target, '', { group }); else openCard(target, at);
+    if (group) createMark(target, '', { group, key }); else openCard(target, at, key);
   }
   const markRef = useRef(mark); markRef.current = mark;
   function choose(next: PdfTool) {
@@ -976,8 +990,8 @@ export const PdfView = forwardRef<PdfHandle, {
   }
   const keys = useRef({ pickTool, lock }); keys.current = { pickTool, lock };
   function pickStamp(stamp: Stamp) {
-    const target = wheel?.target; setWheel(null); container.current?.focus({ preventScroll: true });
-    if (target) createMark(target, stamp.instruction, { stamp: stamp.label });
+    const picked = wheel; setWheel(null); container.current?.focus({ preventScroll: true });
+    if (picked) createMark(picked.target, stamp.instruction, { stamp: stamp.label, key: picked.key });
   }
   function startNote(at?: { x: number; y: number }) {
     if (!selection) return;
@@ -991,10 +1005,11 @@ export const PdfView = forwardRef<PdfHandle, {
   }
   async function saveNewNote(comment: string, action: 'keep' | 'close' | 'quote') {
     if (!editing) return false;
-    if (!markable && latest.current.onComment) { latest.current.onComment(editing, comment, shownRef.current.key); setEditing(null); return true; }
+    const key = editing.key ?? shownRef.current.key;
+    if (!markable && latest.current.onComment) { latest.current.onComment(editing, comment, key); setEditing(null); return true; }
     setNoteBusy(true); setNoteError('');
     try {
-      await latest.current.onCreate(editing.page, editing.rect, editing.rects, editing.quote, comment, undefined, { reveal: action === 'keep', quote: action === 'quote', ...(editing.point ? { kind: 'point' as const } : {}), key: shownRef.current.key });
+      await latest.current.onCreate(editing.page, editing.rect, editing.rects, editing.quote, comment, undefined, { reveal: action === 'keep', quote: action === 'quote', ...(editing.point ? { kind: 'point' as const } : {}), key });
       latest.current.recoveredDraft?.placed(); setEditing(null); return true;
     } catch (error) { setNoteError(error instanceof Error ? error.message : String(error)); return false; }
     finally { setNoteBusy(false); }
@@ -1058,7 +1073,7 @@ export const PdfView = forwardRef<PdfHandle, {
     </div>
     {loaded.current && <PdfPeek container={container} document={loaded.current} disabled={Boolean(props.suspended || editing || cropping || props.region || wheel)}/>}
     {wheel && markable && !props.markingDisabled && <StampWheel host={root.current?.closest('dialog[open]')} x={wheel.x} y={wheel.y} stamps={stamps} onPick={pickStamp} onClose={() => { setWheel(null); container.current?.focus({ preventScroll: true }); }}
-      onFree={() => { const target = wheel.target; setWheel(null); openCard(target); }}/>}
+      onFree={() => { const picked = wheel; setWheel(null); openCard(picked.target, undefined, picked.key); }}/>}
     {cropping && loaded.current && <PdfCropDialog document={loaded.current} page={page} crop={crop} onApply={next => tools.current?.cropTo(next)} onClose={() => {
       setCropping(false);
       // A resize can move the entry between the rail and compact toolbar.
@@ -1130,7 +1145,8 @@ export const PdfView = forwardRef<PdfHandle, {
         }}/>}
       {active === 'point' && markable && !editing && <div className="point-capture" onClick={event => {
         const page = event.currentTarget.closest<HTMLElement>('.page');
-        if (page && !props.markingDisabled && !pressed.current.card) mark(pointAt(page, event.clientX, event.clientY), event.detail ? { x: event.clientX, y: event.clientY } : undefined);
+        const point = page && !props.markingDisabled && !pressed.current.card ? pointAt(page, event.clientX, event.clientY) : null;
+        if (point) mark(point, event.detail ? { x: event.clientX, y: event.clientY } : undefined);
       }}/>}
       {wheel?.target.page === number - 1 && (wheel.target.point ? <div className="note-point draft" style={center(wheel.target.rect)}/>
         : (wheel.target.rects.length ? wheel.target.rects : [wheel.target.rect]).map((rect, index) => <div key={index} className={(wheel.target.rects.length ? 'note-mark' : 'note-box') + ' draft'} style={percent(rect)}/>))}
