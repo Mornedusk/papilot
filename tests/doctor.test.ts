@@ -6,6 +6,7 @@ import path from 'node:path';
 import { execFile, execFileSync } from 'node:child_process';
 import { createServer } from 'node:http';
 import { findExecutable } from '../bin/agent-paths.mjs';
+import { listenForFetch } from './fixtures/loopback.ts';
 
 const root = path.resolve(import.meta.dirname, '..');
 const testedCodexVersion = String(JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8')).devDependencies['@openai/codex']).replace(/^[^\d]*/, '');
@@ -444,17 +445,21 @@ test('doctor distinguishes a healthy local server from an occupied port and vali
   const f = fixture();
   let healthy = true;
   const server = createServer((_req, res) => { res.setHeader('Content-Type', 'application/json'); res.end(JSON.stringify(healthy ? { name: 'Papilot', ok: true } : { name: 'Other app' })); });
-  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  let listening = false;
   try {
+    const port = String(await listenForFetch(server));
+    listening = true;
     f.baseTools();
-    const port = String((server.address() as { port: number }).port);
     const good = await f.run(['--json', '--port', port]);
     assert.equal(item(good.report, 'server').ok, true);
     healthy = false;
     const bad = await f.run(['--json', '--port', port], { PAPILOT_PUBLIC_ORIGIN: 'https://host.example/path', PAPILOT_TAILSCALE_LOGIN: 'owner' });
     assert.equal(bad.code, 1);
     assert.equal(item(bad.report, 'server').ok, false); assert.equal(item(bad.report, 'remote').ok, false);
-  } finally { await new Promise<void>(resolve => server.close(() => resolve())); f.cleanup(); }
+  } finally {
+    if (listening) await new Promise<void>(resolve => server.close(() => resolve()));
+    f.cleanup();
+  }
 });
 
 test('doctor marks a timeout before process cleanup reports a plain exit code', async () => {

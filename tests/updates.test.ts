@@ -16,6 +16,7 @@ import { Changes } from '../src/server/changes.ts';
 import { DEV_REPOSITORY, download, health, installLayer, installRelease, loaderFor, npmCli, prepareDev, probeInstallation, sleep, UpdateCanceledError } from '../src/server/update-install.ts';
 import { createHash } from 'node:crypto';
 import { restartRelease } from '../src/server/update-worker.ts';
+import { listenForFetch } from './fixtures/loopback.ts';
 
 const temporary = () => fs.mkdtempSync(path.join(os.tmpdir(), 'papilot-update-test-'));
 const tick = () => new Promise<void>(resolve => setImmediate(resolve));
@@ -420,8 +421,7 @@ test('launchers select only a newer complete release inside the managed director
 });
 
 async function freePort() {
-  const server = net.createServer(); await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
-  const port = (server.address() as net.AddressInfo).port;
+  const server = net.createServer(); const port = await listenForFetch(server);
   await new Promise<void>(resolve => server.close(() => resolve())); return port;
 }
 async function stopTestTree(pid: number | undefined) {

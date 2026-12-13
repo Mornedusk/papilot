@@ -76,6 +76,13 @@ it("refuses paths outside the task worktree", () => {
   expect(() => app.sourceEdits.read(task.name, 1, "c001")).toThrow("outside");
   expect(f.read(METHOD)).toBe(BODY);
 });
+it.skipIf(process.platform === "win32")("refuses leaf-file symlinks outside the task worktree", () => {
+  const target = path.join(task.worktree, METHOD);
+  fs.unlinkSync(target);
+  fs.symlinkSync(path.join(f.root, METHOD), target);
+  expect(() => app.sourceEdits.read(task.name, 1, "c001")).toThrow("outside");
+  expect(f.read(METHOD)).toBe(BODY);
+});
 it("recovers an interrupted write without applying the replacement twice", async () => {
   const edit = input("One.\nTwo.");
   await app.sourceEdits.save(task.name, edit); await app.publisher.join();

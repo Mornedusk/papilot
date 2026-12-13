@@ -287,14 +287,23 @@ try {
     redirectServer.close();
   }
   if (process.platform === 'win32') {
-    // A native resize can round differently from the renderer's CSS viewport
-    // at fractional DPI. Exercise the compact layout away from its boundary.
-    const minimumSize = await application.evaluate(({ BrowserWindow }) => {
-      const window = BrowserWindow.getAllWindows()[0], minimum = window.getMinimumSize();
-      window.setMinimumSize(880, minimum[1]);
-      window.setSize(880, 700);
-      return minimum;
+    // Verify the compact layout is reachable at the production minimum width
+    // (900px) on integral-DPI displays. At fractional DPI, native resizing can
+    // round the CSS viewport past 900px, so lower the minimum temporarily to
+    // exercise the compact layout away from the boundary.
+    const { minimumSize, integralScale } = await application.evaluate(({ BrowserWindow, screen }) => {
+      const window = BrowserWindow.getAllWindows()[0];
+      const minimumSize = window.getMinimumSize();
+      const integralScale = Number.isInteger(screen.getDisplayMatching(window.getBounds()).scaleFactor);
+      if (integralScale) {
+        window.setSize(900, 700);
+      } else {
+        window.setMinimumSize(880, minimumSize[1]);
+        window.setSize(880, 700);
+      }
+      return { minimumSize, integralScale };
     });
+    if (integralScale) await expect.poll(() => page.evaluate(() => innerWidth)).toBe(900);
     await page.waitForFunction(() => matchMedia('(max-width: 900px)').matches && !matchMedia('(max-width: 680px)').matches);
     await expect(page.locator('.sidebar')).toBeHidden();
     await expect.poll(async () => (await page.locator('.main').boundingBox()).x).toBe(0);
@@ -309,11 +318,11 @@ try {
     await page.getByRole('button', { name: /^(Show task list|显示任务列表)$/ }).click();
     await page.locator('.sidebar').getByRole('button', { name: /^(Manuscript|稿件)/ }).click();
     await expect(page.locator('.pdf-toolbar')).toBeVisible();
-    await application.evaluate(({ BrowserWindow }, minimumSize) => {
+    await application.evaluate(({ BrowserWindow }, { minimumSize, integralScale }) => {
       const window = BrowserWindow.getAllWindows()[0];
       window.setSize(1380, 900);
-      window.setMinimumSize(...minimumSize);
-    }, minimumSize);
+      if (!integralScale) window.setMinimumSize(...minimumSize);
+    }, { minimumSize, integralScale });
   }
   assert.ok(fs.existsSync(path.join(data, 'papilot.sqlite')), 'The bundled Node runtime can open SQLite');
   const rejected = await fetch(`${origin}/api/state`, { headers: { Origin: 'https://example.com' } });
