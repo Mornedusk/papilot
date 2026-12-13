@@ -4,7 +4,7 @@ When an agent finishes editing its isolated Git worktree, Papilot compiles the p
 
 ![Reviewing typeset before-and-after PDF diffs](../assets/readme-showcase/why-review.png)
 
-Papilot includes local generated figures and data that LaTeX references even if Git ignores them. A task comparison uses the same saved copy of those files for both PDFs.
+Papilot includes local generated figures and data referenced by literal paths within the configured source directory even if Git ignores them. A task comparison uses the same saved copy of those files for both PDFs.
 
 - **Decide one by one or in a batch**: changes render directly on the full PDF with a ChangeMap scrollbar, and each change card shows the typeset **Before** and **After** side by side (or stacked on narrow screens) with an expandable **LaTeX** source diff below it; multi-edit blocks expose numbered chips (`1`, `2`, …) so you can accept or reject individual edits. **Accept all** and **Reject all** in the review toolbar act only on *undecided* changes — existing decisions and comments stay untouched, and one **Undo** (`⌘Z` / `Ctrl+Z`) reverses the batch.
 - **Side-by-side whole-page comparison**: select the two-page button in the review toolbar on desktop windows (≥ 720 px) to view the old PDF on the left and the new PDF on the right, paired by content, with red/green highlights and a numbered change bar between the pages; click a bar (or change) to shade its lines on both pages and open its accept/reject/comment/LaTeX controls, and click again or press `Escape` to deselect. Papilot remembers your chosen layout while keeping page, contents, zoom and find controls synchronized.

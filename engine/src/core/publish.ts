@@ -980,12 +980,18 @@ export class Publisher {
             .filter(Boolean)
             .map((line) => line.split(" ") as [string, string]),
         );
+      const expectedInputRefs = new Set<string>();
       for (const round of rounds) {
         const ref = `${REFS}${task.name}/round-${round.number}`;
         if (refs.get(ref) !== round.after) await app.repo.updateRefAsync(ref, round.after);
         const inputRef = `${REFS}${task.name}/inputs-${round.number}`;
-        if (round.summary.buildInputs && refs.get(inputRef) !== round.summary.buildInputs) await app.repo.updateRefAsync(inputRef, round.summary.buildInputs);
+        if (round.summary.buildInputs) {
+          expectedInputRefs.add(inputRef);
+          if (refs.get(inputRef) !== round.summary.buildInputs) await app.repo.updateRefAsync(inputRef, round.summary.buildInputs);
+        }
       }
+      const orphanedInputs = [...refs.keys()].filter(ref => ref.startsWith(`${REFS}${task.name}/inputs-`) && !expectedInputRefs.has(ref));
+      if (orphanedInputs.length) await app.repo.runAsync(["update-ref", "--stdin"], { input: orphanedInputs.map(ref => `delete ${ref}\n`).join("") });
       const latest = app.review.latestRound(task.name);
       // An undo that inserts a round stopped before the insert: its accept
       // is undone, so the round with the change pending again follows now.

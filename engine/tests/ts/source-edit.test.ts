@@ -60,6 +60,15 @@ it("keeps frozen local build inputs when a source edit clears the last proposal"
   expect(round).toMatchObject({ number: proposal.number + 1, units: [], visuals: "ready" });
   expect(round.summary.buildInputs).toBeTruthy();
   expect(app.repo.blob(round.summary.buildInputs!, figure)?.toString()).toBe("generated figure bytes");
+
+  // Simulate a crash after creating an inputs ref before inserting the round row.
+  const orphanRef = `refs/papilot/${draft.name}/inputs-99`;
+  const keepRef = `refs/papilot/${draft.name}/inputs-${round.number}`;
+  app.repo.updateRef(orphanRef, round.summary.buildInputs!);
+  await app.publisher.recover();
+  const remainingRefs = app.repo.text(["for-each-ref", "--format=%(refname)", `refs/papilot/${draft.name}/`]).split("\n").filter(Boolean);
+  expect(remainingRefs).toContain(keepRef);
+  expect(remainingRefs).not.toContain(orphanRef);
 });
 it("can correct saved source after compilation fails, including inserted lines", async () => {
   vi.mocked(app.publisher.publish).mockRejectedValueOnce(new Error("Compilation failed"));

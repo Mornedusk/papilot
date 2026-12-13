@@ -4,8 +4,15 @@ import { type Project } from "./config.ts";
 import { type Repo } from "./git.ts";
 import { sourceInputKey, sourceInputs, structuralSource } from "./tex-source.ts";
 
+const pdflatexFigures = [".pdf", ".png", ".jpg", ".jpeg", ".mps", ".eps"];
+const xelatexFigures = [".pdf", ".eps", ".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff", ".gif"];
 const figures = [".pdf", ".png", ".jpg", ".jpeg", ".eps", ".svg", ".webp", ".tif", ".tiff", ".bmp", ".gif", ".mps"];
 const assetSuffixes = new Set([...figures, ".bib", ".csv", ".tsv", ".dat"]);
+const inferredFigures = (engine: Project["engine"]) => engine === "xelatex" ? xelatexFigures : pdflatexFigures;
+// Bound borrowed ignored inputs so accidental multi-hundred-MB datasets are not
+// hashed into .git/objects, while leaving ample headroom for figures and tables.
+const MAX_INPUT_BYTES = 64n * 1024n * 1024n;
+const MAX_TOTAL_INPUT_BYTES = 256n * 1024n * 1024n;
 const graphics = /\\(?:includegraphics|includepdf)\*?(?:\s*\[[^\]]*\])*\s*\{([^{}]+)\}/g;
 const graphicPaths = /\\graphicspath\s*\{((?:\s*\{[^{}]*\}\s*)+)\}/g;
 const bibPaths = /\\bibliography\s*\{([^{}]+)\}/g;
@@ -31,7 +38,7 @@ function remember<T>(cache: Map<string, Promise<T>>, key: string, create: () => 
 // Skip balanced prose arguments in the generic filename scan. Explicit
 // graphics inside captions are handled separately on the original source.
 function withoutProse(source: string) {
-  const commands = /\\(caption|footnote|texttt|path|url|href|bibliography)\*?(?:\s*\[[^\]]*\])?\s*(?=\{)/g;
+  const commands = /\\(caption|footnote|texttt|path|url|nolinkurl|href|bibliography|emph|textbf|textit|textsf|textrm|textsc|textsl|textnormal|textmd|textup|underline|label|ref|eqref|pageref|autoref|nameref|cref|Cref|vref|cite|citep|citet|citealp|citealt|citeauthor|citeyear|citeyearpar|autocite|textcite|parencite|footcite|fullcite|nocite)\*?(?:\s*\[[^\]]*\])*\s*(?=\{)/g;
   let result = "", start = 0;
   for (let match; (match = commands.exec(source));) {
     result += source.slice(start, match.index) + " ";
@@ -72,18 +79,25 @@ async function candidates(repo: Repo, rev: string, project: Project) {
     for (let dir = path.posix.dirname(file); dir !== "."; dir = path.posix.dirname(dir)) if (names.has(dir)) return false;
     return true;
   };
-  const sources = new Set(entries.filter(entry => /^100/.test(entry.mode) && /\.(tex|ltx|sty|cls)$/i.test(entry.file)).map(entry => entry.file));
-  const read = (file: string) => sources.has(file) ? "" : null;
-  const seen = new Set<string>(), seenAssets = new Map<string, string>(), extraDirs = new Set<string>();
+  const sourceFiles = entries.filter(entry => /^100/.test(entry.mode) && /\.(tex|ltx|sty|cls)$/i.test(entry.file)).map(entry => entry.file);
+  const sources = new Set(sourceFiles);
+  const sourceByKey = new Map<string, string>();
+  for (const file of sourceFiles) if (!sourceByKey.has(pathKey(file))) sourceByKey.set(pathKey(file), file);
+  const resolveSource = (file: string) => sources.has(file) ? file : sourceByKey.get(pathKey(file));
+  const read = (file: string) => resolveSource(file) ? "" : null;
+  const seen = new Set<string>(), seenAssets = new Set<string>(), extraDirs = new Set<string>();
   const pendingAssets: { name: string; dirs: readonly string[]; inferFigure?: boolean }[] = [];
   let queue: { file: string; importDirs: readonly string[] }[] = [{ file: main, importDirs: [] }];
   while (queue.length) {
-    const batch = queue.filter(({ file, importDirs }) => {
-      const key = sourceInputKey(file, importDirs);
-      if (!sources.has(file) || seen.has(key)) return false;
+    const batch: { file: string; importDirs: readonly string[] }[] = [];
+    for (const { file, importDirs } of queue) {
+      const resolved = resolveSource(file);
+      if (!resolved) continue;
+      const key = sourceInputKey(resolved, importDirs);
+      if (seen.has(key)) continue;
       seen.add(key);
-      return true;
-    });
+      batch.push({ file: resolved, importDirs });
+    }
     queue = [];
     if (!batch.length) break;
     const blobs = await repo.blobsAsync(rev, batch.map(input => input.file));
@@ -118,64 +132,122 @@ async function candidates(repo: Repo, rev: string, project: Project) {
       }
     }
   }
+  const inferred = inferredFigures(project.engine);
   for (const { name, dirs, inferFigure } of pendingAssets) {
-    const paths = [];
-    for (const dir of new Set([...dirs, ...extraDirs])) {
-      const base = localName(dir, name);
-      if (!base || (scope && !base.startsWith(scope + "/"))) continue;
-      if (inferFigure) paths.push(...figures.map(suffix => base + suffix));
-      else paths.push(base);
+    const searchDirs = [...new Set([...dirs, ...extraDirs])];
+    if (inferFigure) {
+      let tracked = false;
+      for (const dir of searchDirs) {
+        const base = localName(dir, name);
+        if (!base || (scope && !base.startsWith(scope + "/"))) continue;
+        // Stop once a tracked extension that graphicx can actually include is
+        // found; higher-precedence extensions before it may still be borrowed,
+        // and non-inferred formats such as tracked .svg never suppress .pdf.
+        for (const suffix of inferred) {
+          const file = base + suffix;
+          if (names.has(pathKey(file))) { tracked = true; break; }
+          if (canAdd(file)) seenAssets.add(file);
+        }
+        if (tracked) break;
+      }
+    } else {
+      for (const dir of searchDirs) {
+        const file = localName(dir, name);
+        if (!file || (scope && !file.startsWith(scope + "/"))) continue;
+        if (canAdd(file)) seenAssets.add(file);
+      }
     }
-    if (inferFigure && paths.some(file => names.has(pathKey(file)))) continue;
-    for (const file of paths) if (canAdd(file)) seenAssets.set(pathKey(file), file);
   }
-  return { paths: [...seenAssets.values()].sort(), pathKey };
+  return { paths: [...seenAssets], ignoreCase, pathKey };
 }
 
 const stampOf = (info: BigIntStats) => [info.dev, info.ino, info.size, info.mtimeNs, info.ctimeNs].join(":");
-const vanished = (error: unknown) => ["ENOENT", "ENOTDIR", "ELOOP", "ENAMETOOLONG", "EINVAL"].includes((error as NodeJS.ErrnoException).code ?? "");
+const unreadable = (error: unknown) =>
+  ["ENOENT", "ENOTDIR", "ELOOP", "ENAMETOOLONG", "EINVAL", "EACCES", "EPERM"].includes((error as NodeJS.ErrnoException).code ?? "");
 
-async function localInputs(repo: Repo, paths: string[]) {
+async function localInputs(repo: Repo, paths: string[], ignoreCase: boolean, canonical = false) {
   const root = await fs.promises.realpath(repo.root);
+  const checkedDirs = new Map<string, Promise<boolean>>();
+  const safeDir = (directory: string) => {
+    let pending = checkedDirs.get(directory);
+    if (!pending) {
+      pending = fs.promises.lstat(directory).then(
+        stat => stat.isDirectory() && !stat.isSymbolicLink(),
+        error => unreadable(error) ? false : Promise.reject(error),
+      );
+      checkedDirs.set(directory, pending);
+    }
+    return pending;
+  };
   const inspect = async (file: string) => {
+    const parts = file.split("/");
+    let current = root;
+    for (const part of parts.slice(0, -1)) {
+      current = path.join(current, part);
+      if (!(await safeDir(current))) return null;
+    }
     const target = path.resolve(root, file);
     try {
       const info = await fs.promises.lstat(target, { bigint: true });
+      if (!info.isFile() || info.size > MAX_INPUT_BYTES) return null;
+      const real = await fs.promises.realpath(target);
+      const relTarget = path.relative(root, target), relReal = path.relative(root, real);
+      if (!relReal || relReal === ".." || relReal.startsWith(".." + path.sep) || path.isAbsolute(relReal)) return null;
       // Do not follow even an in-tree link or Windows junction for extra files.
-      if (!info.isFile() || path.relative(target, await fs.promises.realpath(target)) !== "") return null;
-      return { file, target, stamp: stampOf(info) };
+      if (relReal !== relTarget && !(ignoreCase && relReal.toLowerCase() === relTarget.toLowerCase())) return null;
+      const realFile = relReal.split(path.sep).join("/");
+      return { file, realFile, target: real, stamp: stampOf(info), size: info.size };
     } catch (error) {
-      if (vanished(error)) return null;
+      if (unreadable(error)) return null;
       throw error;
     }
   };
-  const inputs = [];
+  const probed = [];
   for (let at = 0; at < paths.length; at += 8) {
     const batch = await Promise.all(paths.slice(at, at + 8).map(inspect));
-    for (const input of batch) if (input) inputs.push(input);
+    for (const input of batch) if (input) probed.push(input);
   }
-  if (!inputs.length) return [];
+  if (!probed.length) return [];
+  const pathKey = (file: string) => ignoreCase ? file.toLowerCase() : file;
+  const chosen = new Map<string, (typeof probed)[number]>();
+  for (const input of probed) {
+    const name = canonical ? input.realFile : input.file;
+    const key = pathKey(name);
+    const existing = chosen.get(key);
+    if (!existing || (input.file === input.realFile && existing.file !== existing.realFile)) {
+      chosen.set(key, { ...input, file: name });
+    }
+  }
+  const unique = [...chosen.values()].sort((a, b) => a.file < b.file ? -1 : a.file > b.file ? 1 : 0);
   // A file tracked in the author checkout but absent from this revision must
   // stay absent. Only borrow inputs that Git deliberately ignored.
-  const ignored = await repo.ignoredFiles(inputs.map(input => input.file));
-  return inputs.filter(input => ignored.has(input.file));
+  const ignored = await repo.ignoredFiles([...new Set(unique.map(input => input.realFile))]);
+  const kept = [];
+  let total = 0n;
+  for (const input of unique) {
+    if (!ignored.has(input.realFile)) continue;
+    if (total + input.size > MAX_TOTAL_INPUT_BYTES) continue;
+    total += input.size;
+    kept.push(input);
+  }
+  return kept;
 }
 
-async function assetObjects(repo: Repo, paths: string[]) {
-  const inputs = await localInputs(repo, paths), entries: [string, string][] = [];
+async function assetObjects(repo: Repo, paths: string[], ignoreCase: boolean, canonical = false) {
+  const inputs = await localInputs(repo, paths, ignoreCase, canonical), entries: [string, string][] = [];
   for (let at = 0; at < inputs.length; at += 8) {
     await Promise.all(inputs.slice(at, at + 8).map(async ({ file, target, stamp }) => {
       const key = JSON.stringify([repo.root, target, stamp]);
       const oid = await remember(blobs, key, async () => {
         const safeOpen = process.platform === "win32" ? 0 : fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK;
         const handle = await fs.promises.open(target, fs.constants.O_RDONLY | safeOpen).catch(error => {
-          if (vanished(error)) return null;
+          if (unreadable(error)) return null;
           throw error;
         });
         if (!handle) return null;
         try {
           const info = await handle.stat({ bigint: true });
-          if (!info.isFile() || stampOf(info) !== stamp) return null;
+          if (!info.isFile() || info.size > MAX_INPUT_BYTES || stampOf(info) !== stamp) return null;
           const oid = await repo.hashBuildInput(handle.fd);
           return stampOf(await handle.stat({ bigint: true })) === stamp ? oid : null;
         } finally { await handle.close(); }
@@ -189,7 +261,7 @@ async function assetObjects(repo: Repo, paths: string[]) {
 
 const stableRevision = (repo: Repo, revision: string) => /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(revision) ? Promise.resolve(revision) : repo.treeIdAsync(revision);
 const pathsOf = (project: Project, repo: Repo, rev: string) => remember(references,
-  JSON.stringify([repo.root, rev, project.main, project.source_dir]), () => candidates(repo, rev, project));
+  JSON.stringify([repo.root, rev, project.main, project.source_dir, project.engine]), () => candidates(repo, rev, project));
 
 async function compose(repo: Repo, parent: string | null, objects: Record<string, string>, reload?: () => Promise<Record<string, string>>) {
   if (!Object.keys(objects).length) return parent ?? undefined;
@@ -221,30 +293,31 @@ async function compose(repo: Repo, parent: string | null, objects: Record<string
 export async function freezeBuildInputs(project: Project, repo: Repo, revisions: string[]) {
   if (project.format !== "latex") return undefined;
   const lists = await Promise.all([...new Set(revisions)].map(async rev => pathsOf(project, repo, await stableRevision(repo, rev))));
-  const unique = new Map<string, string>();
-  for (const { paths, pathKey } of lists) for (const file of paths) {
-    if (!unique.has(pathKey(file))) unique.set(pathKey(file), file);
-  }
-  const paths = [...unique.values()];
+  const ignoreCase = lists.some(list => list.ignoreCase);
+  const paths = [...new Set(lists.flatMap(list => list.paths))];
   if (!paths.length) return undefined;
-  const assets = await assetObjects(repo, paths);
-  return compose(repo, null, assets, () => assetObjects(repo, paths));
+  const assets = await assetObjects(repo, paths, ignoreCase, true);
+  return compose(repo, null, assets, () => assetObjects(repo, paths, ignoreCase, true));
 }
 
 /** Add only literal dependencies to a compiler-only revision, without moving
  *  the author's index or branches. New builds rehash only changed assets. */
 export async function buildInputTree(project: Project, repo: Repo, revision: string, frozen?: string) {
   if (project.format !== "latex") return revision;
-  const rev = await stableRevision(repo, revision), { paths, pathKey } = await pathsOf(project, repo, rev);
+  const rev = await stableRevision(repo, revision), { paths, ignoreCase, pathKey } = await pathsOf(project, repo, rev);
   if (!paths.length) return rev;
   let assets: Record<string, string>;
   if (frozen) {
     const frozenEntries = await repo.entriesAsync(frozen, project.source_dir);
-    const byName = new Map(frozenEntries.map(entry => [pathKey(entry.file), entry.oid]));
-    assets = Object.fromEntries(paths.flatMap(file => {
-      const oid = byName.get(pathKey(file));
-      return oid ? [[file, oid]] : [];
-    }));
-  } else assets = await assetObjects(repo, paths);
-  return await compose(repo, rev, assets, frozen ? undefined : () => assetObjects(repo, paths)) ?? rev;
+    const byName = new Map(frozenEntries.map(entry => [pathKey(entry.file), entry]));
+    const selected = new Map<string, [string, string]>();
+    for (const file of paths) {
+      const key = pathKey(file), entry = byName.get(key);
+      if (!entry) continue;
+      const existing = selected.get(key);
+      if (!existing || (file === entry.file && existing[0] !== entry.file)) selected.set(key, [file, entry.oid]);
+    }
+    assets = Object.fromEntries([...selected.values()].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0));
+  } else assets = await assetObjects(repo, paths, ignoreCase);
+  return await compose(repo, rev, assets, frozen ? undefined : () => assetObjects(repo, paths, ignoreCase)) ?? rev;
 }

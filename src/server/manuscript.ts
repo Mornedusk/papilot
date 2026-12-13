@@ -968,7 +968,7 @@ export class Manuscripts extends EventEmitter {
       }).catch(() => undefined)
       : Promise.resolve();
     stopped.stopping = Promise.all([
-      this.snapshot(root).then(tree => { stopped.tree = tree; }, () => undefined),
+      this.buildSnapshot(root, this.sessions.get(projectId)?.document).then(tree => { stopped.tree = tree; }, () => undefined),
       reconcileSourceTree,
     ]).then(() => undefined)
       .finally(() => { delete stopped.stopping; });
@@ -1017,14 +1017,16 @@ export class Manuscripts extends EventEmitter {
     // unless both need the same.
     const replace = () => { for (const prediction of prior) prediction.controller.abort(); };
     try {
-      const { Builder, Repo, loadProject } = await engine(), repo = new Repo(root);
-      const tree = await this.snapshot(root), predicted = await repo.treeWithAsync(tree, files);
-      if (predicted === tree || signal.aborted) return replace();
-      pending.tree = predicted;
+      const { Builder, Repo, loadProject, buildInputTree } = await engine(), repo = new Repo(root);
+      const tree = await this.snapshot(root), rawPredicted = await repo.treeWithAsync(tree, files);
+      if (rawPredicted === tree || signal.aborted) return replace();
       const project = loadProject(root, undefined, this.sessions.get(projectId)?.document);
+      const predicted = await buildInputTree(project, repo, rawPredicted);
+      if (signal.aborted) return replace();
+      pending.tree = predicted;
       pending.sourceTree = project.source_dir ? await repo.treeIdAsync(predicted, project.source_dir) : predicted;
       if (signal.aborted) return replace();
-      await new Builder(project, repo, true).build(predicted, ['full'], null, {
+      await new Builder(project, repo).build(predicted, ['full'], null, {
         priority: 'background', signal, onKey: key => { pending.engineKey = key; replace(); },
       });
     } catch {

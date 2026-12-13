@@ -1094,11 +1094,22 @@ export class Builder {
     // wrote, not one left over that latexmk stopped before replacing.
     const reused = !pastErrors && base !== null && JSON.stringify(base.targets) === JSON.stringify(targets)
       && (!dated || (start !== "author" && start?.date === date.SOURCE_DATE_EPOCH));
+    const outRel = relativeInside(source, out)?.split(path.sep).join("/") ?? "";
+    const existsInOut = (target: string) => fs.promises.lstat(target).then(() => true, () => false);
     if (base) {
       const previous = path.dirname(base.pdf);
+      const baseInputs = new Set(outRel ? (await this.repo.entriesAsync(base.tree, outRel)).map(entry => path.posix.relative(outRel, entry.file)) : []);
       await Promise.all((await filesIn(previous))
         .filter((file) => !/\.fls$/i.test(file) && (reused || !OUTPUT.test(file)))
-        .map((file) => clone(file, path.join(out, path.relative(previous, file)))));
+        .map(async (file) => {
+          const relative = path.relative(previous, file);
+          // Snapshot inputs under build/ come from the exported revision, never
+          // from an earlier build's output directory.
+          if (baseInputs.has(relative.split(path.sep).join("/"))) return;
+          const target = path.join(out, relative);
+          if (await existsInOut(target)) return;
+          await clone(file, target);
+        }));
       // latexmk names files below this folder relative to it; one it named
       // absolutely must be checked here, not in the build this continues.
       await relocate(path.join(out, job + ".fdb_latexmk"), path.dirname(base.root), folder);
@@ -1114,8 +1125,9 @@ export class Builder {
           }),
         ].map(async (name) => {
           try {
-            if ((await fs.promises.stat(path.join(own, name))).isDirectory()) await fs.promises.cp(path.join(own, name), path.join(out, name), { recursive: true });
-            else await clone(path.join(own, name), path.join(out, name));
+            const target = path.join(out, name);
+            if ((await fs.promises.stat(path.join(own, name))).isDirectory()) await fs.promises.cp(path.join(own, name), target, { recursive: true, force: false });
+            else if (!(await existsInOut(target))) await clone(path.join(own, name), target);
           } catch {
             /* A missing file is regenerated. */
           }
