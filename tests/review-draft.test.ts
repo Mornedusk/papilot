@@ -90,12 +90,12 @@ test('Comment reopens one overall comment per change while quotations stay indep
 });
 test('scoped comments preserve their exact units and never merge with the surrounding change', () => {
   const saved = storage(), draft = new ReviewDraft('task', saved);
-  const selected = reviewCommentMark(mark, { round: 1, stop: 0, changes: ['c001'], scope: { where: 'After · main.tex:10', quote: 'efficient' } }, 'efficient and robust with five datasets');
+  const selected = reviewCommentMark(mark, { round: 1, stop: 0, changes: ['c001'], scope: { where: 'After · main.tex:10', quote: 'efficient' }, whole: { where: 'After · main.tex:10', quote: 'efficient and robust with five datasets' } });
   const id = draft.add(selected)!;
   draft.edit(id, 'Keep this concise.');
   assert.equal(draft.add(selected), id);
   draft.add({ ...selected, changes: ['c002'], quote: 'robust' });
-  draft.add(reviewCommentMark(mark, { round: 1, stop: 0 }, 'efficient and robust with five datasets'));
+  draft.add(reviewCommentMark(mark, { round: 1, stop: 0, whole: { where: 'After · main.tex:10', quote: 'efficient and robust with five datasets' } }));
   const reopened = new ReviewDraft('task', saved), notes = reopened.getSnapshot().notes;
   assert.equal(notes.length, 3);
   assert.deepEqual(notes[0].changes, ['c001']);
@@ -191,4 +191,14 @@ test('review marks work on HTTP tailnet addresses without crypto.randomUUID', ()
     if (descriptor) Object.defineProperty(crypto, 'randomUUID', descriptor);
     else Reflect.deleteProperty(crypto, 'randomUUID');
   }
+});
+
+test('a whole-change comment quotes the same words with or without a change card', () => {
+  const detail = { round: 2, stop: 3, changes: ['c004'], whole: { where: 'After · main.tex:40', quote: 'bottom-likeness' } };
+  const carded = reviewCommentMark({ ...mark, quote: 'scraped card text' }, detail), bare = reviewCommentMark(null, detail);
+  assert.equal(carded.quote, 'bottom-likeness');
+  assert.equal(carded.where, mark.where);
+  assert.deepEqual({ where: bare.where, quote: bare.quote, whole: bare.whole, stop: bare.stop, round: bare.round },
+    { where: 'Round 2 · Change 4 · After · main.tex:40', quote: 'bottom-likeness', whole: true, stop: 3, round: 2 });
+  assert.equal(reviewCommentMark(null, { ...detail, whole: { where: '', quote: '' } }).where, 'Round 2 · Change 4');
 });

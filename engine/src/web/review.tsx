@@ -62,6 +62,7 @@ import {
   shortLocation,
   nextPending,
   commentScope,
+  stripQuote,
   pendingUnits,
   progress,
   mixedKey,
@@ -911,9 +912,19 @@ export function ReviewApp({
     )
       return;
     const scoped = focused !== undefined || changes.length !== stops[current]?.units.length;
+    const found = (ids: string[]) => ids.map(id => units.get(id)!).filter(Boolean);
+    // The whole change's place and words, the same in every view: the words
+    // its crops print as shown (revised, or removed for a deletion), else its
+    // source. Unless every unit is known, the host names the change by number.
+    const ids = stops[current]?.units ?? changes, all = found(ids), revised = all.filter(unit => unit.new_text),
+      source = all.length > 0 && all.length === ids.length ? commentScope(revised.length ? revised : all) : undefined,
+      shown = placed[current] && compareChange(placed[current]).block,
+      deletes = all.length > 0 && !revised.length,
+      printed = shown ? stripQuote(deletes || !shown.after.length ? shown.before : shown.after, source?.quote) : "";
     const event = new CustomEvent('papilot:review:comment', { cancelable: true, detail: {
       round: detail?.round, stop: current, changes,
-      ...(scoped ? { scope: commentScope(changes.map(id => units.get(id)!).filter(Boolean)) } : {}),
+      whole: { where: source?.where ?? "", quote: printed || source?.quote || "" },
+      ...(scoped ? { scope: commentScope(found(changes)) } : {}),
     } });
     if (!window.dispatchEvent(event)) return;
     const key = `papilot:review:${task}:draft:${detail?.round}:${changes.join(",")}`;
