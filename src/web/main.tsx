@@ -1719,8 +1719,8 @@ function App() {
         snapshotRef.current = next; snapshotText.current = ''; setState(next);
       }
       setAddedTask(null);
-      // Its chat opens beside New task, to follow the answer.
-      if (!mobile) panels.reveal(chatTab(created.id));
+      // Its chat opens beside New task in the preview slot, to follow the answer.
+      if (!mobile) panels.reveal(chatTab(created.id), { preview: true, visible: tabOpen });
       if (source?.width) setFlyingTask({ id: created.id, title: created.title, source });
       else setAddedTask({ id: created.id, title: created.title });
       ++manuscriptRequest.current;
@@ -2396,25 +2396,26 @@ function App() {
     if (!task && manuscriptOpen && manuscriptNavigationGuard.current) { manuscriptNavigationGuard.current.show(note); return; }
     setSelected(''); setPage('manuscript'); setManuscriptView('pdf'); setReturnedPlace(note.id); setActiveNote(note.id);
   }
-  // Opening a task brings its chat forward among the panels, as the chat came
-  // beside the review before, in a tab of its own; panels the author hid
+  // Opening a task brings its chat forward in the preview slot, replacing any
+  // previous preview rather than piling up tabs; interacting with or keeping
+  // the tab promotes it so later tasks open beside it. Panels the author hid
   // stay hidden.
   // Back on the manuscript from a task, its chat stays open, and New task
   // comes forward over it (newTaskOverChat).
   const leftTask = useRef<string | undefined>(undefined);
   useEffect(() => {
     const chat = task && task.mode !== 'citations' ? chatTab(task.id) : null;
-    if (chat) panels.reveal(chat, { show: false });
+    if (chat) panels.reveal(chat, { show: false, preview: true, visible: tabOpen });
     else if (!task && leftTask.current) newTaskOverChat();
     // A group filling the window keeps doing so only while it holds the open
     // task's chat; the manuscript, or another task's review, comes back.
-    if (panels.filled && (!chat || groupOf(openTab(panels.layout, chat), chat)?.id !== panels.filled)) panels.setFilled(null);
+    if (panels.filled && (!chat || groupOf(openTab(panels.layout, chat, { preview: true, visible: tabOpen }), chat)?.id !== panels.filled)) panels.setFilled(null);
     leftTask.current = task?.id;
   }, [task?.id]);
   // A phone's Chat view shows the open task's chat, even one closed in a
   // wider window, which has no tab strip to bring it back from.
   const chatClosed = mobile && Boolean(task && task.mode !== 'citations' && !chatGroup);
-  useEffect(() => { if (chatClosed && task) panels.reveal(chatTab(task.id), { show: false }); }, [chatClosed]);
+  useEffect(() => { if (chatClosed && task) panels.reveal(chatTab(task.id), { show: false, preview: true, visible: tabOpen }); }, [chatClosed]);
   // The chats of tasks that are gone close.
   useEffect(() => { if (state) panels.retain(tab => { const id = chatTask(tab); return id === null || state.tasks.some(item => item.id === id); }); }, [state?.tasks]);
   const requestsByTask = useMemo(() => {
@@ -2430,7 +2431,7 @@ function App() {
   function showChat(fill = false) {
     if (!task) return;
     if (mobile) { setMobileTab('conversation'); return; }
-    panels.reveal(chatTab(task.id), { fill });
+    panels.reveal(chatTab(task.id), { fill, preview: true, visible: tabOpen });
   }
   // The review comes back from behind a chat filling the window.
   function showReview() {
@@ -2703,7 +2704,7 @@ function App() {
   // another's reads its own conversation (ChatItems).
   const chatActivity = (item: Task, history: ChatTimeline, primary: boolean) => {
     const alone = primary && chatOnly;
-    return <Activity key={item.id} primary={primary} runtimes={runtimes} manualSettingsVersion={manualSettingsVersion} relatedTasks={state?.tasks.filter(other => other.id === item.restart?.taskId || other.restart?.taskId === item.id) || []} onOpenTask={openTask}
+    return <Activity key={item.id} primary={primary} runtimes={runtimes} manualSettingsVersion={manualSettingsVersion} relatedTasks={state?.tasks.filter(other => other.id === item.restart?.taskId || other.restart?.taskId === item.id) || []} onOpenTask={openTask} onInteract={() => panels.keep(chatTab(item.id))}
       onRevealQuote={primary ? showReview : () => openTask(item.id)} task={item} runtime={runtimes[item.agent || 'codex']} reconnecting={pendingActions.has('/reconnect')} onReconnect={() => void action('/reconnect')}
       connection={<AgentConnectionNotice name={agentName(item)} runtime={runtimes[item.agent || 'codex']} reconnecting={pendingActions.has('/reconnect')} onReconnect={() => void action('/reconnect')}/>}
       composer={composerFor(item.id)} answerDrafts={answerDrafts.current} items={history.items} loading={history.loading} loadError={history.error} retry={history.retry}
@@ -2715,7 +2716,7 @@ function App() {
   const chatContent = (item: Task) => item.id === task?.id
     ? chatActivity(item, { items: timeline.taskId === item.id ? timeline.items : timelineCache.current.get(item.id) || [], loading: timeline.taskId === item.id ? itemsLoading : !timelineCache.current.has(item.id), error: timelineError.taskId === item.id ? timelineError.message : '', retry: () => void refreshTimeline(item.id) }, true)
     : <ChatItems key={item.id} taskId={item.id} version={`${item.updatedAt}:${item.status}`} working={ACTIVE.includes(item.status)} cache={timelineCache.current} revisions={timelineRevisions.current}>
-      {history => <NoteResultsProvider task={item} items={history.items} {...noteResultRequests} openReview={() => openTask(item.id)} openChat={() => panels.reveal(chatTab(item.id))}>{chatActivity(item, history, false)}</NoteResultsProvider>}
+      {history => <NoteResultsProvider task={item} items={history.items} {...noteResultRequests} openReview={() => openTask(item.id)} openChat={() => panels.reveal(chatTab(item.id), { preview: true, visible: tabOpen })}>{chatActivity(item, history, false)}</NoteResultsProvider>}
     </ChatItems>;
   // The paper's tabs: New task, its source editor, the open task's, and the
   // chats opened beside them.

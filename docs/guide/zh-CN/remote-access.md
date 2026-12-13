@@ -1,3 +1,35 @@
+## 在无头（Headless）Linux 服务器上运行 Papilot Connect
+
+如果你希望在没有桌面环境和本地浏览器的 Linux 工作站、GPU 节点或云服务器上运行 Papilot，并通过笔记本或手机远程操作：
+
+1. 在服务器上安装 Papilot（需 Node.js 22.22+、Git 与 TeX Live，执行 `npm install -g papilot`）。
+2. 在 SSH 终端中通过设备授权码（Device Flow）登录并绑定这台服务器：
+
+```sh
+papilot connect login --label lab-gpu-1
+```
+
+在你的笔记本或手机浏览器中打开终端输出的链接完成授权。Papilot 会将启用配置持久化到 `~/.papilot/connect/config.json`，自动下载并校验固定版本的 `cloudflared`，并将服务器绑定到你的 Papilot Connect 账号。
+
+3. 前台以 headless 模式运行，或安装为后台常驻服务（Linux 支持 `systemd --user`，macOS 支持 `launchd`）：
+
+```sh
+# 前台运行
+papilot --headless
+
+# 后台常驻服务
+papilot service install
+sudo loginctl enable-linger "$USER"   # Linux：允许退出 SSH 后保持运行并开机自启
+```
+
+常用运维命令：
+
+- `papilot connect status`（支持 `--json`）、`papilot connect link`、`papilot connect unlink`、`papilot connect logout`
+- `papilot service status`、`papilot service restart`、`papilot service logs`、`papilot service stop`
+- `papilot doctor` 可同时检查已安装的 `systemd --user` / `launchd` 服务环境变量与数据目录。
+
+服务启动后，在笔记本、台式机或手机的 Papilot 左侧设备切换器中即可直接切换到这台无头服务器（或直接访问其远程隧道 URL）。在 headless 模式（`--headless` / `PAPILOT_HEADLESS=1`，无 `DISPLAY` / `WAYLAND_DISPLAY` 的 Linux 主机自动启用）下，目录选择会自动使用内置网页目录浏览器，不会调用系统桌面弹窗。
+
 ## 手机与平板远程访问的工作原理
 
 Papilot 服务端在你的主机电脑（Mac、Windows 或 Linux）上**仅绑定本地回环地址 `127.0.0.1`**。你的 `.tex` 源文件、Git 工作树、TeX 发行版与智能体登录状态全部留在主机上；手机或平板只需通过私有的 **Tailscale** 连接（或 SSH 隧道），用 Safari 或 Chrome 打开同一个工作区。
@@ -13,7 +45,7 @@ Papilot 服务端在你的主机电脑（Mac、Windows 或 Linux）上**仅绑�
 ```sh
 export PAPILOT_PUBLIC_ORIGIN=https://your-host.your-tailnet.ts.net:8443
 export PAPILOT_TAILSCALE_LOGIN=you@example.com
-papilot service install   # macOS 注册后台常驻服务（其他系统可带着这两个变量启动 papilot）
+papilot service install   # macOS / Linux 注册后台常驻服务（其他系统可带着这两个变量启动 papilot）
 tailscale serve --bg --https=8443 http://127.0.0.1:7274
 ```
 

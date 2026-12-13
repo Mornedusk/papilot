@@ -298,6 +298,7 @@
   "Close comment": "關閉留言",
   "Close note": "關閉註解",
   "Close notes": "關閉註解",
+  "Close other tabs": "關閉其他分頁",
   "Close preview": "關閉預覽",
   "Close search": "關閉搜尋",
   "Close suggestion": "關閉建議",
@@ -774,6 +775,7 @@
   "Keep latest wording and commit": "保留最新措辭並提交",
   "Keep on manuscript": "保留於論文原稿",
   "Keep on the pen": "固定在筆上",
+  "Keep open": "保持開啟",
   "Keep the latest wording in overlapping passages and save the other accepted changes.": "在重疊段落中保留最新措辭，並儲存其他已接受的變更。",
   "Keep this document’s": "保留此文件版本",
   "Kept": "已保留",
@@ -1189,6 +1191,7 @@
   "Press a key…": "請按任意鍵…",
   "Preview": "預覽",
   "Preview unavailable": "無法預覽",
+  "Preview — double-click to keep open": "預覽 — 雙擊保持開啟",
   "Previous anchor": "上一個錨點",
   "Previous change": "上一處變更",
   "Previous difference": "上一處差異",
@@ -1632,6 +1635,7 @@
   "Syncing…": "正在同步…",
   "System": "系統",
   "System prompt": "系統提示詞",
+  "Tab actions for {label}": "{label} 的分頁操作",
   "Table": "表格",
   "Tables, figures, spacing, macros, formatting, and visual layout": "表格、圖表、間距、巨集、格式與視覺版面配置",
   "Tag": "標籤",
@@ -1692,6 +1696,7 @@
   "The review could not be loaded.": "無法載入審閱。",
   "The review is taking longer than expected.": "審閱花費的時間比預期長。",
   "The server returned an invalid response. Please try again.": "伺服器回傳了無效的回應，請再試一次。",
+  "The signed-in Papilot Connect account changed. Refresh and try again.": "已登入的 Papilot Connect 帳號已變更。請重新整理後再試。",
   "The skill must contain instructions.": "技能必須包含指示內容。",
   "The staged macOS application could not be verified.": "無法驗證已暫存的 macOS 應用程式。",
   "The task needs conflict resolution before it can be applied. See the conversation.": "此任務需要先解決衝突才能套用。請查看對話。",
@@ -2181,6 +2186,5 @@
   "{words} words · {chars} chars": "{words} 字詞 · {chars} 字元",
   "§{number} {title}": "§{number} {title}",
   "−{n} line": "−{n} 行",
-  "−{n} lines": "−{n} 行",
-  "The signed-in Papilot Connect account changed. Refresh and try again.": "已登入的 Papilot Connect 帳號已變更。請重新整理後再試。"
+  "−{n} lines": "−{n} 行"
 }

@@ -45,8 +45,14 @@ test('a commit message stops the MCP servers Codex runs for its helper turn and 
   fs.writeFileSync(path.join(paper, 'main.tex'), 'Original opening.\n');
   git('add', '.'); git('commit', '-qm', 'Draft the introduction');
   fs.writeFileSync(path.join(paper, 'main.tex'), 'Tighter opening.\n');
+  const started = () => fs.existsSync(log) ? fs.readFileSync(log, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line) as { pid: number; cwd: string }) : [];
   const model = createServer(async (req, res) => {
     for await (const _chunk of req) { /* The canned reply ignores the request. */ }
+    // Keep the helper turn open until its MCP process has actually started.
+    // Otherwise the canned reply can complete before a busy host schedules it.
+    try { await eventually(() => res.destroyed || started().length > 0, 'The fixture MCP server did not start.'); }
+    catch (failure) { res.writeHead(500).end(String(failure)); return; }
+    if (res.destroyed) return;
     res.writeHead(200, { 'Content-Type': 'text/event-stream' });
     const text = 'Tighten the opening sentence';
     const message = { id: 'msg_fixture', type: 'message', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text, annotations: [] }] };
@@ -66,7 +72,6 @@ test('a commit message stops the MCP servers Codex runs for its helper turn and 
     `mcp_servers.holder.command=${JSON.stringify(process.execPath)}`, `mcp_servers.holder.args=${JSON.stringify([server, log])}`];
   const codex = new Codex(CODEX, ['app-server', '--listen', 'stdio://', ...settings.flatMap(setting => ['-c', setting])], { PATH: process.env.PATH, HOME: home, CODEX_HOME: home, TMPDIR: os.tmpdir() });
   const store = new Store(':memory:'), workspace = new Workspace(store, codex);
-  const started = () => fs.existsSync(log) ? fs.readFileSync(log, 'utf8').trim().split('\n').map(line => JSON.parse(line) as { pid: number; cwd: string }) : [];
   try {
     await codex.start();
     Object.assign(workspace.runtimes.codex, { connected: true, authenticated: true, models: [{ id: 'fixture', name: 'Fixture', isDefault: true, efforts: [], defaultEffort: null }] });

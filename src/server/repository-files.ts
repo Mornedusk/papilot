@@ -52,6 +52,7 @@ const SKIP_FOLDERS = new Set(['.git', 'node_modules', '.papilot', '__pycache__',
 // like `.git.` or `.git ` must reach safeProjectPath and be rejected.
 const SKIP_UPLOAD = (part: string) => ['.git', '__macosx', '.ds_store'].includes(part.toLowerCase()) || part.startsWith('._');
 const isGitSegment = (part: string) => part.replace(/[. ]+$/, '').toLowerCase() === '.git';
+const isOutside = (rel: string) => rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel);
 
 // Resolves the nearest existing ancestor's real path so symlinks, junctions
 // and Windows 8.3 short names cannot escape root or alias `.git`.
@@ -69,11 +70,10 @@ export function safeProjectPath(
   root: string,
   value: unknown,
   {
-    allowSymlink = false,
     leafEntry = false,
     windows = process.platform === 'win32',
     normalizeBackslash = windows,
-  }: { allowSymlink?: boolean; leafEntry?: boolean; windows?: boolean; normalizeBackslash?: boolean } = {},
+  }: { leafEntry?: boolean; windows?: boolean; normalizeBackslash?: boolean } = {},
 ): { abs: string; rel: string } {
   if (typeof value !== 'string') throw new Error('Enter a valid file path.');
   const raw = normalizeBackslash ? value.replace(/\\/g, '/') : value;
@@ -86,7 +86,7 @@ export function safeProjectPath(
   const realRoot = realPath(root);
   const lexical = path.resolve(realRoot, ...parts);
   const lexicalRel = path.relative(realRoot, lexical);
-  if (!lexicalRel || lexicalRel.startsWith('..') || path.isAbsolute(lexicalRel)) throw new Error('Path must stay inside the paper folder.');
+  if (!lexicalRel || isOutside(lexicalRel)) throw new Error('Path must stay inside the paper folder.');
   // When renaming/deleting a symlink entry itself, its parent directory must stay
   // inside the repo while the symlink leaf may point elsewhere. Non-symlink leaves
   // (e.g. Windows 8.3 short names like GIT~1) must still resolve to their real path.
@@ -97,11 +97,11 @@ export function safeProjectPath(
   const checkParentOnly = leafEntry && Boolean(leafStat?.isSymbolicLink());
   const checked = checkParentOnly ? realAncestor(path.dirname(lexical)) : realAncestor(lexical);
   const rel = path.relative(realRoot, checked);
-  const outside = checkParentOnly ? (rel.startsWith('..') || path.isAbsolute(rel)) : (!rel || rel.startsWith('..') || path.isAbsolute(rel));
-  if (!allowSymlink && outside) {
+  const outside = checkParentOnly ? isOutside(rel) : (!rel || isOutside(rel));
+  if (outside) {
     throw new Error('Path must stay inside the paper folder.');
   }
-  if (!outside && rel && rel.split(path.sep).some(isGitSegment)) {
+  if (rel && rel.split(path.sep).some(isGitSegment)) {
     throw new Error('Files inside .git cannot be changed here.');
   }
   return { abs: lexical, rel: parts.join('/') };
@@ -268,20 +268,29 @@ export async function deleteRepositoryEntry(root: string, target: unknown): Prom
 
 /** Resolves a repository file for raw preview or download. */
 export function readRepositoryRawFile(root: string, file: unknown): { abs: string; rel: string; name: string; mime: string; inline: boolean } {
-  const { abs, rel } = safeProjectPath(root, file, { allowSymlink: true });
-  let stat: fs.Stats;
-  try { stat = fs.statSync(abs); }
-  catch { throw Object.assign(new Error('This file no longer exists.'), { statusCode: 404 }); }
+  const { abs, rel } = safeProjectPath(root, file);
+  let resolved: string, stat: fs.Stats;
+  try {
+    resolved = realPath(abs);
+    stat = fs.statSync(resolved);
+  } catch { throw Object.assign(new Error('This file no longer exists.'), { statusCode: 404 }); }
+  const realRoot = realPath(root), resolvedRel = path.relative(realRoot, resolved);
+  if (!resolvedRel || isOutside(resolvedRel)) {
+    throw new Error('Path must stay inside the paper folder.');
+  }
+  if (resolvedRel.split(path.sep).some(isGitSegment)) {
+    throw new Error('Files inside .git cannot be changed here.');
+  }
   if (!stat.isFile()) throw new Error('Choose a file.');
   const head = Buffer.alloc(16);
-  const fd = fs.openSync(abs, 'r');
+  const fd = fs.openSync(resolved, 'r');
   try { fs.readSync(fd, head, 0, head.length, 0); } finally { fs.closeSync(fd); }
   const image = imageType(head);
   const pdf = head.subarray(0, 5).toString('ascii') === '%PDF-';
   const ext = path.extname(rel).toLowerCase();
   const mime = image || (pdf ? 'application/pdf' : ext === '.svg' ? 'image/svg+xml' : 'application/octet-stream');
   const inline = Boolean(image || pdf);
-  return { abs, rel, name: path.posix.basename(rel), mime, inline };
+  return { abs: resolved, rel, name: path.posix.basename(rel), mime, inline };
 }
 
 /** Opens the repository folder (or selects a file inside it) in the local file manager. */

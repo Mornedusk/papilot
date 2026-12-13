@@ -11,6 +11,9 @@ import { Memory } from '../src/server/memory.ts';
 import { SkillLibrary } from '../src/server/skill-library.ts';
 import {
   clerkFrontendApiFromPublishableKey,
+  DEFAULT_PROD_CLERK_PUBLISHABLE_KEY,
+  DEFAULT_PROD_OAUTH_CLIENT_ID,
+  DEFAULT_PROD_RELAY_URL,
   DEFAULT_STAGING_RELAY_URL,
   parseDotEnv,
   readConnectPublicConfig,
@@ -106,7 +109,14 @@ test('Connect config parses .env precedence and decodes Clerk publishable keys',
       url: 'https://usable-toucan-1252.clerk.accounts.dev',
     });
 
-    assert.equal(readConnectPublicConfig({}).enabled, false);
+    const prodDefaults = readConnectPublicConfig({});
+    assert.equal(prodDefaults.enabled, true);
+    assert.equal(prodDefaults.clerkPublishableKey, DEFAULT_PROD_CLERK_PUBLISHABLE_KEY);
+    assert.equal(prodDefaults.relayUrl, DEFAULT_PROD_RELAY_URL);
+    assert.equal(prodDefaults.clerkOAuthClientId, DEFAULT_PROD_OAUTH_CLIENT_ID);
+    assert.equal(readConnectPublicConfig({ PAPILOT_CONNECT_DISABLED: '1' }).enabled, false);
+    assert.equal(readConnectPublicConfig({ PAPILOT_CONNECT_ENABLED: '0' }).enabled, false);
+    assert.equal(readConnectPublicConfig({ PAPILOT_CLERK_PUBLISHABLE_KEY: 'invalid-key' }).enabled, false);
     const defaultEnabled = readConnectPublicConfig({ PAPILOT_CLERK_PUBLISHABLE_KEY: pk });
     assert.equal(defaultEnabled.enabled, true);
     assert.equal(defaultEnabled.relayUrl, DEFAULT_STAGING_RELAY_URL);
@@ -2530,6 +2540,7 @@ test('Astra Pass 1 regressions: boot port reconciliation, replay capacity fail-c
   // 2. startOnBoot() skips when Connect is disabled, reconciles port BEFORE starting cloudflared,
   // and keeps cloudflared stopped when reconciliation fails.
   const bootDir = path.join(dir, 'boot');
+  loadOrCreateEnvironmentIdentity(bootDir);
   const bootStore = new ConnectStore(bootDir);
   bootStore.saveLink({
     cloudUserId: 'user_boot',
@@ -2563,7 +2574,7 @@ test('Astra Pass 1 regressions: boot port reconciliation, replay capacity fail-c
   const disabledService = new ConnectService({
     dataDir: bootDir,
     version: '0.16.0',
-    config: readConnectPublicConfig({}), // disabled
+    config: readConnectPublicConfig({ PAPILOT_CONNECT_DISABLED: '1' }), // disabled
     getLocalOrigin: () => 'http://127.0.0.1:51234',
     tunnel: disabledTunnel,
     fetcher: async () => {

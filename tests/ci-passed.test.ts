@@ -1,9 +1,23 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import path from 'node:path';
 import { test } from 'node:test';
 
-const run = (env: Record<string, string>) => spawnSync('bash', ['scripts/ci-passed.sh'], { env: { ...process.env, GITHUB_EVENT_NAME: 'pull_request', GITHUB_REF: 'refs/heads/main', CHECK_RESULT: 'success', REVIEW_RESULT: 'success', INTERFACE_RESULT: 'success', VSCODE_RESULT: 'success', WINDOWS_RESULT: 'success', DEPENDENCY_REVIEW_RESULT: 'success', CHANGES_RESULT: 'success', DESKTOP_SCOPE: 'quick', DESKTOP_RESULT: 'success', DESKTOP_VERIFIED: 'success', ...env } }).status;
 test('CI requires explicit desktop and dependency-review success, including reusable workflow output', () => {
+  // The Windows bash.exe on PATH can be the WSL launcher. Git for Windows
+  // ships the shell needed to run this check even without a WSL distribution.
+  let bash = 'bash';
+  if (process.platform === 'win32') {
+    const gitRoot = path.resolve(execFileSync('git', ['--exec-path'], { encoding: 'utf8' }).trim(), '../../..');
+    bash = ['bin/bash.exe', 'usr/bin/bash.exe'].map(file => path.join(gitRoot, file)).find(existsSync) ?? bash;
+  }
+  const run = (env: Record<string, string>) => {
+    const result = spawnSync(bash, ['scripts/ci-passed.sh'], { env: { ...process.env, GITHUB_EVENT_NAME: 'pull_request', GITHUB_REF: 'refs/heads/main', CHECK_RESULT: 'success', REVIEW_RESULT: 'success', INTERFACE_RESULT: 'success', VSCODE_RESULT: 'success', WINDOWS_RESULT: 'success', DEPENDENCY_REVIEW_RESULT: 'success', CHANGES_RESULT: 'success', DESKTOP_SCOPE: 'quick', DESKTOP_RESULT: 'success', DESKTOP_VERIFIED: 'success', ...env } });
+    assert.ifError(result.error);
+    assert.notEqual(result.status, null, `CI shell terminated by ${result.signal}`);
+    return result.status;
+  };
   assert.equal(run({}), 0);
   assert.equal(run({ GITHUB_EVENT_NAME: 'push', GITHUB_REF: 'refs/heads/main', DEPENDENCY_REVIEW_RESULT: 'skipped' }), 0);
   assert.notEqual(run({ GITHUB_EVENT_NAME: 'push', GITHUB_REF: 'refs/heads/main', DEPENDENCY_REVIEW_RESULT: 'success' }), 0);

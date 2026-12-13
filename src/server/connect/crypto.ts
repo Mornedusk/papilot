@@ -76,27 +76,45 @@ export function sha256Hex(value: string): string {
   return createHash('sha256').update(value, 'utf8').digest('hex');
 }
 
-/** Loads or generates a persistent Ed25519 environment identity stored with 0600 permissions. */
-export function loadOrCreateEnvironmentIdentity(dataDir: string): EnvironmentIdentity {
-  const dir = path.join(dataDir, 'connect');
-  const filePath = path.join(dir, 'identity.json');
-  if (fs.existsSync(filePath)) {
-    try {
-      const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8')) as Partial<EnvironmentIdentity>;
-      if (typeof parsed.environmentId === 'string' && parsed.environmentId.trim() && typeof parsed.privateKeyPem === 'string' && typeof parsed.publicKeyPem === 'string') {
-        // Validate keys parse cleanly.
-        createPrivateKey(normalizePem(parsed.privateKeyPem));
-        createPublicKey(normalizePem(parsed.publicKeyPem));
-        return {
+export type ReadEnvironmentIdentityResult =
+  | { status: 'missing' }
+  | { status: 'invalid'; ioError?: string }
+  | { status: 'valid'; identity: EnvironmentIdentity };
+
+/** Reads the persisted Ed25519 environment identity without creating or modifying files on disk. */
+export function readEnvironmentIdentity(dataDir: string): ReadEnvironmentIdentityResult {
+  const filePath = path.join(dataDir, 'connect', 'identity.json');
+  let raw: string;
+  try {
+    raw = fs.readFileSync(filePath, 'utf8');
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') return { status: 'missing' };
+    return { status: 'invalid', ioError: error instanceof Error ? error.message : String(error) };
+  }
+  try {
+    const parsed = JSON.parse(raw) as Partial<EnvironmentIdentity>;
+    if (typeof parsed.environmentId === 'string' && parsed.environmentId.trim() && typeof parsed.privateKeyPem === 'string' && typeof parsed.publicKeyPem === 'string') {
+      createPrivateKey(normalizePem(parsed.privateKeyPem));
+      createPublicKey(normalizePem(parsed.publicKeyPem));
+      return {
+        status: 'valid',
+        identity: {
           environmentId: parsed.environmentId.trim(),
           privateKeyPem: normalizePem(parsed.privateKeyPem),
           publicKeyPem: normalizePem(parsed.publicKeyPem),
-        };
-      }
-    } catch {
-      // Fall through to regenerate corrupted file.
+        },
+      };
     }
+  } catch {
+    // Malformed JSON or invalid PEM material.
   }
+  return { status: 'invalid' };
+}
+
+/** Generates and persists a fresh Ed25519 environment identity stored with 0600 permissions. */
+export function createAndPersistEnvironmentIdentity(dataDir: string): EnvironmentIdentity {
+  const dir = path.join(dataDir, 'connect');
+  const filePath = path.join(dir, 'identity.json');
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   const { publicKey, privateKey } = generateKeyPairSync('ed25519');
   const identity: EnvironmentIdentity = {
@@ -105,13 +123,31 @@ export function loadOrCreateEnvironmentIdentity(dataDir: string): EnvironmentIde
     publicKeyPem: normalizePem(publicKey.export({ type: 'spki', format: 'pem' }).toString()),
   };
   const tmpPath = `${filePath}.${randomUUID()}.tmp`;
+  let renamed = false;
   try {
     fs.writeFileSync(tmpPath, JSON.stringify(identity, null, 2) + '\n', { mode: 0o600 });
     fs.renameSync(tmpPath, filePath);
+    renamed = true;
   } finally {
-    fs.rmSync(tmpPath, { force: true });
+    if (!renamed) {
+      try {
+        fs.rmSync(tmpPath, { force: true });
+      } catch {
+        // Best-effort temporary file cleanup on failed write/rename.
+      }
+    }
   }
   return identity;
+}
+
+/** Loads or generates a persistent Ed25519 environment identity stored with 0600 permissions. */
+export function loadOrCreateEnvironmentIdentity(
+  dataDir: string,
+  preRead?: ReadEnvironmentIdentityResult,
+): EnvironmentIdentity {
+  const existing = preRead ?? readEnvironmentIdentity(dataDir);
+  if (existing.status === 'valid') return existing.identity;
+  return createAndPersistEnvironmentIdentity(dataDir);
 }
 
 /** Signs an EdDSA (Ed25519) compact JWS compatible with T3 Relay's `verifyRelayJwt`. */

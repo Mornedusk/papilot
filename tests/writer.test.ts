@@ -74,7 +74,7 @@ function compile(dir: string): CompiledPaper {
 }
 const built = (compiled: CompiledPaper) => async (tool: string) => tool === 'paper_build' ? { success: true, text: JSON.stringify(compiled) } : { success: true, text: '' };
 
-test('the policy runs paper edits, asks before other changes and refuses to leave the worktree', () => {
+test('the policy runs paper edits, asks before other changes and refuses to leave the worktree', t => {
   assert.equal(decide('paper', 'read', 'data.csv').tier, 'safe');
   assert.equal(decide('paper', 'edit', 'sections/intro.tex').tier, 'safe');
   assert.equal(decide('paper', 'create', 'refs.bib').tier, 'safe');
@@ -85,11 +85,12 @@ test('the policy runs paper edits, asks before other changes and refuses to leav
   assert.equal(decide('full', 'delete', 'main.tex').tier, 'safe');
   assert.equal(decide('read-only', 'edit', 'main.tex').tier, 'refuse');
   const dir = paper();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 }));
   assert.equal(resolveInside(dir, 'sections/method.tex').rel, 'sections/method.tex');
   assert.throws(() => resolveInside(dir, '../outside.tex'), /outside the task worktree/);
   assert.throws(() => resolveInside(dir, '/etc/passwd'), /outside the task worktree/);
   assert.throws(() => resolveInside(dir, '.git/config'), /Git's own folder/);
-  fs.symlinkSync(os.tmpdir(), path.join(dir, 'escape'));
+  fs.symlinkSync(os.tmpdir(), path.join(dir, 'escape'), 'junction');
   assert.throws(() => resolveInside(dir, 'escape/x.tex'), /outside the task worktree/);
 });
 

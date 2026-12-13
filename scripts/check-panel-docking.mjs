@@ -260,15 +260,27 @@ try {
   await expect(tab('new')).toBeFocused();
   await expect(tab('new')).toHaveAttribute('aria-selected', 'true');
 
-  // Each task opened from the list adds its chat as a tab of its own, as a
-  // browser's tabs; opening an open one brings it forward. The page stays the
-  // original PDF for tasks that changed nothing.
+  // Opening tasks from the list reuses one italic preview slot rather than
+  // piling up tabs; double-clicking, interacting with the composer, or using
+  // the tab menu promotes a preview tab so later tasks open beside it.
   await page.locator('.task-row', { hasText: 'Explain each section' }).locator('.task-link').click();
   await expect(page.locator('#conversation-panel')).toContainText('one paragraph, about pelicans');
+  await expect(page.locator('[data-tab="chat:ask-1"]')).toHaveAttribute('data-preview');
+  await expect.poll(() => tabs(home)).toEqual(['new', 'source', 'chat:ask-1*']);
   await page.locator('.task-row', { hasText: 'Which model are you' }).locator('.task-link').click();
-  await expect.poll(() => tabs(home)).toEqual(['new', 'source', 'chat:ask-1', 'chat:ask-2*']);
+  await expect(page.locator('[data-tab="chat:ask-2"]')).toHaveAttribute('data-preview');
+  await expect.poll(() => tabs(home)).toEqual(['new', 'source', 'chat:ask-2*'], 'another task replaces the preview tab');
+  await tab('chat:ask-2').dblclick();
+  await expect(page.locator('[data-tab="chat:ask-2"]')).not.toHaveAttribute('data-preview');
   await page.locator('.task-row', { hasText: 'Explain each section' }).locator('.task-link').click();
-  await expect.poll(() => tabs(home)).toEqual(['new', 'source', 'chat:ask-1*', 'chat:ask-2']);
+  await expect(page.locator('[data-tab="chat:ask-1"]')).toHaveAttribute('data-preview');
+  await expect.poll(() => tabs(home)).toEqual(['new', 'source', 'chat:ask-2', 'chat:ask-1*']);
+  const chatInput = page.locator('[data-pane="chat:ask-1"] .composer textarea');
+  await chatInput.fill('Follow-up');
+  await expect(page.locator('[data-tab="chat:ask-1"]')).not.toHaveAttribute('data-preview');
+  await chatInput.fill('');
+  await page.locator('.task-row', { hasText: 'Which model are you' }).locator('.task-link').click();
+  await expect.poll(() => tabs(home)).toEqual(['new', 'source', 'chat:ask-2*', 'chat:ask-1']);
   // The native Close Tab request closes only the selected tab, chooses its
   // remaining neighbour and restores keyboard focus. Reopening keeps the chat.
   const closeTabRequest = target => target.evaluate(() => !window.dispatchEvent(new Event('papilot:close-tab', { cancelable: true })));
@@ -287,8 +299,22 @@ try {
   assert.equal(await closeTabRequest(page), true);
   await expect(tab('chat:ask-1')).toHaveCount(0);
   await expect(home.locator('[role=tab][aria-selected=true]')).toBeFocused();
+  // Reopen ask-1 as preview, promote via the tab context menu, then open ask-2 as preview beside it.
   await page.locator('.task-row', { hasText: 'Explain each section' }).locator('.task-link').click();
+  await expect(page.locator('[data-tab="chat:ask-1"]')).toHaveAttribute('data-preview');
+  // Right-clicking another tab while the tab menu is open switches menus cleanly (no pointerup dismissal).
+  await tab('source').click({ button: 'right' });
+  await expect(page.getByRole('menuitem', { name: 'Close other tabs', exact: true })).toBeVisible();
+  await tab('chat:ask-1').click({ button: 'right' });
+  await expect(page.getByRole('menuitem', { name: 'Keep open', exact: true })).toBeVisible();
+  // Keyboard Escape closes the tab menu and restores focus to the opener tab.
+  await page.keyboard.press('Escape');
+  await expect(tab('chat:ask-1')).toBeFocused();
+  await tab('chat:ask-1').click({ button: 'right' });
+  await page.getByRole('menuitem', { name: 'Keep open', exact: true }).click();
+  await expect(page.locator('[data-tab="chat:ask-1"]')).not.toHaveAttribute('data-preview');
   await page.locator('.task-row', { hasText: 'Which model are you' }).locator('.task-link').click();
+  await expect(page.locator('[data-tab="chat:ask-2"]')).toHaveAttribute('data-preview');
   await expect(tab('chat:ask-2')).toHaveAttribute('aria-selected', 'true');
   // Another task's chat reads its own conversation beside the open one.
   await tab('chat:ask-2').click();
@@ -341,6 +367,32 @@ try {
   await expect(page.locator('.panel-group:has([data-tab="chat:ask-2"])')).toHaveAttribute('data-dock', 'bottom');
   await expect.poll(() => tabs(home), { message: 'the source tab waits, unseen, for the editor to open again' }).toEqual(['new*']);
   await choose(page.locator('.panel-group:has([data-tab="chat:ask-2"])'), 'Merge with another group');
+  // Unpromoted preview tabs do not persist across a reload, while kept tabs do.
+  await page.locator('.task-row', { hasText: 'Explain each section' }).locator('.task-link').click();
+  await expect(page.locator('[data-tab="chat:ask-1"]')).toHaveAttribute('data-preview');
+  await expect.poll(() => tabs(home)).toEqual(['new', 'chat:ask-2', 'chat:ask-1*']);
+  await page.getByRole('button', { name: /^Manuscript/ }).first().click();
+  await expect(words).toBeVisible();
+  await page.reload();
+  await expect(words).toBeVisible({ timeout: 60000 });
+  await expect.poll(() => tabs(home), { message: 'preview tab is stripped across reload' }).toEqual(['new*', 'chat:ask-2']);
+  // A tab's context menu closes other closable tabs and restores focus to the kept tab.
+  await page.locator('.task-row', { hasText: 'Explain each section' }).locator('.task-link').click();
+  await expect.poll(() => tabs(home)).toEqual(['new', 'chat:ask-2', 'chat:ask-1*']);
+  await page.getByRole('button', { name: /^Manuscript/ }).first().click();
+  await expect(words).toBeVisible();
+  await tab('chat:ask-2').click({ button: 'right' });
+  await page.getByRole('menuitem', { name: 'Close other tabs', exact: true }).click();
+  await expect.poll(() => tabs(home)).toEqual(['new', 'chat:ask-2*']);
+  await expect(tab('chat:ask-2')).toBeFocused();
+  // Context-menu Close restores focus to the remaining neighbour tab.
+  await page.locator('.task-row', { hasText: 'Explain each section' }).locator('.task-link').click();
+  await page.getByRole('button', { name: /^Manuscript/ }).first().click();
+  await expect(words).toBeVisible();
+  await tab('chat:ask-1').click({ button: 'right' });
+  await page.getByRole('menuitem', { name: 'Close', exact: true }).click();
+  await expect.poll(() => tabs(home)).toEqual(['new*', 'chat:ask-2']);
+  await expect(tab('new')).toBeFocused();
 
   // With a note in the task: My notes opens beside a floating group, not
   // over it, and at the bottom the task's notes sit beside the composer.
@@ -621,7 +673,7 @@ try {
   await narrow.close();
 
   assert.deepEqual(errors, []);
-  console.log('PASS: the side panels are tab groups: tabs move between groups, split, dock on an edge or float, by dragging or from the menu; each task opened adds its chat as a tab; groups dock right, left and at the bottom, float, move, resize, fill the window, hide, open in a window of their own from the menu or by dragging out and dock again when it closes, cancel with Escape, keep their place across reloads, narrow windows and the move from the panel saved before, and reset');
+  console.log('PASS: the side panels are tab groups: tabs move between groups, split, dock on an edge or float, by dragging or from the menu; opened tasks reuse one italic preview tab until kept by double-click, composer interaction, dragging, or the tab context menu; groups dock right, left and at the bottom, float, move, resize, fill the window, hide, open in a window of their own from the menu or by dragging out and dock again when it closes, cancel with Escape, keep their place across reloads, narrow windows and the move from the panel saved before, and reset');
 } catch (error) {
   if (errors.length) console.error('Page errors:', errors);
   await shot('failure').catch(() => {});

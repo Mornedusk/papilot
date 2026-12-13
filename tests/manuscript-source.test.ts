@@ -80,10 +80,15 @@ test('a save replaces the file, keeps line endings, reports the changed lines, a
     await assert.rejects(readFile(root, '../outside.tex'), /cannot be edited/);
     await assert.rejects(readFile(root, '.git/config'), /cannot be edited/);
     const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'papilot-source-outside-'));
-    fs.writeFileSync(path.join(outside, 'secret.tex'), 'secret\n');
-    fs.symlinkSync(path.join(outside, 'secret.tex'), path.join(root, 'link.tex'));
-    await assert.rejects(readFile(root, 'link.tex'), /cannot be edited/, 'a symbolic link is never followed out of the paper');
-    fs.rmSync(outside, { recursive: true });
+    try {
+      fs.writeFileSync(path.join(outside, 'secret.tex'), 'secret\n');
+      fs.symlinkSync(outside, path.join(root, 'linked'), 'junction');
+      await assert.rejects(readFile(root, 'linked/secret.tex'), /cannot be edited/, 'a directory link is never followed out of the paper');
+      if (process.platform !== 'win32') {
+        fs.symlinkSync(path.join(outside, 'secret.tex'), path.join(root, 'link.tex'));
+        await assert.rejects(readFile(root, 'link.tex'), /cannot be edited/, 'a source file link is never followed out of the paper');
+      }
+    } finally { fs.rmSync(outside, { recursive: true, force: true }); }
     await assert.rejects(readFile(root, 'missing.tex'), /no longer exists/);
     // Files larger than 2 MB UTF-8 can be saved and read back without artificial caps.
     const wide = '中'.repeat(700_000);

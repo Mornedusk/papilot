@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { ConnectPublicConfig } from './config.ts';
+import { ConnectFilesystemError } from './pending-unlink.ts';
 
 const DEVICE_CODE_GRANT_TYPE = 'urn:ietf:params:oauth:grant-type:device_code';
 const OAUTH_SCOPES = 'openid profile email offline_access';
@@ -85,11 +86,59 @@ function extractUserFromClaims(claims: Record<string, unknown> | null): ConnectO
 export interface ConnectOAuthHooks {
   onSessionCleared?: () => void;
   onAccountSignedIn?: (user: ConnectOAuthUser, previousUserId: string | null) => void;
+  beforeAccountPersist?: (user: ConnectOAuthUser) => Promise<void> | void;
+  commitAccountPersist?: (user: ConnectOAuthUser, persistOAuth: () => void) => void;
+}
+
+export type OAuthFileProbe =
+  | { status: 'absent' }
+  | { status: 'readable'; account: PersistedOAuthAccount }
+  | { status: 'corrupt'; reason: string }
+  | { status: 'unreadable'; reason: string };
+
+export function probeOAuthFile(dataDir: string): OAuthFileProbe {
+  const filePath = path.join(dataDir, 'connect', 'oauth.json');
+  let raw: string;
+  try {
+    raw = fs.readFileSync(filePath, 'utf8');
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') return { status: 'absent' };
+    return { status: 'unreadable', reason: error instanceof Error ? error.message : String(error) };
+  }
+  try {
+    const parsed = JSON.parse(raw) as Partial<PersistedOAuthAccount>;
+    if (
+      parsed && typeof parsed === 'object' && !Array.isArray(parsed) &&
+      typeof parsed.accessToken === 'string' && parsed.accessToken.trim() &&
+      typeof parsed.refreshToken === 'string' &&
+      typeof parsed.expiresAtMs === 'number' && Number.isFinite(parsed.expiresAtMs) &&
+      parsed.user && typeof parsed.user.id === 'string' && parsed.user.id.trim()
+    ) {
+      return {
+        status: 'readable',
+        account: {
+          accessToken: parsed.accessToken,
+          refreshToken: parsed.refreshToken,
+          expiresAtMs: parsed.expiresAtMs,
+          user: {
+            id: parsed.user.id,
+            name: typeof parsed.user.name === 'string' ? parsed.user.name : '',
+            email: typeof parsed.user.email === 'string' ? parsed.user.email : '',
+            imageUrl: typeof parsed.user.imageUrl === 'string' ? parsed.user.imageUrl : '',
+          },
+        },
+      };
+    }
+    return { status: 'corrupt', reason: 'oauth.json is missing required fields.' };
+  } catch (error) {
+    return { status: 'corrupt', reason: error instanceof Error ? error.message : String(error) };
+  }
 }
 
 export class ConnectOAuthManager {
   private readonly filePath: string;
   private account: PersistedOAuthAccount | null;
+  private loadError: string | null = null;
   private pendingDiskClearAccountId: string | null = null;
   private readonly pendingFlows = new Map<string, PendingDeviceFlow>();
   private readonly pollInFlight = new Map<string, Promise<DeviceAuthorizationPollResult>>();
@@ -100,35 +149,67 @@ export class ConnectOAuthManager {
     dataDir: string,
     private readonly config: ConnectPublicConfig,
     private readonly fetcher: typeof fetch = fetch,
-    private readonly hooks?: ConnectOAuthHooks,
+    private readonly hooks?: ConnectOAuthHooks & { preOAuthProbe?: OAuthFileProbe },
   ) {
     this.filePath = path.join(dataDir, 'connect', 'oauth.json');
-    this.account = this.readFromDisk();
+    const probe = hooks?.preOAuthProbe ?? probeOAuthFile(dataDir);
+    if (probe.status === 'readable') {
+      this.account = probe.account;
+      this.loadError = null;
+    } else if (probe.status === 'unreadable') {
+      this.account = null;
+      this.loadError = probe.reason;
+    } else {
+      this.account = null;
+      this.loadError = null;
+    }
+  }
+
+  getLoadError(): string | null {
+    return this.loadError;
   }
 
   private readFromDisk(): PersistedOAuthAccount | null {
-    if (!fs.existsSync(this.filePath)) return null;
+    const probe = probeOAuthFile(path.dirname(path.dirname(this.filePath)));
+    return probe.status === 'readable' ? probe.account : null;
+  }
+
+  /** Read-only snapshot for account switching — never touches disk, network, or sign-out hooks. */
+  snapshotAccountForSwitch(): {
+    userId: string;
+    accessToken: string;
+    expiresAtMs: number;
+    refreshToken: string | null;
+  } | null {
+    if (!this.account) return null;
+    return {
+      userId: this.account.user.id,
+      accessToken: this.account.accessToken,
+      expiresAtMs: this.account.expiresAtMs,
+      refreshToken: this.account.refreshToken || null,
+    };
+  }
+
+  /** Stateless refresh-token exchange used after an account switch commits to clean up the previous account's Relay link. */
+  async exchangeRefreshTokenReadOnly(refreshToken: string): Promise<string | null> {
+    if (!refreshToken.trim()) return null;
     try {
-      const parsed = JSON.parse(fs.readFileSync(this.filePath, 'utf8')) as Partial<PersistedOAuthAccount>;
-      if (
-        typeof parsed.accessToken === 'string' && parsed.accessToken.trim() &&
-        typeof parsed.refreshToken === 'string' &&
-        typeof parsed.expiresAtMs === 'number' && Number.isFinite(parsed.expiresAtMs) &&
-        parsed.user && typeof parsed.user.id === 'string' && parsed.user.id.trim()
-      ) {
-        return {
-          accessToken: parsed.accessToken,
-          refreshToken: parsed.refreshToken,
-          expiresAtMs: parsed.expiresAtMs,
-          user: {
-            id: parsed.user.id,
-            name: typeof parsed.user.name === 'string' ? parsed.user.name : '',
-            email: typeof parsed.user.email === 'string' ? parsed.user.email : '',
-            imageUrl: typeof parsed.user.imageUrl === 'string' ? parsed.user.imageUrl : '',
-          },
-        };
-      }
-      return null;
+      const { frontendApiUrl, clientId } = this.requireOAuthConfig();
+      const body = new URLSearchParams({
+        grant_type: 'refresh_token',
+        refresh_token: refreshToken,
+        client_id: clientId,
+      });
+      const res = await this.fetcher(`${frontendApiUrl}/oauth/token`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: body.toString(),
+        redirect: 'manual',
+        signal: AbortSignal.timeout(10_000),
+      });
+      if (!res.ok) return null;
+      const payload = (await res.json().catch(() => ({}))) as { access_token?: string };
+      return typeof payload.access_token === 'string' && payload.access_token.trim() ? payload.access_token.trim() : null;
     } catch {
       return null;
     }
@@ -138,13 +219,22 @@ export class ConnectOAuthManager {
     const dir = path.dirname(this.filePath);
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
     const tmp = `${this.filePath}.${randomUUID()}.tmp`;
+    let renamed = false;
     try {
       fs.writeFileSync(tmp, JSON.stringify(account, null, 2) + '\n', { mode: 0o600 });
       fs.renameSync(tmp, this.filePath);
+      renamed = true;
     } finally {
-      fs.rmSync(tmp, { force: true });
+      if (!renamed) {
+        try {
+          fs.rmSync(tmp, { force: true });
+        } catch {
+          // Best-effort temporary file cleanup on failed write/rename.
+        }
+      }
     }
     this.pendingDiskClearAccountId = null;
+    this.loadError = null;
     this.account = account;
   }
 
@@ -327,6 +417,13 @@ export class ConnectOAuthManager {
     this.pollInFlight.delete(flowId);
   }
 
+  invalidateInFlight(): void {
+    this.authGeneration += 1;
+    this.pendingFlows.clear();
+    this.pollInFlight.clear();
+    this.refreshInFlight = null;
+  }
+
   async pollDeviceAuthorization(flowId: string): Promise<DeviceAuthorizationPollResult> {
     const inflight = this.pollInFlight.get(flowId);
     if (inflight) return inflight;
@@ -356,13 +453,21 @@ export class ConnectOAuthManager {
       device_code: flow.deviceCode,
       client_id: clientId,
     });
-    const res = await this.fetcher(`${frontendApiUrl}/oauth/token`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-      body: body.toString(),
-      redirect: 'manual',
-      signal: AbortSignal.timeout(15_000),
-    });
+    let res: Response;
+    try {
+      res = await this.fetcher(`${frontendApiUrl}/oauth/token`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: body.toString(),
+        redirect: 'manual',
+        signal: AbortSignal.timeout(15_000),
+      });
+    } catch (error) {
+      if (error instanceof Error) {
+        Object.assign(error, { retryable: true });
+      }
+      throw error;
+    }
     const payload = (await res.json().catch(() => ({}))) as OAuthTokenResponse;
     if (!this.pendingFlows.has(flowId) || this.authGeneration !== generation) {
       return { status: 'denied', error: 'Sign-in was cancelled.' };
@@ -375,6 +480,9 @@ export class ConnectOAuthManager {
       }
       if (code === 'slow_down') {
         flow.intervalSeconds += SLOW_DOWN_INCREMENT_SECONDS;
+        return { status: 'pending', intervalSeconds: flow.intervalSeconds };
+      }
+      if (res.status >= 500 || res.status === 429 || code === 'temporarily_unavailable') {
         return { status: 'pending', intervalSeconds: flow.intervalSeconds };
       }
       this.pendingFlows.delete(flowId);
@@ -390,20 +498,102 @@ export class ConnectOAuthManager {
     }
 
     const user = await this.resolveUserProfile(frontendApiUrl, payload.access_token, payload.id_token);
+    if (!this.pendingFlows.has(flowId) || this.authGeneration !== generation) {
+      return { status: 'denied', error: 'Sign-in was cancelled.' };
+    }
+    if (this.hooks?.beforeAccountPersist) {
+      await this.hooks.beforeAccountPersist(user);
+    }
     if (!this.pendingFlows.delete(flowId) || this.authGeneration !== generation) {
       return { status: 'denied', error: 'Sign-in was cancelled.' };
     }
+    const accessToken = payload.access_token;
+    const refreshToken = payload.refresh_token || '';
     const expiresInSeconds = typeof payload.expires_in === 'number' && payload.expires_in > 0 ? payload.expires_in : 3600;
-    const previousUserId = this.account?.user.id ?? null;
-    // Invalidate any stale token refresh belonging to a previous account before saving the new sign-in.
-    this.authGeneration += 1;
-    this.refreshInFlight = null;
-    this.saveToDisk({
-      accessToken: payload.access_token,
-      refreshToken: payload.refresh_token || '',
-      expiresAtMs: Date.now() + expiresInSeconds * 1000,
-      user,
-    });
+    if (this.loadError) {
+      throw new ConnectFilesystemError(
+        `Could not read saved oauth.json (${this.loadError}); refusing to overwrite unverified credentials.`,
+      );
+    }
+    const previousAccount = this.account;
+    const previousUserId = previousAccount?.user.id ?? null;
+    const previousAuthGeneration = this.authGeneration;
+    let persisted = false;
+    let backupPath: string | null = null;
+    const persistOAuth = () => {
+      // Preserve the previous oauth.json inode via hardlink before replacement so rollback on
+      // a subsequent SQLite COMMIT failure can restore atomically without allocating new blocks.
+      if (this.hooks?.commitAccountPersist && previousAccount && fs.existsSync(this.filePath)) {
+        const candidateBackup = `${this.filePath}.${randomUUID()}.bak`;
+        try {
+          fs.linkSync(this.filePath, candidateBackup);
+        } catch {
+          fs.copyFileSync(this.filePath, candidateBackup);
+          if (process.platform !== 'win32') {
+            try { fs.chmodSync(candidateBackup, 0o600); } catch { /* ignore */ }
+          }
+        }
+        backupPath = candidateBackup;
+      }
+      // Invalidate any stale token refresh belonging to a previous account before saving the new sign-in.
+      this.authGeneration += 1;
+      this.refreshInFlight = null;
+      this.saveToDisk({
+        accessToken,
+        refreshToken,
+        expiresAtMs: Date.now() + expiresInSeconds * 1000,
+        user,
+      });
+      persisted = true;
+    };
+    if (this.hooks?.commitAccountPersist) {
+      try {
+        this.hooks.commitAccountPersist(user, persistOAuth);
+      } catch (error) {
+        if (persisted) {
+          const commitMsg = error instanceof Error ? error.message : String(error);
+          if (previousAccount) {
+            try {
+              if (backupPath && fs.existsSync(backupPath)) {
+                fs.renameSync(backupPath, this.filePath);
+                backupPath = null;
+                this.pendingDiskClearAccountId = null;
+                this.account = previousAccount;
+              } else {
+                this.saveToDisk(previousAccount);
+              }
+              this.authGeneration = previousAuthGeneration;
+            } catch (restoreError) {
+              const restoreMsg = restoreError instanceof Error ? restoreError.message : String(restoreError);
+              throw new ConnectFilesystemError(
+                `${commitMsg} Could not restore previous Papilot Connect credentials (${restoreMsg}); run \`papilot connect logout\` before continuing.`,
+              );
+            }
+          } else {
+            try {
+              this.clearDisk({ skipHooks: true });
+              this.authGeneration = previousAuthGeneration;
+            } catch (restoreError) {
+              const restoreMsg = restoreError instanceof Error ? restoreError.message : String(restoreError);
+              throw new ConnectFilesystemError(
+                `${commitMsg} Could not remove uncommitted Papilot Connect credentials (${restoreMsg}); run \`papilot connect logout\` before continuing.`,
+              );
+            }
+          }
+        }
+        throw error;
+      } finally {
+        if (backupPath) {
+          try {
+            fs.rmSync(backupPath, { force: true });
+          } catch {
+            // Best-effort temporary backup cleanup.
+          }
+        }
+      }
+    } else {
+      persistOAuth();
+    }
     this.hooks?.onAccountSignedIn?.(user, previousUserId);
     return { status: 'authorized', user };
   }

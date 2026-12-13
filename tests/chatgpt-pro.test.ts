@@ -5,6 +5,7 @@ import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { Store } from '../src/server/store.ts';
 import { Workspace } from '../src/server/workspace.ts';
 import { buildManualPrompt } from '../src/server/manual-agent.ts';
@@ -234,6 +235,15 @@ test('ChatGPT Pro (web) runs as a native manual task: claims annotations, waits 
 
 test('explicit local executor choice, pause, switch agent, and delete work cleanly for manual tasks', async () => {
   const f = createFixture();
+  async function waitForTask(id: string, status: Task['status']) {
+    const deadline = Date.now() + 10000;
+    while (Date.now() < deadline) {
+      const task = f.store.task(id);
+      if (task.status === status && (status !== 'running' || task.threadId && task.turnId)) return task;
+      await delay(25);
+    }
+    assert.fail(`Task ${id} did not reach ${status} (last status: ${f.store.task(id).status}).`);
+  }
   try {
     await f.connect();
     f.workspace.setChatgptProEnabled(true);
@@ -247,9 +257,7 @@ test('explicit local executor choice, pause, switch agent, and delete work clean
       instructions: 'Improve clarity of the opening paragraph.',
       agent: 'chatgpt',
     });
-    await (f.workspace as any).preparing.get(created.id);
-    await tick();
-    await tick();
+    await waitForTask(created.id, 'waiting_input');
 
     assert.equal((await f.workspace.manualPrompt(created.id)).executor?.agent, 'claude');
 
@@ -262,16 +270,13 @@ test('explicit local executor choice, pause, switch agent, and delete work clean
     assert.equal(overridden.manualTurn?.executor?.agent, 'codex');
     assert.equal(overridden.manualTurn?.executor?.effort, null, 'Unsupported effort is stripped for models with efforts: []');
     assert.equal(overridden.manualExecutor?.agent, 'codex');
-    await tick();
-    await tick();
-    const codexRunning = f.store.task(created.id);
+    const codexRunning = await waitForTask(created.id, 'running');
     f.codex.emit('notification', { method: 'turn/completed', params: { threadId: codexRunning.threadId, turnId: codexRunning.turnId, turn: { id: codexRunning.turnId, status: 'completed' } } });
-    for (let i = 0; i < 20 && f.store.task(created.id).status !== 'reviewing'; i++) await new Promise(resolve => setTimeout(resolve, 10));
-    assert.equal(f.store.task(created.id).status, 'reviewing');
+    await waitForTask(created.id, 'reviewing');
 
     // Follow-up turn remembers the task's last local executor (Codex) cleanly.
     await f.workspace.enqueue(created.id, 'Tighten the conclusion too.', 'followup-0', false);
-    for (let i = 0; i < 20 && f.store.task(created.id).status !== 'waiting_input'; i++) await new Promise(resolve => setTimeout(resolve, 10));
+    await waitForTask(created.id, 'waiting_input');
     assert.equal((await f.workspace.manualPrompt(created.id)).executor?.agent, 'codex');
 
     // Switching local executor on a follow-up turn (Codex -> Claude) resets threadId and marks handoff.
@@ -279,13 +284,11 @@ test('explicit local executor choice, pause, switch agent, and delete work clean
     assert.equal(switchedExec.manualTurn?.executor?.agent, 'claude');
     assert.equal(switchedExec.handoff, true);
     assert.equal(switchedExec.threadId, null);
-    await tick();
-    await tick();
-    const claudeRunning = f.store.task(created.id);
+    const claudeRunning = await waitForTask(created.id, 'running');
     f.claude.emit('notification', { method: 'turn/completed', params: { threadId: claudeRunning.threadId, turnId: claudeRunning.turnId, turn: { id: claudeRunning.turnId, status: 'completed' } } });
-    for (let i = 0; i < 20 && f.store.task(created.id).status !== 'reviewing'; i++) await new Promise(resolve => setTimeout(resolve, 10));
+    await waitForTask(created.id, 'reviewing');
     await f.workspace.enqueue(created.id, 'One more quick pass.', 'followup-0b', false);
-    for (let i = 0; i < 20 && f.store.task(created.id).status !== 'waiting_input'; i++) await new Promise(resolve => setTimeout(resolve, 10));
+    await waitForTask(created.id, 'waiting_input');
 
     // Pause cancels waiting_input cleanly.
     await f.workspace.interrupt(created.id);
@@ -294,10 +297,7 @@ test('explicit local executor choice, pause, switch agent, and delete work clean
 
     // Follow-up message enters awaiting_reply again.
     await f.workspace.enqueue(created.id, 'Actually shorten it to one sentence.', 'followup-1', false);
-    await tick();
-    await tick();
-    assert.equal(f.store.task(created.id).status, 'waiting_input');
-    assert.equal(f.store.task(created.id).manualTurn?.status, 'awaiting_reply');
+    assert.equal((await waitForTask(created.id, 'waiting_input')).manualTurn?.status, 'awaiting_reply');
 
     // Switching agents away from ChatGPT Pro while waiting stops the manual turn cleanly and clears cached prompt.
     const switched = await f.workspace.switchTaskAgent(created.id, { agent: 'codex', model: 'gpt-5.4', stop: true });
@@ -317,10 +317,7 @@ test('explicit local executor choice, pause, switch agent, and delete work clean
       instructions: 'Check notation.',
       agent: 'chatgpt',
     });
-    await (f.workspace as any).preparing.get(toDelete.id);
-    await tick();
-    await tick();
-    assert.equal(f.store.task(toDelete.id).status, 'waiting_input');
+    await waitForTask(toDelete.id, 'waiting_input');
     await f.workspace.deleteTask(toDelete.id);
     assert.equal(f.store.findTask(toDelete.id), undefined);
     assert.equal(f.store.preference(`manual-prompt:${toDelete.id}`), undefined);

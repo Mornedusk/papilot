@@ -172,7 +172,8 @@ test('local folders can exceed upload limits and inspection leaves their files u
     // Compilation validates the same folder without reintroducing the scan cap.
     // Its first commit holds 5,001 files, which takes longer on a busy machine.
     f.ready(); await f.imports.build(value.id, {});
-    assert.equal((await settled(f.imports, value.id, 30000)).phase, 'ready');
+    const complete = await settled(f.imports, value.id, 90000);
+    assert.equal(complete.phase, 'ready', complete.error);
   } finally { t.after(f.close); }
 });
 

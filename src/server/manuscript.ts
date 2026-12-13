@@ -255,12 +255,96 @@ export async function gitStatus(root: string): Promise<GitStatus> {
       if (status) file.incoming = status;
     }
   }
-  // A merge in progress names the files whose conflict markers remain.
+  // A merge in progress names every unresolved conflict: text files whose
+  // conflict markers remain, plus binary, mode, or delete/modify conflicts
+  // that never write markers and must be staged or removed in the index.
   const mergeHead = dir && readText(path.join(dir, 'MERGE_HEAD')).trim();
   const merging = mergeHead && dir
-    ? { head: mergeHead, message: readText(path.join(dir, 'MERGE_MSG')).split('\n')[0] || 'Merge', conflicts: parsed.files.filter(file => file.status === 'U' && conflictMarkers(root, file.path)).map(file => file.path) }
+    ? { head: mergeHead, message: readText(path.join(dir, 'MERGE_MSG')).split('\n')[0] || 'Merge', conflicts: await unmergedConflicts(root, status) }
     : null;
   return { ...parsed, head: hash ? { hash, subject, date: Number(time) * 1000 } : null, remote: Boolean(remotes.trim()), merging };
+}
+const REGULAR_MODES = new Set(['000000', '100644', '100755']);
+function isBinaryOnDisk(file: string): boolean {
+  let fd: number;
+  try { fd = fs.openSync(file, 'r'); } catch { return true; }
+  try {
+    const buf = Buffer.alloc(8000);
+    const read = fs.readSync(fd, buf, 0, buf.length, 0);
+    return buf.subarray(0, read).includes(0);
+  } finally { fs.closeSync(fd); }
+}
+async function unmergedConflicts(root: string, output: string): Promise<string[]> {
+  const fields = output.split('\0');
+  const entries: Array<{ path: string; xy: string; modes: string[]; h1: string; h2: string; h3: string }> = [];
+  for (let i = 0; i < fields.length; i++) {
+    const field = fields[i];
+    if (field.startsWith('2 ')) { i++; continue; }
+    if (!field.startsWith('u ')) continue;
+    const parts = field.split(' ');
+    if (parts.length < 11) continue;
+    entries.push({
+      xy: parts[1],
+      modes: [parts[3], parts[4], parts[5], parts[6]],
+      h1: parts[7],
+      h2: parts[8],
+      h3: parts[9],
+      path: parts.slice(10).join(' '),
+    });
+  }
+  let defaultMerge = 'text';
+  if (entries.length) {
+    try {
+      defaultMerge = (await git(root, ['config', '--get', 'merge.default'])).trim() || 'text';
+    } catch (error) {
+      // Exit code 1 means merge.default is unset; any other error fails closed.
+      if ((error as { code?: unknown }).code !== 1) defaultMerge = '';
+    }
+  }
+  const conflicts: string[] = [];
+  for (const entry of entries) {
+    if ((entry.xy !== 'UU' && entry.xy !== 'AA') || entry.modes.some(mode => !REGULAR_MODES.has(mode))) {
+      conflicts.push(entry.path);
+      continue;
+    }
+    const absolute = path.join(root, entry.path);
+    const stat = fs.lstatSync(absolute, { throwIfNoEntry: false });
+    if (!stat || !stat.isFile() || isBinaryOnDisk(absolute)) {
+      conflicts.push(entry.path);
+      continue;
+    }
+    if (!entry.h2 || !entry.h3 || entry.h2 === entry.h3) {
+      conflicts.push(entry.path);
+      continue;
+    }
+    try {
+      const attrs = (await git(root, ['check-attr', '-z', 'merge', 'binary', 'conflict-marker-size', '--', entry.path])).split('\0');
+      let mergeAttr = 'unspecified', binaryAttr = 'unspecified', markerSize = 7;
+      for (let i = 0; i + 2 < attrs.length; i += 3) {
+        if (attrs[i + 1] === 'merge') mergeAttr = attrs[i + 2];
+        else if (attrs[i + 1] === 'binary') binaryAttr = attrs[i + 2];
+        else if (attrs[i + 1] === 'conflict-marker-size' && /^[1-9]\d*$/.test(attrs[i + 2])) {
+          const parsed = Number(attrs[i + 2]);
+          if (Number.isSafeInteger(parsed)) markerSize = parsed;
+        }
+      }
+      const effectiveMerge = mergeAttr === 'unspecified' ? defaultMerge : mergeAttr === 'set' ? 'text' : mergeAttr;
+      if (binaryAttr === 'set' || effectiveMerge !== 'text' || conflictMarkers(root, entry.path, markerSize)) {
+        conflicts.push(entry.path);
+        continue;
+      }
+      const diff23 = await git(root, ['diff', '--numstat', '--no-ext-diff', '--no-textconv', entry.h2, entry.h3]);
+      if (diff23.startsWith('-\t-\t')) { conflicts.push(entry.path); continue; }
+      if (entry.h1 && !/^0+$/.test(entry.h1) && entry.h1 !== entry.h2) {
+        const diff12 = await git(root, ['diff', '--numstat', '--no-ext-diff', '--no-textconv', entry.h1, entry.h2]);
+        if (diff12.startsWith('-\t-\t')) { conflicts.push(entry.path); continue; }
+      }
+    } catch {
+      // Fail closed if Git cannot inspect the unmerged blobs or attributes.
+      conflicts.push(entry.path);
+    }
+  }
+  return conflicts;
 }
 const readText = (file: string) => { try { return fs.readFileSync(file, 'utf8'); } catch { return ''; } };
 // The repository's Git directory: .git, or where a .git file points.
@@ -301,7 +385,15 @@ export async function commitSignArgs(root: string) {
     throw new Error(e.stderr?.trim() || e.message || 'Could not read commit.gpgsign.');
   }
 }
-export const conflictMarkers = (root: string, file: string) => /^(?:<{7}|>{7})(?: |$)/m.test(readText(path.join(root, file)));
+export function conflictMarkers(root: string, file: string, size = 7) {
+  const markerSize = Number.isInteger(size) && size > 0 ? size : 7;
+  const left = '<'.repeat(markerSize), right = '>'.repeat(markerSize);
+  for (const raw of readText(path.join(root, file)).split('\n')) {
+    const line = raw.endsWith('\r') ? raw.slice(0, -1) : raw;
+    if ((line.startsWith(left) || line.startsWith(right)) && (line.length === markerSize || line[markerSize] === ' ')) return true;
+  }
+  return false;
+}
 
 // Paths from the browser are matched against the changed files, and Git reads
 // them literally, so a name cannot act as a pathspec pattern.

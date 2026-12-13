@@ -453,7 +453,7 @@ export class Repo {
         if (data === null) return `0 ${absent}\t${file}`;
         return `${modes.get(file) || "100644"} ${await this.textAsync(["hash-object", "-w", "--stdin"], { input: data })}\t${file}`;
       }));
-      await this.runAsync(["update-index", "--index-info"], { env, input: lines.join("\n") + "\n" });
+      await this.runAsync(["update-index", "-z", "--index-info"], { env, input: lines.join("\0") + "\0" });
       return await this.textAsync(["write-tree"], { env });
     } finally {
       await fs.promises.rm(folder, { recursive: true, force: true });

@@ -41,7 +41,8 @@ function BuildStatus({ draft }: { draft: PaperImport }) {
 export function ImportPanel({ api, agent, canRepair, source, onChooseFolder, onDone, onClose, onBusyChange }: { api: Api; agent: AgentId; canRepair: boolean; source?: 'overleaf'; onChooseFolder?: () => Promise<void>; onDone: (project: Project) => Promise<void>; onClose: () => void; onBusyChange: (busy: boolean) => void }) {
   const defaultMemoryKey = source === 'overleaf' ? 'papilot:overleaf-import' : 'papilot:paper-import';
   const memoryKey = useRef(defaultMemoryKey);
-  const dialog = useRef<HTMLDivElement>(null), folder = useRef<HTMLInputElement>(null), zip = useRef<HTMLInputElement>(null), pending = useRef(false);
+  const folder = useRef<HTMLInputElement>(null), zip = useRef<HTMLInputElement>(null), pending = useRef(false);
+  const folderChooser = useRef<HTMLButtonElement>(null), [restoreFolderFocus, setRestoreFolderFocus] = useState(false);
   const linkInput = useRef<HTMLInputElement>(null), linkId = useId();
   const [link, setLink] = useState(''), [fromLink, setFromLink] = useState(false);
   // An Overleaf project keeps syncing once imported, unless the author
@@ -76,6 +77,11 @@ export function ImportPanel({ api, agent, canRepair, source, onChooseFolder, onD
     timer = setTimeout(poll, 500); return () => { live = false; clearTimeout(timer); };
   }, [draft?.id, working]);
   useEffect(() => { if (error && fromLink && !busy && !draft) linkInput.current?.focus(); }, [error, fromLink, busy, draft]);
+  useEffect(() => {
+    if (!restoreFolderFocus || (locked && !draft)) return;
+    if (!draft) folderChooser.current?.focus();
+    setRestoreFolderFocus(false);
+  }, [restoreFolderFocus, locked, draft]);
   async function run(work: () => Promise<void>, isLink = false) {
     if (pending.current) return; pending.current = true; setBusy(true); setError(''); setFromLink(isLink);
     try { await work(); } catch (failure) { setError(failure instanceof Error ? failure.message : String(failure)); }
@@ -109,11 +115,11 @@ export function ImportPanel({ api, agent, canRepair, source, onChooseFolder, onD
     try { await start(await api<PaperImport>('/imports', { url: url.trim(), ...(sync ? { sync: true } : {}) })); }
     catch (failure) { const server = (failure as { signIn?: string }).signIn; if (server) { setSignIn(server); return; } throw failure; }
   }, true);
-  const focusChooser = () => requestAnimationFrame(() => dialog.current?.querySelector<HTMLButtonElement>('[data-choose-folder]')?.focus());
   // The desktop app opens the folder chosen in its system picker at once.
   async function chooseFolder() {
     if (pending.current || !onChooseFolder) return;
-    await run(onChooseFolder); focusChooser();
+    await run(onChooseFolder);
+    setRestoreFolderFocus(true);
   }
   function drop(transfer: DataTransfer) {
     // Capture entries while the drop event still owns access to the data store.
@@ -143,7 +149,7 @@ export function ImportPanel({ api, agent, canRepair, source, onChooseFolder, onD
   const step2 = draft?.versioned ? 'done' : working ? 'active' : draft?.phase === 'failed' ? 'failed' : '';
   const step3 = draft?.phase === 'ready' ? 'done' : draft?.versioned && working ? 'active' : draft?.versioned && draft?.phase === 'failed' ? 'failed' : '';
   function close() { if (!busy) onClose(); }
-  return <div ref={dialog} className="import-dialog">
+  return <div className="import-dialog">
       {!draft ? <>
         <section className="import-copy" aria-labelledby={linkId + '-copy'}>
           <h3 id={linkId + '-copy'}>{source === 'overleaf' ? t('Overleaf') : t('Import a copy')}</h3>
@@ -171,7 +177,7 @@ export function ImportPanel({ api, agent, canRepair, source, onChooseFolder, onD
         {source !== 'overleaf' && <section className="import-original" aria-labelledby={linkId + '-original'}>
           <h3 id={linkId + '-original'}>{t('Open existing folder')}</h3>
           <p id={linkId + '-original-hint'}>{t('Work in the original folder, or open one Markdown file. Changes are saved directly to your files.')}</p>
-          {onChooseFolder ? <button type="button" data-choose-folder className="button secondary compact" aria-describedby={linkId + '-original-hint'} disabled={locked} onClick={() => void chooseFolder()}><Icon name="folder" size={15}/>{t('Choose folder…')}</button>
+          {onChooseFolder ? <button type="button" ref={folderChooser} data-choose-folder className="button secondary compact" aria-describedby={linkId + '-original-hint'} disabled={locked} onClick={() => void chooseFolder()}><Icon name="folder" size={15}/>{t('Choose folder…')}</button>
             : <form className="import-path" aria-labelledby={linkId + '-original'} onSubmit={event => { event.preventDefault(); void run(() => openFolder(form.path)); }}>
               <FolderField id={linkId + '-path'} api={api} label={t('Folder path')} value={form.path} onChange={path => setForm(current => ({ ...current, path }))} title={t('Open existing folder')} action={t('Open this folder')}
                 placeholder={t('/Users/you/documents/my-doc')} describedBy={linkId + '-original-hint'} disabled={locked} onError={setError} onPicked={path => { setForm(current => ({ ...current, path })); void run(() => openFolder(path)); }}>

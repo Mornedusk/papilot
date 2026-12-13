@@ -298,6 +298,7 @@
   "Close comment": "Kommentar schließen",
   "Close note": "Anmerkung schließen",
   "Close notes": "Anmerkungen schließen",
+  "Close other tabs": "Andere Tabs schließen",
   "Close preview": "Vorschau schließen",
   "Close search": "Suche schließen",
   "Close suggestion": "Vorschlag schließen",
@@ -774,6 +775,7 @@
   "Keep latest wording and commit": "Neueste Formulierung beibehalten und committen",
   "Keep on manuscript": "Im Manuskript behalten",
   "Keep on the pen": "Auf dem Stift behalten",
+  "Keep open": "Geöffnet lassen",
   "Keep the latest wording in overlapping passages and save the other accepted changes.": "Behalten Sie in überlappenden Textstellen die neueste Formulierung bei und speichern Sie die übrigen akzeptierten Änderungen.",
   "Keep this document’s": "Version dieses Dokuments behalten",
   "Kept": "Behalten",
@@ -1189,6 +1191,7 @@
   "Press a key…": "Taste drücken…",
   "Preview": "Vorschau",
   "Preview unavailable": "Vorschau nicht verfügbar",
+  "Preview — double-click to keep open": "Vorschau — Doppelklick zum Offenhalten",
   "Previous anchor": "Vorheriger Anker",
   "Previous change": "Vorherige Änderung",
   "Previous difference": "Vorheriger Unterschied",
@@ -1632,6 +1635,7 @@
   "Syncing…": "Synchronisierung…",
   "System": "System",
   "System prompt": "Systemprompt",
+  "Tab actions for {label}": "Tab-Aktionen für {label}",
   "Table": "Tabelle",
   "Tables, figures, spacing, macros, formatting, and visual layout": "Tabellen, Abbildungen, Abstände, Makros, Formatierung und visuelles Layout",
   "Tag": "Schlagwort",
@@ -1692,6 +1696,7 @@
   "The review could not be loaded.": "Die Überprüfung konnte nicht geladen werden.",
   "The review is taking longer than expected.": "Die Überprüfung dauert länger als erwartet.",
   "The server returned an invalid response. Please try again.": "Der Server hat eine ungültige Antwort zurückgegeben. Bitte versuchen Sie es erneut.",
+  "The signed-in Papilot Connect account changed. Refresh and try again.": "Das angemeldete Papilot Connect-Konto hat sich geändert. Aktualisieren Sie die Seite und versuchen Sie es erneut.",
   "The skill must contain instructions.": "Der Skill muss Anweisungen enthalten.",
   "The staged macOS application could not be verified.": "Die vorbereitete macOS-App konnte nicht überprüft werden.",
   "The task needs conflict resolution before it can be applied. See the conversation.": "Vor dem Übernehmen dieser Aufgabe müssen Konflikte gelöst werden. Siehe Unterhaltung.",
@@ -2181,6 +2186,5 @@
   "{words} words · {chars} chars": "{words} Wörter · {chars} Zeichen",
   "§{number} {title}": "§{number} {title}",
   "−{n} line": "−{n} Zeile",
-  "−{n} lines": "−{n} Zeilen",
-  "The signed-in Papilot Connect account changed. Refresh and try again.": "Das angemeldete Papilot Connect-Konto hat sich geändert. Aktualisieren Sie die Seite und versuchen Sie es erneut."
+  "−{n} lines": "−{n} Zeilen"
 }
